@@ -9,29 +9,29 @@ import android.net.Uri
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.AutoModeOptimizer
 import com.example.data.FrontingIpScanner
 import com.example.data.FrontingScanConfig
 import com.example.data.InstalledAppsRepository
 import com.example.data.NetworkUtils
 import com.example.data.ProxyTestResult
 import com.example.data.SettingsRepository
-import com.example.model.AppLanguage
+import com.example.model.CachedAutoStrategy
 import com.example.model.FrontingCdnProvider
 import com.example.model.InstalledAppInfo
 import com.example.model.IpScanProgress
+import com.example.model.LanguagePreference
 import com.example.model.LogEntry
 import com.example.model.LogLevel
 import com.example.model.PerAppMode
+import com.example.model.PhoenixColorPalette
 import com.example.model.PhoenixSettings
+import com.example.model.ThemeMode
 import com.example.model.TlsProfilePreset
 import com.example.model.TunnelProtocolPreset
 import com.example.model.TunnelStatus
 import com.example.model.TunnelTelemetry
 import com.example.model.UpstreamProxyProtocol
-import java.io.ByteArrayInputStream
-import java.net.HttpURLConnection
-import java.net.URL
-import java.util.zip.GZIPInputStream
 import com.example.vpn.BootstrapConfigStatus
 import com.example.vpn.PhoenixVpnIpc
 import com.example.vpn.PhoenixVpnService
@@ -46,8 +46,14 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayInputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.zip.GZIPInputStream
 
 sealed class UpstreamTestState {
     data object Idle : UpstreamTestState()
@@ -99,6 +105,8 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
     val bootstrapStatus: StateFlow<BootstrapConfigStatus> = _bootstrapStatus.asStateFlow()
 
     private var scanJob: Job? = null
+    private var uploadBatchJob: Job? = null
+    private var autoConnectJob: Job? = null
 
     private val vpnIpcReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -163,6 +171,8 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
     override fun onCleared() {
         runCatching { getApplication<Application>().unregisterReceiver(vpnIpcReceiver) }
         scanJob?.cancel()
+        uploadBatchJob?.cancel()
+        autoConnectJob?.cancel()
         super.onCleared()
     }
 
@@ -197,58 +207,199 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun startVpnService() {
+    fun startVpnService(bypassAutoCache: Boolean = false) {
         val ctx = getApplication<Application>()
         val currentSettings = settings.value
         refreshLanIp()
 
-        viewModelScope.launch(Dispatchers.IO) {
-            val bootstrap = PsiphonConfigBuilder.analyzeBootstrapReadiness(ctx, currentSettings)
-            _bootstrapStatus.value = bootstrap
+        autoConnectJob?.cancel()
+        autoConnectJob = null
 
-            val configJson = PsiphonConfigBuilder.buildConfigJson(ctx, currentSettings)
-            val serverEntries = PsiphonConfigBuilder.resolveEffectiveServerEntries(ctx, currentSettings)
-            val ipcPaths = PsiphonConfigBuilder.writeIpcPayloadFiles(ctx, configJson, serverEntries)
+        if (!currentSettings.autoModeEnabled) {
+            viewModelScope.launch(Dispatchers.IO) {
+                launchVpnWithSettings(ctx, currentSettings, autoStrategyTag = null)
+            }
+            return
+        }
 
-            val frontingSummary = buildString {
-                if (currentSettings.domainFrontingEnabled && currentSettings.ipFrontingEnabled) {
-                    append("Fronting=Domain+IP(${currentSettings.frontingCdnProvider.label}")
-                    if (currentSettings.frontingCleanIp.isNotBlank()) append(":${currentSettings.frontingCleanIp}")
-                    append(")")
-                } else if (currentSettings.domainFrontingEnabled) {
-                    val sni = if (currentSettings.frontingEmptySni) "EMPTY_SNI" else currentSettings.frontingSniDomain
-                    append("Fronting=Domain(${currentSettings.frontingCdnProvider.label}:$sni)")
-                } else if (currentSettings.ipFrontingEnabled) {
-                    append("Fronting=IP(${currentSettings.frontingCleanIp.ifBlank { "AUTO" }})")
-                } else {
-                    append("Fronting=OFF")
+        // Auto Mode:
+        // 1. If a last-successful cached connection exists (and cache isn't bypassed), try it immediately first.
+        // 2. If it fails or times out, seamlessly run high-concurrency multi-threaded probing across all CDNs,
+        //    clean IPs, and modes, then save the newly connected winning strategy into cache for next time.
+        TunnelStateHolder.updateStatus(TunnelStatus.CONNECTING)
+        autoConnectJob = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                if (!bypassAutoCache) {
+                    val cached = settingsRepository.getLastSuccessfulAutoStrategy()
+                    if (cached != null && isActive) {
+                        TunnelStateHolder.appendLog(
+                            LogLevel.INFO,
+                            "Auto Mode: trying last successful cached route (${cached.name})…",
+                        )
+                        val cachedSettings = cached.applyTo(currentSettings)
+                        launchVpnWithSettings(ctx, cachedSettings, autoStrategyTag = "Cached:${cached.name}")
+
+                        val outcome = awaitAutoAttemptOutcome(timeoutMs = 12_000L)
+                        when (outcome) {
+                            AutoAttemptOutcome.CONNECTED -> {
+                                // Still healthy — keep cached strategy
+                                return@launch
+                            }
+                            AutoAttemptOutcome.CANCELLED -> {
+                                return@launch
+                            }
+                            AutoAttemptOutcome.FAILED_OR_TIMEOUT -> {
+                                TunnelStateHolder.appendLog(
+                                    LogLevel.INFO,
+                                    "Auto Mode: cached route did not connect in time; switching to multi-threaded probe…",
+                                )
+                            }
+                        }
+                    }
                 }
-            }
 
-            val intent = Intent(ctx, PhoenixVpnService::class.java).apply {
-                action = PhoenixVpnService.ACTION_START
-                putExtra(PhoenixVpnIpc.EXTRA_CONFIG_FILE_PATH, ipcPaths.configFilePath)
-                putExtra(PhoenixVpnIpc.EXTRA_SERVER_ENTRIES_FILE_PATH, ipcPaths.serverEntriesFilePath)
-                putExtra(PhoenixVpnIpc.EXTRA_HAS_BOOTSTRAP_SERVERS, bootstrap.isReady)
-                putExtra(PhoenixVpnIpc.EXTRA_PER_APP_MODE, currentSettings.perAppMode.name)
-                putStringArrayListExtra(
-                    PhoenixVpnIpc.EXTRA_SELECTED_PACKAGES,
-                    ArrayList(currentSettings.selectedPackages),
+                if (!isActive) return@launch
+                TunnelStateHolder.appendLog(
+                    LogLevel.INFO,
+                    "Auto Mode: probing CDN pools, clean IPs, and protocols across high-concurrency threads…",
                 )
-                putExtra(PhoenixVpnIpc.EXTRA_LAN_PROXY_ENABLED, currentSettings.lanProxyEnabled)
-                putExtra(PhoenixVpnIpc.EXTRA_SOCKS_PORT, currentSettings.localSocksPort)
-                putExtra(PhoenixVpnIpc.EXTRA_HTTP_PORT, currentSettings.localHttpPort)
-                putExtra(PhoenixVpnIpc.EXTRA_EGRESS_REGION, currentSettings.egressRegion)
-                putExtra(PhoenixVpnIpc.EXTRA_UPSTREAM_ENABLED, currentSettings.upstreamProxyEnabled)
-                putExtra(PhoenixVpnIpc.EXTRA_FRONTING_SUMMARY, frontingSummary)
-            }
-            withContext(Dispatchers.Main) {
-                ContextCompat.startForegroundService(ctx, intent)
+                val strategies = AutoModeOptimizer.discoverRankedStrategies(currentSettings)
+                if (!isActive) return@launch
+
+                for ((index, strategy) in strategies.withIndex()) {
+                    if (!isActive) return@launch
+                    TunnelStateHolder.appendLog(
+                        LogLevel.INFO,
+                        "Auto Mode [${index + 1}/${strategies.size}]: ${strategy.name} (${strategy.scoreMs}ms)",
+                    )
+                    launchVpnWithSettings(ctx, strategy.settings, autoStrategyTag = strategy.name)
+
+                    val isLastStrategy = index == strategies.lastIndex
+                    val outcome = awaitAutoAttemptOutcome(
+                        timeoutMs = if (isLastStrategy) Long.MAX_VALUE else 15_000L,
+                    )
+                    when (outcome) {
+                        AutoAttemptOutcome.CONNECTED -> {
+                            settingsRepository.saveLastSuccessfulAutoStrategy(
+                                CachedAutoStrategy.fromSettings(strategy.name, strategy.settings),
+                            )
+                            TunnelStateHolder.appendLog(
+                                LogLevel.TUNNEL,
+                                "Auto Mode: saved winning route to cache (${strategy.name}).",
+                            )
+                            return@launch
+                        }
+                        AutoAttemptOutcome.CANCELLED -> {
+                            return@launch
+                        }
+                        AutoAttemptOutcome.FAILED_OR_TIMEOUT -> {
+                            if (isLastStrategy) return@launch
+                        }
+                    }
+                }
+            } catch (_: CancellationException) {
+                // Cancelled cleanly by user stop/disconnect
+            } catch (e: Exception) {
+                TunnelStateHolder.appendLog(
+                    LogLevel.WARN,
+                    "Auto Mode fallback to default config: ${e.message}",
+                )
+                launchVpnWithSettings(ctx, currentSettings, autoStrategyTag = "Fallback")
             }
         }
     }
 
+    private enum class AutoAttemptOutcome {
+        CONNECTED,
+        CANCELLED,
+        FAILED_OR_TIMEOUT,
+    }
+
+    private suspend fun awaitAutoAttemptOutcome(timeoutMs: Long): AutoAttemptOutcome {
+        var waitedMs = 0L
+        val stepMs = 450L
+        while (kotlin.coroutines.coroutineContext.isActive && waitedMs < timeoutMs) {
+            delay(stepMs)
+            if (timeoutMs != Long.MAX_VALUE) {
+                waitedMs += stepMs
+            }
+            when (telemetry.value.status) {
+                TunnelStatus.CONNECTED -> return AutoAttemptOutcome.CONNECTED
+                TunnelStatus.DISCONNECTED, TunnelStatus.STOPPING -> return AutoAttemptOutcome.CANCELLED
+                TunnelStatus.ERROR -> return AutoAttemptOutcome.FAILED_OR_TIMEOUT
+                else -> Unit
+            }
+        }
+        return if (kotlin.coroutines.coroutineContext.isActive) {
+            AutoAttemptOutcome.FAILED_OR_TIMEOUT
+        } else {
+            AutoAttemptOutcome.CANCELLED
+        }
+    }
+
+    private suspend fun launchVpnWithSettings(
+        ctx: Application,
+        effectiveSettings: PhoenixSettings,
+        autoStrategyTag: String?,
+    ) {
+        val bootstrap = PsiphonConfigBuilder.analyzeBootstrapReadiness(ctx, effectiveSettings)
+        _bootstrapStatus.value = bootstrap
+
+        val configJson = PsiphonConfigBuilder.buildConfigJson(ctx, effectiveSettings)
+        val serverEntries = PsiphonConfigBuilder.resolveEffectiveServerEntries(ctx, effectiveSettings)
+        val ipcPaths = PsiphonConfigBuilder.writeIpcPayloadFiles(ctx, configJson, serverEntries)
+
+        val frontingSummary = buildString {
+            if (!autoStrategyTag.isNullOrBlank()) {
+                append("AutoMode=").append(autoStrategyTag).append(" | ")
+            }
+            val cleanIpCount = effectiveSettings.parsedCleanFrontingIps().size
+            if (effectiveSettings.domainFrontingEnabled && effectiveSettings.ipFrontingEnabled) {
+                append("Fronting=Domain+IP(${effectiveSettings.frontingCdnProvider.label}")
+                if (cleanIpCount > 0) append(":${cleanIpCount}IPs")
+                append(")")
+            } else if (effectiveSettings.domainFrontingEnabled) {
+                val sni = if (effectiveSettings.frontingEmptySni) "EMPTY_SNI" else effectiveSettings.frontingSniDomain
+                append("Fronting=Domain(${effectiveSettings.frontingCdnProvider.label}:$sni)")
+            } else if (effectiveSettings.ipFrontingEnabled) {
+                append("Fronting=IP(${if (cleanIpCount > 0) "${cleanIpCount}IPs" else "AUTO"})")
+            } else {
+                append("Fronting=OFF")
+            }
+            if (effectiveSettings.multiConnectionEnabled) {
+                append(" MultiConn=${effectiveSettings.multiConnectionCount}x")
+            }
+        }
+
+        val intent = Intent(ctx, PhoenixVpnService::class.java).apply {
+            action = PhoenixVpnService.ACTION_START
+            putExtra(PhoenixVpnIpc.EXTRA_CONFIG_FILE_PATH, ipcPaths.configFilePath)
+            putExtra(PhoenixVpnIpc.EXTRA_SERVER_ENTRIES_FILE_PATH, ipcPaths.serverEntriesFilePath)
+            putExtra(PhoenixVpnIpc.EXTRA_HAS_BOOTSTRAP_SERVERS, bootstrap.isReady)
+            putExtra(PhoenixVpnIpc.EXTRA_PER_APP_MODE, effectiveSettings.perAppMode.name)
+            putStringArrayListExtra(
+                PhoenixVpnIpc.EXTRA_SELECTED_PACKAGES,
+                ArrayList(effectiveSettings.selectedPackages),
+            )
+            putExtra(PhoenixVpnIpc.EXTRA_LAN_PROXY_ENABLED, effectiveSettings.lanProxyEnabled)
+            putExtra(PhoenixVpnIpc.EXTRA_SOCKS_PORT, effectiveSettings.localSocksPort)
+            putExtra(PhoenixVpnIpc.EXTRA_HTTP_PORT, effectiveSettings.localHttpPort)
+            putExtra(PhoenixVpnIpc.EXTRA_EGRESS_REGION, effectiveSettings.egressRegion)
+            putExtra(PhoenixVpnIpc.EXTRA_UPSTREAM_ENABLED, effectiveSettings.upstreamProxyEnabled)
+            putExtra(PhoenixVpnIpc.EXTRA_FRONTING_SUMMARY, frontingSummary)
+        }
+        withContext(Dispatchers.Main) {
+            ContextCompat.startForegroundService(ctx, intent)
+        }
+    }
+
     fun stopVpnService() {
+        val wasAutoProbing = autoConnectJob?.isActive == true
+        autoConnectJob?.cancel()
+        autoConnectJob = null
+        if (wasAutoProbing && telemetry.value.status == TunnelStatus.CONNECTING) {
+            TunnelStateHolder.updateStatus(TunnelStatus.DISCONNECTED)
+        }
         val ctx = getApplication<Application>()
         val intent = Intent(ctx, PhoenixVpnService::class.java).apply {
             action = PhoenixVpnService.ACTION_STOP
@@ -257,6 +408,11 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun reconnectVpnService() {
+        if (settings.value.autoModeEnabled) {
+            // Reconnect explicitly triggers a fresh route discovery rather than repeating a slow/stalled route
+            startVpnService(bypassAutoCache = true)
+            return
+        }
         val ctx = getApplication<Application>()
         val intent = Intent(ctx, PhoenixVpnService::class.java).apply {
             action = PhoenixVpnService.ACTION_RECONNECT
@@ -264,8 +420,25 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
         ctx.startService(intent)
     }
 
-    fun setLanguage(language: AppLanguage) {
-        viewModelScope.launch { settingsRepository.setLanguage(language) }
+    fun setAutoModeEnabled(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.setAutoModeEnabled(enabled) }
+    }
+
+    fun setLanguagePreference(pref: LanguagePreference) {
+        viewModelScope.launch { settingsRepository.setLanguagePreference(pref) }
+    }
+
+    fun setThemeMode(mode: ThemeMode) {
+        viewModelScope.launch { settingsRepository.setThemeMode(mode) }
+    }
+
+    fun toggleDarkLightFromHeader(isCurrentlyDark: Boolean) {
+        val target = if (isCurrentlyDark) ThemeMode.LIGHT else ThemeMode.DARK
+        viewModelScope.launch { settingsRepository.setThemeMode(target) }
+    }
+
+    fun setColorPalette(palette: PhoenixColorPalette) {
+        viewModelScope.launch { settingsRepository.setColorPalette(palette) }
     }
 
     fun setEgressRegion(regionCode: String) {
@@ -355,6 +528,16 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun updateMultiConnection(enabled: Boolean, count: Int) {
+        viewModelScope.launch {
+            settingsRepository.updateMultiConnection(enabled, count)
+            TunnelStateHolder.appendLog(
+                LogLevel.INFO,
+                if (enabled) "Multi-Connection enabled (${count}x parallel clean-IP tunnels)." else "Multi-Connection disabled.",
+            )
+        }
+    }
+
     fun startFrontingIpScan(
         provider: FrontingCdnProvider,
         fullScan: Boolean,
@@ -364,6 +547,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
         customCidr: String,
     ) {
         scanJob?.cancel()
+        uploadBatchJob?.cancel()
         val cidrs = buildList {
             val custom = customCidr.trim()
             if (custom.isNotBlank() && FrontingIpScanner.isValidCidr(custom)) {
@@ -418,10 +602,124 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
         _scanProgress.value = _scanProgress.value.copy(isScanning = false)
     }
 
-    fun selectScannedFrontingIp(ip: String, provider: FrontingCdnProvider) {
+    fun toggleScannedFrontingIp(ip: String, provider: FrontingCdnProvider) {
         viewModelScope.launch {
-            settingsRepository.applyScannedFrontingIp(ip, provider)
-            TunnelStateHolder.appendLog(LogLevel.TUNNEL, "Selected clean IP Fronting gateway: $ip (${provider.label})")
+            val multi = settings.value.multiConnectionEnabled
+            settingsRepository.toggleScannedFrontingIp(ip, provider, multiMode = multi)
+            TunnelStateHolder.appendLog(
+                LogLevel.TUNNEL,
+                if (multi) "Toggled clean IP in Multi-Connection pool: $ip (${provider.label})" else "Selected clean IP Fronting gateway: $ip (${provider.label})",
+            )
+        }
+    }
+
+    fun selectTopScannedIps(count: Int) {
+        viewModelScope.launch {
+            val results = _scanProgress.value.results
+            if (results.isEmpty()) return@launch
+            // Prefer fastest upload-tested IPs first if upload tests were run, otherwise lowest latency
+            val ranked = results.sortedWith(
+                compareByDescending<com.example.model.ScannedIpResult> { it.uploadSpeedKbps ?: -1L }
+                    .thenBy { it.latencyMs },
+            ).take(count.coerceIn(2, 6))
+            val provider = ranked.first().provider
+            val ips = ranked.map { it.ip }
+            settingsRepository.applyMultipleScannedIps(ips, provider)
+            TunnelStateHolder.appendLog(
+                LogLevel.TUNNEL,
+                "Applied top ${ips.size} clean IPs for Multi-Connection: ${ips.joinToString(", ")}",
+            )
+        }
+    }
+
+    fun testScannedIpUploadSpeed(ip: String) {
+        val currentSettings = settings.value
+        val target = _scanProgress.value.results.firstOrNull { it.ip == ip } ?: return
+        if (target.isTestingUpload) return
+
+        viewModelScope.launch {
+            runUploadTestForSingleIp(
+                ip = ip,
+                provider = target.provider,
+                sniDomain = currentSettings.frontingSniDomain,
+                emptySni = currentSettings.frontingEmptySni,
+                meekHost = currentSettings.frontingMeekHost,
+            )
+        }
+    }
+
+    fun testAllScannedIpsUploadSpeed() {
+        uploadBatchJob?.cancel()
+        val currentSettings = settings.value
+        val targets = _scanProgress.value.results.take(8)
+        if (targets.isEmpty()) return
+
+        uploadBatchJob = viewModelScope.launch {
+            TunnelStateHolder.appendLog(
+                LogLevel.INFO,
+                "Running upload speed test on top ${targets.size} clean IPs…",
+            )
+            for (item in targets) {
+                runUploadTestForSingleIp(
+                    ip = item.ip,
+                    provider = item.provider,
+                    sniDomain = currentSettings.frontingSniDomain,
+                    emptySni = currentSettings.frontingEmptySni,
+                    meekHost = currentSettings.frontingMeekHost,
+                )
+            }
+        }
+    }
+
+    private suspend fun runUploadTestForSingleIp(
+        ip: String,
+        provider: FrontingCdnProvider,
+        sniDomain: String,
+        emptySni: Boolean,
+        meekHost: String,
+    ) {
+        _scanProgress.update { progress ->
+            progress.copy(
+                results = progress.results.map {
+                    if (it.ip == ip) it.copy(isTestingUpload = true, uploadError = null) else it
+                },
+            )
+        }
+        val result = withContext(Dispatchers.IO) {
+            FrontingIpScanner.measureIpUploadSpeed(
+                ip = ip,
+                provider = provider,
+                sniDomain = sniDomain,
+                emptySni = emptySni,
+                meekFrontingHost = meekHost,
+            )
+        }
+        _scanProgress.update { progress ->
+            progress.copy(
+                results = progress.results.map { item ->
+                    if (item.ip != ip) item
+                    else result.fold(
+                        onSuccess = { kbps ->
+                            item.copy(
+                                isTestingUpload = false,
+                                uploadSpeedKbps = kbps,
+                                uploadError = null,
+                            )
+                        },
+                        onFailure = { err ->
+                            item.copy(
+                                isTestingUpload = false,
+                                uploadError = err.message ?: "Failed",
+                            )
+                        },
+                    )
+                },
+            )
+        }
+        result.onSuccess { kbps ->
+            TunnelStateHolder.appendLog(LogLevel.TUNNEL, "Upload speed test $ip: $kbps KB/s")
+        }.onFailure { err ->
+            TunnelStateHolder.appendLog(LogLevel.WARN, "Upload speed test failed for $ip: ${err.message}")
         }
     }
 
@@ -532,7 +830,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch(Dispatchers.IO) {
             val trimmed = rawUrl.trim()
             val parsedUrl = runCatching { URL(trimmed) }.getOrNull()
-            if (parsedUrl == null || (parsedUrl.protocol != "https" && parsedUrl.protocol != "http")) {
+            if (parsedUrl == null || parsedUrl.protocol != "https") {
                 TunnelStateHolder.appendLog(LogLevel.ERROR, "Invalid config URL: must start with https://")
                 withContext(Dispatchers.Main) { onComplete(false) }
                 return@launch
@@ -551,7 +849,6 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                         throw IllegalStateException("HTTP ${conn.responseCode}")
                     }
                     conn.inputStream.use { input ->
-                        // Cap download to 5 MB to protect memory
                         val buffer = ByteArray(8192)
                         val out = java.io.ByteArrayOutputStream()
                         var total = 0
@@ -598,7 +895,6 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                 TunnelStateHolder.appendLog(LogLevel.TUNNEL, "Downloaded psiphon_config.json from URL (${text.length} bytes).")
                 true
             } else if (!text.startsWith("<")) {
-                // Reject HTML error pages; accept raw/base64/hex server entries
                 settingsRepository.updateCustomCoreConfig(current.customPsiphonConfigJson, text)
                 val lineCount = text.lines().count { it.isNotBlank() }
                 TunnelStateHolder.appendLog(LogLevel.TUNNEL, "Downloaded server entries from URL ($lineCount lines).")
@@ -616,16 +912,13 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
     fun resetPsiphonCache(onComplete: (Boolean) -> Unit) {
         viewModelScope.launch(Dispatchers.IO) {
             val ok = PsiphonConfigBuilder.resetPsiphonDataStore(getApplication())
+            settingsRepository.clearLastSuccessfulAutoStrategy()
             if (ok) {
-                TunnelStateHolder.appendLog(LogLevel.INFO, "Cleared Psiphon datastore cache (psiphon_core).")
+                TunnelStateHolder.appendLog(LogLevel.INFO, "Cleared Psiphon datastore & Auto Mode route cache.")
             }
             refreshBootstrapStatus()
             withContext(Dispatchers.Main) { onComplete(ok) }
         }
-    }
-
-    fun setUseDarkTheme(dark: Boolean) {
-        viewModelScope.launch { settingsRepository.setUseDarkTheme(dark) }
     }
 
     fun clearLogs() {

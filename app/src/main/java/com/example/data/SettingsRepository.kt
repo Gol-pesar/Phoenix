@@ -10,14 +10,18 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
-import com.example.model.AppLanguage
+import com.example.model.CachedAutoStrategy
 import com.example.model.FrontingCdnProvider
+import com.example.model.LanguagePreference
 import com.example.model.PerAppMode
+import com.example.model.PhoenixColorPalette
 import com.example.model.PhoenixSettings
+import com.example.model.ThemeMode
 import com.example.model.TlsProfilePreset
 import com.example.model.TunnelProtocolPreset
 import com.example.model.UpstreamProxyProtocol
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 
 private val Context.phoenixDataStore: DataStore<Preferences> by preferencesDataStore(name = "phoenix_settings")
@@ -25,7 +29,11 @@ private val Context.phoenixDataStore: DataStore<Preferences> by preferencesDataS
 class SettingsRepository(private val context: Context) {
 
     private object Keys {
-        val LANGUAGE = stringPreferencesKey("language")
+        val AUTO_MODE_ENABLED = booleanPreferencesKey("auto_mode_enabled")
+        val LAST_SUCCESSFUL_AUTO_STRATEGY_JSON = stringPreferencesKey("last_successful_auto_strategy_json")
+        val LANGUAGE_PREF = stringPreferencesKey("language_preference")
+        val THEME_MODE = stringPreferencesKey("theme_mode")
+        val COLOR_PALETTE = stringPreferencesKey("color_palette")
         val EGRESS_REGION = stringPreferencesKey("egress_region")
         val PER_APP_MODE = stringPreferencesKey("per_app_mode")
         val SELECTED_PACKAGES = stringSetPreferencesKey("selected_packages")
@@ -41,6 +49,8 @@ class SettingsRepository(private val context: Context) {
         val UPSTREAM_PASSWORD = stringPreferencesKey("upstream_password")
         val DOMAIN_FRONTING_ENABLED = booleanPreferencesKey("domain_fronting_enabled")
         val IP_FRONTING_ENABLED = booleanPreferencesKey("ip_fronting_enabled")
+        val MULTI_CONNECTION_ENABLED = booleanPreferencesKey("multi_connection_enabled")
+        val MULTI_CONNECTION_COUNT = intPreferencesKey("multi_connection_count")
         val FRONTING_CDN_PROVIDER = stringPreferencesKey("fronting_cdn_provider")
         val FRONTING_SNI_DOMAIN = stringPreferencesKey("fronting_sni_domain")
         val FRONTING_EMPTY_SNI = booleanPreferencesKey("fronting_empty_sni")
@@ -53,13 +63,15 @@ class SettingsRepository(private val context: Context) {
         val DISABLE_TIMEOUTS = booleanPreferencesKey("disable_timeouts")
         val CUSTOM_CONFIG_JSON = stringPreferencesKey("custom_config_json")
         val EMBEDDED_SERVER_ENTRIES = stringPreferencesKey("embedded_server_entries")
-        val USE_DARK_THEME = booleanPreferencesKey("use_dark_theme")
     }
 
     val settingsFlow: Flow<PhoenixSettings> = context.phoenixDataStore.data.map { prefs ->
         val cdn = FrontingCdnProvider.fromName(prefs[Keys.FRONTING_CDN_PROVIDER] ?: FrontingCdnProvider.AKAMAI.name)
         PhoenixSettings(
-            language = AppLanguage.fromCode(prefs[Keys.LANGUAGE] ?: AppLanguage.FA.code),
+            autoModeEnabled = prefs[Keys.AUTO_MODE_ENABLED] ?: true,
+            languagePreference = LanguagePreference.fromCode(prefs[Keys.LANGUAGE_PREF]),
+            themeMode = ThemeMode.fromKey(prefs[Keys.THEME_MODE]),
+            colorPalette = PhoenixColorPalette.fromKey(prefs[Keys.COLOR_PALETTE]),
             egressRegion = prefs[Keys.EGRESS_REGION] ?: "",
             perAppMode = prefs[Keys.PER_APP_MODE]?.let {
                 runCatching { PerAppMode.valueOf(it) }.getOrNull()
@@ -77,6 +89,8 @@ class SettingsRepository(private val context: Context) {
             upstreamPassword = prefs[Keys.UPSTREAM_PASSWORD] ?: "",
             domainFrontingEnabled = prefs[Keys.DOMAIN_FRONTING_ENABLED] ?: false,
             ipFrontingEnabled = prefs[Keys.IP_FRONTING_ENABLED] ?: false,
+            multiConnectionEnabled = prefs[Keys.MULTI_CONNECTION_ENABLED] ?: false,
+            multiConnectionCount = (prefs[Keys.MULTI_CONNECTION_COUNT] ?: 3).coerceIn(2, 4),
             frontingCdnProvider = cdn,
             frontingSniDomain = prefs[Keys.FRONTING_SNI_DOMAIN] ?: cdn.defaultSni,
             frontingEmptySni = prefs[Keys.FRONTING_EMPTY_SNI] ?: false,
@@ -89,12 +103,40 @@ class SettingsRepository(private val context: Context) {
             disableTimeouts = prefs[Keys.DISABLE_TIMEOUTS] ?: false,
             customPsiphonConfigJson = prefs[Keys.CUSTOM_CONFIG_JSON] ?: "",
             embeddedServerEntries = prefs[Keys.EMBEDDED_SERVER_ENTRIES] ?: "",
-            useDarkTheme = prefs[Keys.USE_DARK_THEME] ?: true,
         )
     }
 
-    suspend fun setLanguage(language: AppLanguage) {
-        context.phoenixDataStore.edit { it[Keys.LANGUAGE] = language.code }
+    suspend fun setAutoModeEnabled(enabled: Boolean) {
+        context.phoenixDataStore.edit { it[Keys.AUTO_MODE_ENABLED] = enabled }
+    }
+
+    suspend fun getLastSuccessfulAutoStrategy(): CachedAutoStrategy? {
+        val raw = context.phoenixDataStore.data.map { it[Keys.LAST_SUCCESSFUL_AUTO_STRATEGY_JSON] }.first()
+        return CachedAutoStrategy.fromJsonString(raw)
+    }
+
+    suspend fun saveLastSuccessfulAutoStrategy(strategy: CachedAutoStrategy) {
+        context.phoenixDataStore.edit {
+            it[Keys.LAST_SUCCESSFUL_AUTO_STRATEGY_JSON] = strategy.toJsonString()
+        }
+    }
+
+    suspend fun clearLastSuccessfulAutoStrategy() {
+        context.phoenixDataStore.edit {
+            it.remove(Keys.LAST_SUCCESSFUL_AUTO_STRATEGY_JSON)
+        }
+    }
+
+    suspend fun setLanguagePreference(pref: LanguagePreference) {
+        context.phoenixDataStore.edit { it[Keys.LANGUAGE_PREF] = pref.code }
+    }
+
+    suspend fun setThemeMode(mode: ThemeMode) {
+        context.phoenixDataStore.edit { it[Keys.THEME_MODE] = mode.key }
+    }
+
+    suspend fun setColorPalette(palette: PhoenixColorPalette) {
+        context.phoenixDataStore.edit { it[Keys.COLOR_PALETTE] = palette.key }
     }
 
     suspend fun setEgressRegion(regionCode: String) {
@@ -173,11 +215,45 @@ class SettingsRepository(private val context: Context) {
         }
     }
 
-    suspend fun applyScannedFrontingIp(ip: String, provider: FrontingCdnProvider) {
+    suspend fun updateMultiConnection(enabled: Boolean, count: Int) {
+        context.phoenixDataStore.edit { prefs ->
+            prefs[Keys.MULTI_CONNECTION_ENABLED] = enabled
+            prefs[Keys.MULTI_CONNECTION_COUNT] = count.coerceIn(2, 4)
+        }
+    }
+
+    suspend fun toggleScannedFrontingIp(ip: String, provider: FrontingCdnProvider, multiMode: Boolean) {
+        val clean = ip.trim()
+        if (clean.isBlank()) return
         context.phoenixDataStore.edit { prefs ->
             prefs[Keys.IP_FRONTING_ENABLED] = true
             prefs[Keys.FRONTING_CDN_PROVIDER] = provider.name
-            prefs[Keys.FRONTING_CLEAN_IP] = ip.trim()
+            if (multiMode) {
+                val existing = (prefs[Keys.FRONTING_CLEAN_IP] ?: "")
+                    .split(',', '\n', ';', ' ')
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                    .toMutableList()
+                if (clean in existing) {
+                    existing.remove(clean)
+                } else {
+                    existing.add(clean)
+                }
+                prefs[Keys.FRONTING_CLEAN_IP] = existing.distinct().joinToString("\n")
+            } else {
+                prefs[Keys.FRONTING_CLEAN_IP] = clean
+            }
+        }
+    }
+
+    suspend fun applyMultipleScannedIps(ips: List<String>, provider: FrontingCdnProvider) {
+        val distinct = ips.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (distinct.isEmpty()) return
+        context.phoenixDataStore.edit { prefs ->
+            prefs[Keys.IP_FRONTING_ENABLED] = true
+            prefs[Keys.MULTI_CONNECTION_ENABLED] = true
+            prefs[Keys.FRONTING_CDN_PROVIDER] = provider.name
+            prefs[Keys.FRONTING_CLEAN_IP] = distinct.joinToString("\n")
         }
     }
 
@@ -200,9 +276,5 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.CUSTOM_CONFIG_JSON] = configJson
             prefs[Keys.EMBEDDED_SERVER_ENTRIES] = serverEntries
         }
-    }
-
-    suspend fun setUseDarkTheme(dark: Boolean) {
-        context.phoenixDataStore.edit { it[Keys.USE_DARK_THEME] = dark }
     }
 }

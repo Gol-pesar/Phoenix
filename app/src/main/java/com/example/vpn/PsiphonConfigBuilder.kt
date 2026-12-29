@@ -178,12 +178,18 @@ object PsiphonConfigBuilder {
                         listOf(
                             "FRONTED-MEEK-OSSH",
                             "FRONTED-MEEK-HTTP-OSSH",
-                            "FRONTED-MEEK-TLS-OSSH",
                             "FRONTED-MEEK-QUIC-OSSH",
                         ),
                     ),
                 )
             }
+        }
+
+        // Multi-Connection mode: run parallel Psiphon tunnels simultaneously across multiple clean IPs
+        if (settings.multiConnectionEnabled) {
+            val poolSize = settings.multiConnectionCount.coerceIn(2, 4)
+            root.put("TunnelPoolSize", poolSize)
+            root.put("ConnectionWorkerPoolSize", (poolSize * 4).coerceAtLeast(10))
         }
 
         val hasExplicitFrontingPatch = (settings.domainFrontingEnabled &&
@@ -306,6 +312,7 @@ object PsiphonConfigBuilder {
             (settings.ipFrontingEnabled && cleanIps.isNotEmpty())
         if (!hasExplicitOverride) return trimmed
 
+        var frontedEntryIndex = 0
         val processedLines = trimmed.lines().mapNotNull { line ->
             val cleanLine = line.trim()
             if (cleanLine.isEmpty()) return@mapNotNull null
@@ -322,6 +329,16 @@ object PsiphonConfigBuilder {
                 return@mapNotNull cleanLine
             }
 
+            // When Multi-Connection is active with multiple clean IPs, rotate the IP list per entry
+            // so concurrent tunnels in the pool distribute traffic across distinct clean IPs simultaneously.
+            val entryIps = if (settings.multiConnectionEnabled && cleanIps.size > 1) {
+                val shift = frontedEntryIndex % cleanIps.size
+                cleanIps.drop(shift) + cleanIps.take(shift)
+            } else {
+                cleanIps
+            }
+            frontedEntryIndex++
+
             val patched = patchServerEntryJson(
                 json = decoded.json,
                 domainFrontingEnabled = settings.domainFrontingEnabled,
@@ -329,7 +346,7 @@ object PsiphonConfigBuilder {
                 sniDomain = sniDomain,
                 emptySni = settings.frontingEmptySni,
                 meekHost = meekHost,
-                cleanIps = cleanIps,
+                cleanIps = entryIps,
             )
             encodeHex(decoded.prefix + patched.toString())
         }

@@ -6,11 +6,15 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -20,7 +24,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -46,9 +53,14 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -59,10 +71,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.i18n.LocalAppStrings
+import com.example.i18n.PhoenixStrings
 import com.example.model.AppLanguage
 import com.example.model.FrontingCdnProvider
 import com.example.model.IpScanProgress
+import com.example.model.LanguagePreference
+import com.example.model.PhoenixColorPalette
 import com.example.model.PhoenixSettings
+import com.example.model.ThemeMode
 import com.example.model.TlsProfilePreset
 import com.example.model.TunnelProtocolPreset
 import com.example.model.UpstreamProxyProtocol
@@ -75,6 +91,18 @@ import com.example.vpn.BootstrapConfigStatus
 import com.example.vpn.PsiphonConfigBuilder
 
 private const val PSIPHON_RELEASES_URL = "https://github.com/Psiphon-Labs/psiphon-tunnel-core/releases"
+
+private enum class SettingsCategory(
+    val icon: ImageVector,
+    val labelOf: (PhoenixStrings) -> String,
+    val tag: String,
+) {
+    FRONTING(PhoenixIcons.Bolt, { it.catFronting }, "cat_fronting"),
+    PROTOCOL(PhoenixIcons.Tune, { it.catProtocol }, "cat_protocol"),
+    NETWORK(PhoenixIcons.Router, { it.catNetwork }, "cat_network"),
+    APPEARANCE(PhoenixIcons.Palette, { it.catAppearance }, "cat_appearance"),
+    CORE(PhoenixIcons.Terminal, { it.catCore }, "cat_core"),
+}
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -105,6 +133,7 @@ fun ProxySettingsScreen(
         cleanIp: String,
         customCidr: String,
     ) -> Unit,
+    onSaveMultiConnection: (enabled: Boolean, count: Int) -> Unit,
     onStartFrontingScan: (
         provider: FrontingCdnProvider,
         fullScan: Boolean,
@@ -114,7 +143,10 @@ fun ProxySettingsScreen(
         customCidr: String,
     ) -> Unit,
     onStopFrontingScan: () -> Unit,
-    onSelectScannedIp: (ip: String, provider: FrontingCdnProvider) -> Unit,
+    onToggleScannedIp: (ip: String, provider: FrontingCdnProvider) -> Unit,
+    onSelectTopScannedIps: (count: Int) -> Unit,
+    onTestIpUploadSpeed: (ip: String) -> Unit,
+    onTestAllIpUploads: () -> Unit,
     onImportCleanIpsFile: (uri: Uri) -> Unit,
     onSaveTunnelTuning: (
         protocolPreset: TunnelProtocolPreset,
@@ -126,14 +158,17 @@ fun ProxySettingsScreen(
     onImportCoreFile: (uri: Uri, isServerEntriesFile: Boolean) -> Unit,
     onImportConfigUrl: (url: String, onDone: (Boolean) -> Unit) -> Unit,
     onResetPsiphonCache: () -> Unit,
-    onSelectLanguage: (AppLanguage) -> Unit,
-    onToggleDarkTheme: (Boolean) -> Unit,
+    onSelectLanguagePreference: (LanguagePreference) -> Unit,
+    onSelectThemeMode: (ThemeMode) -> Unit,
+    onSelectColorPalette: (PhoenixColorPalette) -> Unit,
     onCopyText: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val strings = LocalAppStrings.current
     val cs = MaterialTheme.colorScheme
     val context = LocalContext.current
+
+    var selectedCategory by rememberSaveable { mutableStateOf(SettingsCategory.FRONTING) }
 
     val importConfigJsonLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
@@ -147,7 +182,6 @@ fun ProxySettingsScreen(
         if (uri != null) onImportCoreFile(uri, true)
     }
 
-    // Local editable state synchronized with DataStore
     var lanEnabled by remember(settings.lanProxyEnabled) { mutableStateOf(settings.lanProxyEnabled) }
     var socksPortText by remember(settings.localSocksPort) { mutableStateOf(settings.localSocksPort.toString()) }
     var httpPortText by remember(settings.localHttpPort) { mutableStateOf(settings.localHttpPort.toString()) }
@@ -173,743 +207,963 @@ fun ProxySettingsScreen(
     ) {
         Column(
             modifier = Modifier
-                .widthIn(max = 600.dp)
-                .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 18.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+                .widthIn(max = 620.dp)
+                .fillMaxSize(),
         ) {
-            Text(
-                text = strings.proxyScreenTitle,
-                style = MaterialTheme.typography.headlineSmall,
-                color = cs.onSurface,
-            )
-
-            // 0. Domain Fronting & IP Fronting + Anycast CDN IP Scanner (5 CDNs)
-            FrontingSectionCard(
-                settings = settings,
-                scanProgress = scanProgress,
-                onSaveFronting = onSaveFronting,
-                onStartScan = onStartFrontingScan,
-                onStopScan = onStopFrontingScan,
-                onSelectScannedIp = onSelectScannedIp,
-                onImportCleanIpsFile = onImportCleanIpsFile,
-            )
-
-            // 0.5. Tunnel Protocol, TLS Fingerprint & Timeout Tuning (Shir-o-Khorshid style)
-            TunnelTuningSectionCard(
-                settings = settings,
-                onSaveTunnelTuning = onSaveTunnelTuning,
-            )
-
-            // 1. LAN Proxy Card
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = MaterialTheme.shapes.large,
-                color = cs.surfaceContainer,
-                border = BorderStroke(
-                    1.dp,
-                    if (lanEnabled) cs.tertiary.copy(alpha = 0.55f) else cs.outline.copy(alpha = 0.5f),
-                ),
+            // Header + Categorized Pill Strip
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 12.dp, bottom = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                Text(
+                    text = strings.settingsScreenTitle,
+                    style = MaterialTheme.typography.headlineMedium,
+                    color = cs.onSurface,
+                    modifier = Modifier.padding(horizontal = 20.dp),
+                )
+
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = 18.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        Icon(
-                            imageVector = PhoenixIcons.Router,
-                            contentDescription = strings.lanProxyTitle,
-                            tint = if (lanEnabled) cs.tertiary else cs.primary,
-                            modifier = Modifier.size(24.dp),
-                        )
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = strings.lanProxyTitle,
-                                style = MaterialTheme.typography.titleMedium,
-                                color = cs.onSurface,
-                            )
-                            Text(
-                                text = strings.lanProxySubtitle,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = cs.onSurfaceVariant,
-                            )
-                        }
-                        Switch(
-                            checked = lanEnabled,
-                            onCheckedChange = { checked ->
-                                lanEnabled = checked
-                                onSaveLanProxy(
-                                    checked,
-                                    socksPortText.toIntOrNull() ?: settings.localSocksPort,
-                                    httpPortText.toIntOrNull() ?: settings.localHttpPort,
-                                )
-                            },
-                            modifier = Modifier.testTag("lan_proxy_switch"),
-                        )
-                    }
-
-                    // Detected LAN IP banner
-                    Surface(
-                        shape = MaterialTheme.shapes.medium,
-                        color = cs.surfaceContainerHigh,
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
+                    items(SettingsCategory.entries) { category ->
+                        val active = selectedCategory == category
+                        Surface(
+                            onClick = { selectedCategory = category },
+                            shape = RoundedCornerShape(14.dp),
+                            color = if (active) cs.primary else cs.surfaceContainer,
+                            border = BorderStroke(
+                                1.dp,
+                                if (active) cs.primary else cs.outline.copy(alpha = 0.4f),
+                            ),
+                            modifier = Modifier.testTag(category.tag),
                         ) {
-                            Column {
-                                Text(
-                                    text = strings.detectedLanIp,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = cs.onSurfaceVariant,
-                                )
-                                Text(
-                                    text = lanIp,
-                                    fontFamily = MonoFontFamily,
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = cs.tertiary,
-                                )
-                            }
-                            IconButton(onClick = onRefreshLanIp) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                            ) {
                                 Icon(
-                                    imageVector = Icons.Rounded.Refresh,
-                                    contentDescription = strings.detectedLanIp,
-                                    tint = cs.onSurfaceVariant,
+                                    imageVector = category.icon,
+                                    contentDescription = category.labelOf(strings),
+                                    tint = if (active) cs.onPrimary else cs.primary,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Text(
+                                    text = category.labelOf(strings),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = if (active) cs.onPrimary else cs.onSurface,
+                                    maxLines = 1,
                                 )
                             }
-                        }
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        OutlinedTextField(
-                            value = socksPortText,
-                            onValueChange = { input ->
-                                val filtered = input.filter { it.isDigit() }.take(5)
-                                socksPortText = filtered
-                                filtered.toIntOrNull()?.takeIf { it in 1024..65535 }?.let { port ->
-                                    onSaveLanProxy(lanEnabled, port, httpPortText.toIntOrNull() ?: settings.localHttpPort)
-                                }
-                            },
-                            label = { Text(strings.socksPortLabel) },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("socks_port_input"),
-                        )
-                        OutlinedTextField(
-                            value = httpPortText,
-                            onValueChange = { input ->
-                                val filtered = input.filter { it.isDigit() }.take(5)
-                                httpPortText = filtered
-                                filtered.toIntOrNull()?.takeIf { it in 1024..65535 }?.let { port ->
-                                    onSaveLanProxy(lanEnabled, socksPortText.toIntOrNull() ?: settings.localSocksPort, port)
-                                }
-                            },
-                            label = { Text(strings.httpPortLabel) },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("http_port_input"),
-                        )
-                    }
-
-                    AnimatedVisibility(visible = lanEnabled) {
-                        val sPort = socksPortText.toIntOrNull() ?: settings.localSocksPort
-                        val hPort = httpPortText.toIntOrNull() ?: settings.localHttpPort
-                        val lanSocks = "socks5://$lanIp:$sPort"
-                        val lanHttp = "http://$lanIp:$hPort"
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(
-                                text = strings.lanEndpointsHint,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = cs.onSurfaceVariant,
-                            )
-                            LanCopyChip(uri = lanSocks, copyLabel = strings.copy, onCopy = { onCopyText(lanSocks) })
-                            LanCopyChip(uri = lanHttp, copyLabel = strings.copy, onCopy = { onCopyText(lanHttp) })
                         }
                     }
                 }
             }
 
-            // 2. Upstream Proxy Card
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = MaterialTheme.shapes.large,
-                color = cs.surfaceContainer,
-                border = BorderStroke(
-                    1.dp,
-                    if (upstreamEnabled) cs.secondary.copy(alpha = 0.55f) else cs.outline.copy(alpha = 0.5f),
-                ),
+            // Active Category Content Pane
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 18.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        Icon(
-                            imageVector = PhoenixIcons.Hub,
-                            contentDescription = strings.upstreamProxyTitle,
-                            tint = if (upstreamEnabled) cs.secondary else cs.primary,
-                            modifier = Modifier.size(24.dp),
-                        )
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = strings.upstreamProxyTitle,
-                                style = MaterialTheme.typography.titleMedium,
-                                color = cs.onSurface,
-                            )
-                            Text(
-                                text = strings.upstreamProxySubtitle,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = cs.onSurfaceVariant,
-                            )
-                        }
-                        Switch(
-                            checked = upstreamEnabled,
-                            onCheckedChange = { checked ->
-                                upstreamEnabled = checked
-                                onSaveUpstreamProxy(
-                                    checked,
-                                    upstreamProtocol,
-                                    upstreamHost,
-                                    upstreamPortText.toIntOrNull() ?: 8080,
-                                    upstreamUser,
-                                    upstreamPass,
-                                )
-                            },
-                            modifier = Modifier.testTag("upstream_proxy_switch"),
+                when (selectedCategory) {
+                    SettingsCategory.FRONTING -> {
+                        FrontingSectionCard(
+                            settings = settings,
+                            scanProgress = scanProgress,
+                            onSaveFronting = onSaveFronting,
+                            onSaveMultiConnection = onSaveMultiConnection,
+                            onStartScan = onStartFrontingScan,
+                            onStopScan = onStopFrontingScan,
+                            onToggleScannedIp = onToggleScannedIp,
+                            onSelectTopScannedIps = onSelectTopScannedIps,
+                            onTestIpUploadSpeed = onTestIpUploadSpeed,
+                            onTestAllIpUploads = onTestAllIpUploads,
+                            onImportCleanIpsFile = onImportCleanIpsFile,
                         )
                     }
 
-                    AnimatedVisibility(visible = upstreamEnabled) {
-                        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                            Text(
-                                text = strings.protocolLabel,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = cs.onSurfaceVariant,
-                            )
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                UpstreamProxyProtocol.entries.forEach { proto ->
-                                    FilterChip(
-                                        selected = upstreamProtocol == proto,
-                                        onClick = {
-                                            upstreamProtocol = proto
+                    SettingsCategory.PROTOCOL -> {
+                        TunnelTuningSectionCard(
+                            settings = settings,
+                            onSaveTunnelTuning = onSaveTunnelTuning,
+                        )
+                    }
+
+                    SettingsCategory.NETWORK -> {
+                        // LAN Proxy Card
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = MaterialTheme.shapes.large,
+                            color = cs.surfaceContainer,
+                            border = BorderStroke(
+                                1.dp,
+                                if (lanEnabled) cs.tertiary.copy(alpha = 0.55f) else cs.outline.copy(alpha = 0.4f),
+                            ),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(40.dp)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(if (lanEnabled) cs.tertiary.copy(alpha = 0.16f) else cs.surfaceContainerHigh),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(
+                                            imageVector = PhoenixIcons.Router,
+                                            contentDescription = strings.lanProxyTitle,
+                                            tint = if (lanEnabled) cs.tertiary else cs.primary,
+                                            modifier = Modifier.size(22.dp),
+                                        )
+                                    }
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = strings.lanProxyTitle,
+                                            style = MaterialTheme.typography.titleMedium,
+                                            color = cs.onSurface,
+                                        )
+                                        Text(
+                                            text = strings.lanProxySubtitle,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = cs.onSurfaceVariant,
+                                        )
+                                    }
+                                    Switch(
+                                        checked = lanEnabled,
+                                        onCheckedChange = { checked ->
+                                            lanEnabled = checked
+                                            onSaveLanProxy(
+                                                checked,
+                                                socksPortText.toIntOrNull() ?: settings.localSocksPort,
+                                                httpPortText.toIntOrNull() ?: settings.localHttpPort,
+                                            )
+                                        },
+                                        modifier = Modifier.testTag("lan_proxy_switch"),
+                                    )
+                                }
+
+                                Surface(
+                                    shape = MaterialTheme.shapes.medium,
+                                    color = cs.surfaceContainerHigh,
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        Column {
+                                            Text(
+                                                text = strings.detectedLanIp,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = cs.onSurfaceVariant,
+                                            )
+                                            Text(
+                                                text = lanIp,
+                                                fontFamily = MonoFontFamily,
+                                                fontSize = 14.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = cs.tertiary,
+                                            )
+                                        }
+                                        IconButton(onClick = onRefreshLanIp) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Refresh,
+                                                contentDescription = strings.detectedLanIp,
+                                                tint = cs.onSurfaceVariant,
+                                            )
+                                        }
+                                    }
+                                }
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    OutlinedTextField(
+                                        value = socksPortText,
+                                        onValueChange = { input ->
+                                            val filtered = input.filter { it.isDigit() }.take(5)
+                                            socksPortText = filtered
+                                            filtered.toIntOrNull()?.takeIf { it in 1024..65535 }?.let { port ->
+                                                onSaveLanProxy(lanEnabled, port, httpPortText.toIntOrNull() ?: settings.localHttpPort)
+                                            }
+                                        },
+                                        label = { Text(strings.socksPortLabel) },
+                                        singleLine = true,
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("socks_port_input"),
+                                    )
+                                    OutlinedTextField(
+                                        value = httpPortText,
+                                        onValueChange = { input ->
+                                            val filtered = input.filter { it.isDigit() }.take(5)
+                                            httpPortText = filtered
+                                            filtered.toIntOrNull()?.takeIf { it in 1024..65535 }?.let { port ->
+                                                onSaveLanProxy(lanEnabled, socksPortText.toIntOrNull() ?: settings.localSocksPort, port)
+                                            }
+                                        },
+                                        label = { Text(strings.httpPortLabel) },
+                                        singleLine = true,
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("http_port_input"),
+                                    )
+                                }
+
+                                AnimatedVisibility(visible = lanEnabled) {
+                                    val sPort = socksPortText.toIntOrNull() ?: settings.localSocksPort
+                                    val hPort = httpPortText.toIntOrNull() ?: settings.localHttpPort
+                                    val lanSocks = "socks5://$lanIp:$sPort"
+                                    val lanHttp = "http://$lanIp:$hPort"
+                                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Text(
+                                            text = strings.lanEndpointsHint,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = cs.onSurfaceVariant,
+                                        )
+                                        LanCopyChip(uri = lanSocks, copyLabel = strings.copy, onCopy = { onCopyText(lanSocks) })
+                                        LanCopyChip(uri = lanHttp, copyLabel = strings.copy, onCopy = { onCopyText(lanHttp) })
+                                    }
+                                }
+                            }
+                        }
+
+                        // Upstream Proxy Card
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = MaterialTheme.shapes.large,
+                            color = cs.surfaceContainer,
+                            border = BorderStroke(
+                                1.dp,
+                                if (upstreamEnabled) cs.secondary.copy(alpha = 0.55f) else cs.outline.copy(alpha = 0.4f),
+                            ),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(40.dp)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(if (upstreamEnabled) cs.secondary.copy(alpha = 0.16f) else cs.surfaceContainerHigh),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(
+                                            imageVector = PhoenixIcons.Hub,
+                                            contentDescription = strings.upstreamProxyTitle,
+                                            tint = if (upstreamEnabled) cs.secondary else cs.primary,
+                                            modifier = Modifier.size(22.dp),
+                                        )
+                                    }
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = strings.upstreamProxyTitle,
+                                            style = MaterialTheme.typography.titleMedium,
+                                            color = cs.onSurface,
+                                        )
+                                        Text(
+                                            text = strings.upstreamProxySubtitle,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = cs.onSurfaceVariant,
+                                        )
+                                    }
+                                    Switch(
+                                        checked = upstreamEnabled,
+                                        onCheckedChange = { checked ->
+                                            upstreamEnabled = checked
                                             onSaveUpstreamProxy(
-                                                upstreamEnabled,
-                                                proto,
+                                                checked,
+                                                upstreamProtocol,
                                                 upstreamHost,
                                                 upstreamPortText.toIntOrNull() ?: 8080,
                                                 upstreamUser,
                                                 upstreamPass,
                                             )
                                         },
-                                        label = {
-                                            Text(
-                                                text = proto.label,
-                                                fontFamily = MonoFontFamily,
-                                                fontWeight = FontWeight.SemiBold,
-                                            )
-                                        },
-                                        modifier = Modifier.testTag("upstream_proto_${proto.scheme}"),
+                                        modifier = Modifier.testTag("upstream_proxy_switch"),
                                     )
                                 }
-                            }
 
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                OutlinedTextField(
-                                    value = upstreamHost,
-                                    onValueChange = { value ->
-                                        upstreamHost = value
-                                        onSaveUpstreamProxy(
-                                            upstreamEnabled,
-                                            upstreamProtocol,
-                                            value,
-                                            upstreamPortText.toIntOrNull() ?: 8080,
-                                            upstreamUser,
-                                            upstreamPass,
-                                        )
-                                    },
-                                    label = { Text(strings.hostLabel) },
-                                    singleLine = true,
-                                    modifier = Modifier
-                                        .weight(1.6f)
-                                        .testTag("upstream_host_input"),
-                                )
-                                OutlinedTextField(
-                                    value = upstreamPortText,
-                                    onValueChange = { input ->
-                                        val filtered = input.filter { it.isDigit() }.take(5)
-                                        upstreamPortText = filtered
-                                        filtered.toIntOrNull()?.takeIf { it in 1..65535 }?.let { port ->
-                                            onSaveUpstreamProxy(
-                                                upstreamEnabled,
-                                                upstreamProtocol,
-                                                upstreamHost,
-                                                port,
-                                                upstreamUser,
-                                                upstreamPass,
-                                            )
-                                        }
-                                    },
-                                    label = { Text(strings.portLabel) },
-                                    singleLine = true,
-                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .testTag("upstream_port_input"),
-                                )
-                            }
-
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                OutlinedTextField(
-                                    value = upstreamUser,
-                                    onValueChange = { value ->
-                                        upstreamUser = value
-                                        onSaveUpstreamProxy(
-                                            upstreamEnabled,
-                                            upstreamProtocol,
-                                            upstreamHost,
-                                            upstreamPortText.toIntOrNull() ?: 8080,
-                                            value,
-                                            upstreamPass,
-                                        )
-                                    },
-                                    label = { Text(strings.usernameOptional) },
-                                    singleLine = true,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                OutlinedTextField(
-                                    value = upstreamPass,
-                                    onValueChange = { value ->
-                                        upstreamPass = value
-                                        onSaveUpstreamProxy(
-                                            upstreamEnabled,
-                                            upstreamProtocol,
-                                            upstreamHost,
-                                            upstreamPortText.toIntOrNull() ?: 8080,
-                                            upstreamUser,
-                                            value,
-                                        )
-                                    },
-                                    label = { Text(strings.passwordOptional) },
-                                    singleLine = true,
-                                    visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
-                                    trailingIcon = {
-                                        IconButton(onClick = { showPassword = !showPassword }) {
-                                            Icon(
-                                                imageVector = if (showPassword) PhoenixIcons.VisibilityOff else PhoenixIcons.Visibility,
-                                                contentDescription = strings.passwordOptional,
-                                            )
-                                        }
-                                    },
-                                    modifier = Modifier.weight(1f),
-                                )
-                            }
-
-                            // Resolved Preview URI
-                            val previewUrl = settings.copy(
-                                upstreamProxyEnabled = upstreamEnabled,
-                                upstreamProtocol = upstreamProtocol,
-                                upstreamHost = upstreamHost,
-                                upstreamPort = upstreamPortText.toIntOrNull() ?: 8080,
-                                upstreamUsername = upstreamUser,
-                                upstreamPassword = upstreamPass,
-                            ).buildUpstreamProxyUrl(maskPassword = true)
-
-                            if (previewUrl.isNotBlank()) {
-                                Surface(
-                                    shape = MaterialTheme.shapes.small,
-                                    color = cs.surfaceContainerHigh,
-                                    modifier = Modifier.fillMaxWidth(),
-                                ) {
-                                    Column(modifier = Modifier.padding(10.dp)) {
+                                AnimatedVisibility(visible = upstreamEnabled) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                                         Text(
-                                            text = strings.previewUriLabel,
-                                            style = MaterialTheme.typography.labelSmall,
+                                            text = strings.protocolLabel,
+                                            style = MaterialTheme.typography.labelMedium,
                                             color = cs.onSurfaceVariant,
                                         )
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            UpstreamProxyProtocol.entries.forEach { proto ->
+                                                FilterChip(
+                                                    selected = upstreamProtocol == proto,
+                                                    onClick = {
+                                                        upstreamProtocol = proto
+                                                        onSaveUpstreamProxy(
+                                                            upstreamEnabled,
+                                                            proto,
+                                                            upstreamHost,
+                                                            upstreamPortText.toIntOrNull() ?: 8080,
+                                                            upstreamUser,
+                                                            upstreamPass,
+                                                        )
+                                                    },
+                                                    label = {
+                                                        Text(
+                                                            text = proto.label,
+                                                            fontFamily = MonoFontFamily,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                        )
+                                                    },
+                                                    modifier = Modifier.testTag("upstream_proto_${proto.scheme}"),
+                                                )
+                                            }
+                                        }
+
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        ) {
+                                            OutlinedTextField(
+                                                value = upstreamHost,
+                                                onValueChange = { value ->
+                                                    upstreamHost = value
+                                                    onSaveUpstreamProxy(
+                                                        upstreamEnabled,
+                                                        upstreamProtocol,
+                                                        value,
+                                                        upstreamPortText.toIntOrNull() ?: 8080,
+                                                        upstreamUser,
+                                                        upstreamPass,
+                                                    )
+                                                },
+                                                label = { Text(strings.hostLabel) },
+                                                singleLine = true,
+                                                modifier = Modifier
+                                                    .weight(1.6f)
+                                                    .testTag("upstream_host_input"),
+                                            )
+                                            OutlinedTextField(
+                                                value = upstreamPortText,
+                                                onValueChange = { input ->
+                                                    val filtered = input.filter { it.isDigit() }.take(5)
+                                                    upstreamPortText = filtered
+                                                    filtered.toIntOrNull()?.takeIf { it in 1..65535 }?.let { port ->
+                                                        onSaveUpstreamProxy(
+                                                            upstreamEnabled,
+                                                            upstreamProtocol,
+                                                            upstreamHost,
+                                                            port,
+                                                            upstreamUser,
+                                                            upstreamPass,
+                                                        )
+                                                    }
+                                                },
+                                                label = { Text(strings.portLabel) },
+                                                singleLine = true,
+                                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .testTag("upstream_port_input"),
+                                            )
+                                        }
+
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        ) {
+                                            OutlinedTextField(
+                                                value = upstreamUser,
+                                                onValueChange = { value ->
+                                                    upstreamUser = value
+                                                    onSaveUpstreamProxy(
+                                                        upstreamEnabled,
+                                                        upstreamProtocol,
+                                                        upstreamHost,
+                                                        upstreamPortText.toIntOrNull() ?: 8080,
+                                                        value,
+                                                        upstreamPass,
+                                                    )
+                                                },
+                                                label = { Text(strings.usernameOptional) },
+                                                singleLine = true,
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                            OutlinedTextField(
+                                                value = upstreamPass,
+                                                onValueChange = { value ->
+                                                    upstreamPass = value
+                                                    onSaveUpstreamProxy(
+                                                        upstreamEnabled,
+                                                        upstreamProtocol,
+                                                        upstreamHost,
+                                                        upstreamPortText.toIntOrNull() ?: 8080,
+                                                        upstreamUser,
+                                                        value,
+                                                    )
+                                                },
+                                                label = { Text(strings.passwordOptional) },
+                                                singleLine = true,
+                                                visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                                                trailingIcon = {
+                                                    IconButton(onClick = { showPassword = !showPassword }) {
+                                                        Icon(
+                                                            imageVector = if (showPassword) PhoenixIcons.VisibilityOff else PhoenixIcons.Visibility,
+                                                            contentDescription = strings.passwordOptional,
+                                                        )
+                                                    }
+                                                },
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                        }
+
+                                        val previewUrl = settings.copy(
+                                            upstreamProxyEnabled = upstreamEnabled,
+                                            upstreamProtocol = upstreamProtocol,
+                                            upstreamHost = upstreamHost,
+                                            upstreamPort = upstreamPortText.toIntOrNull() ?: 8080,
+                                            upstreamUsername = upstreamUser,
+                                            upstreamPassword = upstreamPass,
+                                        ).buildUpstreamProxyUrl(maskPassword = true)
+
+                                        if (previewUrl.isNotBlank()) {
+                                            Surface(
+                                                shape = MaterialTheme.shapes.small,
+                                                color = cs.surfaceContainerHigh,
+                                                modifier = Modifier.fillMaxWidth(),
+                                            ) {
+                                                Column(modifier = Modifier.padding(10.dp)) {
+                                                    Text(
+                                                        text = strings.previewUriLabel,
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = cs.onSurfaceVariant,
+                                                    )
+                                                    Text(
+                                                        text = previewUrl,
+                                                        fontFamily = MonoFontFamily,
+                                                        fontSize = 12.sp,
+                                                        color = cs.secondary,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                }
+                                            }
+                                        }
+
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                        ) {
+                                            OutlinedButton(
+                                                onClick = {
+                                                    val port = upstreamPortText.toIntOrNull() ?: 8080
+                                                    onTestUpstreamProxy(upstreamHost, port)
+                                                },
+                                                enabled = upstreamHost.isNotBlank() && upstreamTestState !is UpstreamTestState.Testing,
+                                                modifier = Modifier.testTag("test_upstream_button"),
+                                            ) {
+                                                if (upstreamTestState is UpstreamTestState.Testing) {
+                                                    CircularProgressIndicator(
+                                                        modifier = Modifier.size(16.dp),
+                                                        strokeWidth = 2.dp,
+                                                    )
+                                                    Spacer(Modifier.width(8.dp))
+                                                    Text(strings.testingConnection)
+                                                } else {
+                                                    Icon(
+                                                        imageVector = PhoenixIcons.NetworkCheck,
+                                                        contentDescription = null,
+                                                        modifier = Modifier.size(18.dp),
+                                                    )
+                                                    Spacer(Modifier.width(8.dp))
+                                                    Text(strings.testConnection)
+                                                }
+                                            }
+
+                                            when (upstreamTestState) {
+                                                is UpstreamTestState.Success -> {
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                                        modifier = Modifier.weight(1f),
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.CheckCircle,
+                                                            contentDescription = null,
+                                                            tint = cs.tertiary,
+                                                            modifier = Modifier.size(16.dp),
+                                                        )
+                                                        Text(
+                                                            text = String.format(strings.proxyReachable, upstreamTestState.latencyMs),
+                                                            style = MaterialTheme.typography.bodySmall,
+                                                            color = cs.tertiary,
+                                                        )
+                                                    }
+                                                }
+                                                is UpstreamTestState.Failure -> {
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                                        modifier = Modifier.weight(1f),
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = PhoenixIcons.ErrorOutline,
+                                                            contentDescription = null,
+                                                            tint = cs.error,
+                                                            modifier = Modifier.size(16.dp),
+                                                        )
+                                                        Text(
+                                                            text = String.format(strings.proxyUnreachable, upstreamTestState.reason),
+                                                            style = MaterialTheme.typography.bodySmall,
+                                                            color = cs.error,
+                                                            maxLines = 2,
+                                                            overflow = TextOverflow.Ellipsis,
+                                                        )
+                                                    }
+                                                }
+                                                else -> Unit
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    SettingsCategory.APPEARANCE -> {
+                        // Theme Mode & 6 Curated Color Palettes Card
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = MaterialTheme.shapes.large,
+                            color = cs.surfaceContainer,
+                            border = BorderStroke(1.dp, cs.outline.copy(alpha = 0.4f)),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(14.dp),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(40.dp)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(cs.primary.copy(alpha = 0.16f)),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(
+                                            imageVector = PhoenixIcons.Palette,
+                                            contentDescription = strings.appearanceSectionTitle,
+                                            tint = cs.primary,
+                                            modifier = Modifier.size(22.dp),
+                                        )
+                                    }
+                                    Column {
                                         Text(
-                                            text = previewUrl,
-                                            fontFamily = MonoFontFamily,
-                                            fontSize = 12.sp,
-                                            color = cs.secondary,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
+                                            text = strings.appearanceSectionTitle,
+                                            style = MaterialTheme.typography.titleMedium,
+                                            color = cs.onSurface,
+                                        )
+                                        Text(
+                                            text = strings.appearanceSectionSubtitle,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = cs.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+
+                                // Theme Mode (Auto System / Dark / Light)
+                                Text(
+                                    text = strings.themeModeLabel,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = cs.onSurfaceVariant,
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    val modes = listOf(
+                                        Triple(ThemeMode.SYSTEM, strings.themeModeAuto, PhoenixIcons.BrightnessAuto),
+                                        Triple(ThemeMode.DARK, strings.themeModeDark, PhoenixIcons.DarkMode),
+                                        Triple(ThemeMode.LIGHT, strings.themeModeLight, PhoenixIcons.LightMode),
+                                    )
+                                    modes.forEach { (mode, label, icon) ->
+                                        val active = settings.themeMode == mode
+                                        Surface(
+                                            onClick = { onSelectThemeMode(mode) },
+                                            shape = RoundedCornerShape(14.dp),
+                                            color = if (active) cs.primaryContainer else cs.surfaceContainerHigh,
+                                            border = BorderStroke(
+                                                1.dp,
+                                                if (active) cs.primary else cs.outline.copy(alpha = 0.3f),
+                                            ),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .testTag("theme_mode_${mode.key}"),
+                                        ) {
+                                            Column(
+                                                modifier = Modifier.padding(vertical = 12.dp, horizontal = 6.dp),
+                                                horizontalAlignment = Alignment.CenterHorizontally,
+                                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                            ) {
+                                                Icon(
+                                                    imageVector = icon,
+                                                    contentDescription = label,
+                                                    tint = if (active) cs.primary else cs.onSurfaceVariant,
+                                                    modifier = Modifier.size(20.dp),
+                                                )
+                                                Text(
+                                                    text = label,
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = if (active) cs.onPrimaryContainer else cs.onSurface,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                HorizontalDivider(color = cs.outline.copy(alpha = 0.28f))
+
+                                // Color Palette Swatches Grid (2 columns x 3 rows)
+                                Text(
+                                    text = strings.colorPaletteLabel,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = cs.onSurfaceVariant,
+                                )
+                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    PhoenixColorPalette.entries.chunked(2).forEach { rowPalettes ->
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        ) {
+                                            rowPalettes.forEach { palette ->
+                                                val selected = settings.colorPalette == palette
+                                                val pColor = Color(palette.swatchPrimaryHex)
+                                                val sColor = Color(palette.swatchSecondaryHex)
+                                                Surface(
+                                                    onClick = { onSelectColorPalette(palette) },
+                                                    shape = RoundedCornerShape(16.dp),
+                                                    color = if (selected) cs.primaryContainer.copy(alpha = 0.45f) else cs.surfaceContainerHigh,
+                                                    border = BorderStroke(
+                                                        width = if (selected) 1.5.dp else 1.dp,
+                                                        color = if (selected) pColor else cs.outline.copy(alpha = 0.35f),
+                                                    ),
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .testTag("palette_${palette.key}"),
+                                                ) {
+                                                    Row(
+                                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                                    ) {
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .size(30.dp)
+                                                                .clip(CircleShape)
+                                                                .background(Brush.linearGradient(listOf(pColor, sColor)))
+                                                                .border(
+                                                                    width = if (selected) 2.dp else 0.dp,
+                                                                    color = if (selected) cs.onSurface else Color.Transparent,
+                                                                    shape = CircleShape,
+                                                                ),
+                                                        )
+                                                        Text(
+                                                            text = strings.paletteName(palette),
+                                                            style = MaterialTheme.typography.labelLarge,
+                                                            color = cs.onSurface,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis,
+                                                            modifier = Modifier.weight(1f),
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Language Card (Auto System + 4 Languages)
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = MaterialTheme.shapes.large,
+                            color = cs.surfaceContainer,
+                            border = BorderStroke(1.dp, cs.outline.copy(alpha = 0.4f)),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(40.dp)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(cs.primary.copy(alpha = 0.16f)),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(
+                                            imageVector = PhoenixIcons.Language,
+                                            contentDescription = strings.languageSectionTitle,
+                                            tint = cs.primary,
+                                            modifier = Modifier.size(22.dp),
+                                        )
+                                    }
+                                    Column {
+                                        Text(
+                                            text = strings.languageSectionTitle,
+                                            style = MaterialTheme.typography.titleMedium,
+                                            color = cs.onSurface,
+                                        )
+                                        Text(
+                                            text = strings.languageSectionSubtitle,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = cs.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    FilterChip(
+                                        selected = settings.languagePreference == LanguagePreference.SYSTEM,
+                                        onClick = { onSelectLanguagePreference(LanguagePreference.SYSTEM) },
+                                        label = {
+                                            Text(
+                                                text = strings.languageAutoSystem,
+                                                style = MaterialTheme.typography.labelLarge,
+                                            )
+                                        },
+                                        modifier = Modifier.testTag("lang_chip_system"),
+                                    )
+                                    AppLanguage.entries.forEach { lang ->
+                                        val pref = LanguagePreference.fromCode(lang.code)
+                                        FilterChip(
+                                            selected = settings.languagePreference == pref,
+                                            onClick = { onSelectLanguagePreference(pref) },
+                                            label = {
+                                                Text(
+                                                    text = "${lang.nativeName} (${lang.shortBadge})",
+                                                    style = MaterialTheme.typography.labelLarge,
+                                                )
+                                            },
+                                            modifier = Modifier.testTag("lang_chip_${lang.code}"),
                                         )
                                     }
                                 }
                             }
+                        }
+                    }
 
-                            // Real Reachability Test Action
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    SettingsCategory.CORE -> {
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = MaterialTheme.shapes.large,
+                            color = cs.surfaceContainer,
+                            border = BorderStroke(1.dp, cs.outline.copy(alpha = 0.4f)),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
                             ) {
-                                OutlinedButton(
-                                    onClick = {
-                                        val port = upstreamPortText.toIntOrNull() ?: 8080
-                                        onTestUpstreamProxy(upstreamHost, port)
-                                    },
-                                    enabled = upstreamHost.isNotBlank() && upstreamTestState !is UpstreamTestState.Testing,
-                                    modifier = Modifier.testTag("test_upstream_button"),
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                                 ) {
-                                    if (upstreamTestState is UpstreamTestState.Testing) {
-                                        CircularProgressIndicator(
-                                            modifier = Modifier.size(16.dp),
-                                            strokeWidth = 2.dp,
-                                        )
-                                        Spacer(Modifier.width(8.dp))
-                                        Text(strings.testingConnection)
-                                    } else {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(40.dp)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(cs.primary.copy(alpha = 0.16f)),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
                                         Icon(
-                                            imageVector = PhoenixIcons.NetworkCheck,
+                                            imageVector = PhoenixIcons.Terminal,
+                                            contentDescription = strings.coreSectionTitle,
+                                            tint = cs.primary,
+                                            modifier = Modifier.size(22.dp),
+                                        )
+                                    }
+                                    Column {
+                                        Text(
+                                            text = strings.coreSectionTitle,
+                                            style = MaterialTheme.typography.titleMedium,
+                                            color = cs.onSurface,
+                                        )
+                                        Text(
+                                            text = strings.coreVersionLabel,
+                                            fontFamily = MonoFontFamily,
+                                            fontSize = 11.5.sp,
+                                            color = cs.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+
+                                Surface(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = MaterialTheme.shapes.medium,
+                                    color = if (bootstrapStatus.isReady) cs.tertiaryContainer.copy(alpha = 0.4f) else cs.secondaryContainer.copy(alpha = 0.5f),
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (bootstrapStatus.isReady) cs.tertiary.copy(alpha = 0.5f) else cs.secondary.copy(alpha = 0.55f),
+                                    ),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(12.dp),
+                                        verticalAlignment = Alignment.Top,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = if (bootstrapStatus.isReady) Icons.Rounded.CheckCircle else PhoenixIcons.ErrorOutline,
+                                            contentDescription = null,
+                                            tint = if (bootstrapStatus.isReady) cs.tertiary else cs.secondary,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                            Text(
+                                                text = if (bootstrapStatus.isReady) strings.bootstrapReadyBadge else strings.bootstrapMissingTitle,
+                                                style = MaterialTheme.typography.labelLarge,
+                                                color = cs.onSurface,
+                                            )
+                                            if (!bootstrapStatus.isReady) {
+                                                Text(
+                                                    text = strings.bootstrapMissingDesc,
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = cs.onSurfaceVariant,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                FlowRow(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    OutlinedButton(
+                                        onClick = { importConfigJsonLauncher.launch(arrayOf("application/json", "text/plain", "*/*")) },
+                                        modifier = Modifier.testTag("import_config_json_button"),
+                                    ) {
+                                        Icon(
+                                            imageVector = PhoenixIcons.FileOpen,
                                             contentDescription = null,
                                             modifier = Modifier.size(18.dp),
                                         )
-                                        Spacer(Modifier.width(8.dp))
-                                        Text(strings.testConnection)
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(strings.importConfigJsonBtn, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+
+                                    OutlinedButton(
+                                        onClick = { importServerEntriesLauncher.launch(arrayOf("text/plain", "application/octet-stream", "*/*")) },
+                                        modifier = Modifier.testTag("import_server_entries_button"),
+                                    ) {
+                                        Icon(
+                                            imageVector = PhoenixIcons.FileOpen,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(strings.importServerEntriesBtn, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+
+                                    OutlinedButton(
+                                        onClick = { showImportUrlDialog = true },
+                                        modifier = Modifier.testTag("import_from_url_button"),
+                                    ) {
+                                        Icon(
+                                            imageVector = PhoenixIcons.Link,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(strings.importFromUrlBtn, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+
+                                    OutlinedButton(
+                                        onClick = { showCoreConfigDialog = true },
+                                        modifier = Modifier.testTag("custom_core_config_button"),
+                                    ) {
+                                        Icon(
+                                            imageVector = PhoenixIcons.Code,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(strings.customConfigButton, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+
+                                    OutlinedButton(
+                                        onClick = onResetPsiphonCache,
+                                        modifier = Modifier.testTag("reset_psiphon_cache_button"),
+                                    ) {
+                                        Icon(
+                                            imageVector = PhoenixIcons.DeleteSweep,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(strings.resetCacheBtn, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     }
                                 }
 
-                                when (upstreamTestState) {
-                                    is UpstreamTestState.Success -> {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                            modifier = Modifier.weight(1f),
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.CheckCircle,
-                                                contentDescription = null,
-                                                tint = cs.tertiary,
-                                                modifier = Modifier.size(16.dp),
-                                            )
-                                            Text(
-                                                text = String.format(strings.proxyReachable, upstreamTestState.latencyMs),
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = cs.tertiary,
-                                            )
-                                        }
-                                    }
-                                    is UpstreamTestState.Failure -> {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                            modifier = Modifier.weight(1f),
-                                        ) {
-                                            Icon(
-                                                imageVector = PhoenixIcons.ErrorOutline,
-                                                contentDescription = null,
-                                                tint = cs.error,
-                                                modifier = Modifier.size(16.dp),
-                                            )
-                                            Text(
-                                                text = String.format(strings.proxyUnreachable, upstreamTestState.reason),
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = cs.error,
-                                                maxLines = 2,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                        }
-                                    }
-                                    else -> Unit
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 3. Language & Theme Card
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = MaterialTheme.shapes.large,
-                color = cs.surfaceContainer,
-                border = BorderStroke(1.dp, cs.outline.copy(alpha = 0.5f)),
-            ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Icon(
-                            imageVector = PhoenixIcons.Language,
-                            contentDescription = strings.languageSectionTitle,
-                            tint = cs.primary,
-                        )
-                        Column {
-                            Text(
-                                text = strings.languageSectionTitle,
-                                style = MaterialTheme.typography.titleMedium,
-                                color = cs.onSurface,
-                            )
-                            Text(
-                                text = strings.languageSectionSubtitle,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = cs.onSurfaceVariant,
-                            )
-                        }
-                    }
-
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        AppLanguage.entries.forEach { lang ->
-                            FilterChip(
-                                selected = settings.language == lang,
-                                onClick = { onSelectLanguage(lang) },
-                                label = {
-                                    Text(
-                                        text = "${lang.nativeName} (${lang.shortBadge})",
-                                        style = MaterialTheme.typography.labelLarge,
-                                    )
-                                },
-                                modifier = Modifier.testTag("lang_chip_${lang.code}"),
-                            )
-                        }
-                    }
-
-                    HorizontalDivider(color = cs.outline.copy(alpha = 0.35f))
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            Icon(
-                                imageVector = PhoenixIcons.DarkMode,
-                                contentDescription = strings.appearanceDarkTheme,
-                                tint = cs.onSurfaceVariant,
-                            )
-                            Text(
-                                text = strings.appearanceDarkTheme,
-                                style = MaterialTheme.typography.titleSmall,
-                                color = cs.onSurface,
-                            )
-                        }
-                        Switch(
-                            checked = settings.useDarkTheme,
-                            onCheckedChange = onToggleDarkTheme,
-                            modifier = Modifier.testTag("dark_theme_switch"),
-                        )
-                    }
-                }
-            }
-
-            // 4. Psiphon Tunnel Core Info & Custom JSON Config Card
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = MaterialTheme.shapes.large,
-                color = cs.surfaceContainer,
-                border = BorderStroke(1.dp, cs.outline.copy(alpha = 0.5f)),
-            ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Icon(
-                            imageVector = PhoenixIcons.Terminal,
-                            contentDescription = strings.coreSectionTitle,
-                            tint = cs.primary,
-                        )
-                        Text(
-                            text = strings.coreSectionTitle,
-                            style = MaterialTheme.typography.titleMedium,
-                            color = cs.onSurface,
-                        )
-                    }
-
-                    Text(
-                        text = strings.coreVersionLabel,
-                        fontFamily = MonoFontFamily,
-                        fontSize = 12.sp,
-                        color = cs.onSurfaceVariant,
-                    )
-
-                    Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = MaterialTheme.shapes.medium,
-                        color = if (bootstrapStatus.isReady) cs.tertiaryContainer.copy(alpha = 0.4f) else cs.secondaryContainer.copy(alpha = 0.5f),
-                        border = BorderStroke(
-                            1.dp,
-                            if (bootstrapStatus.isReady) cs.tertiary.copy(alpha = 0.5f) else cs.secondary.copy(alpha = 0.55f),
-                        ),
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(12.dp),
-                            verticalAlignment = Alignment.Top,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Icon(
-                                imageVector = if (bootstrapStatus.isReady) Icons.Rounded.CheckCircle else PhoenixIcons.ErrorOutline,
-                                contentDescription = null,
-                                tint = if (bootstrapStatus.isReady) cs.tertiary else cs.secondary,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(
-                                    text = if (bootstrapStatus.isReady) strings.bootstrapReadyBadge else strings.bootstrapMissingTitle,
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = cs.onSurface,
-                                )
-                                if (!bootstrapStatus.isReady) {
-                                    Text(
-                                        text = strings.bootstrapMissingDesc,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = cs.onSurfaceVariant,
+                                TextButton(
+                                    onClick = {
+                                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(PSIPHON_RELEASES_URL))
+                                        runCatching { context.startActivity(intent) }
+                                    },
+                                    modifier = Modifier.testTag("psiphon_github_link"),
+                                ) {
+                                    Text(text = strings.coreReleasesLink)
+                                    Spacer(Modifier.width(6.dp))
+                                    Icon(
+                                        imageVector = PhoenixIcons.OpenInNew,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
                                     )
                                 }
                             }
                         }
                     }
-
-                    FlowRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        OutlinedButton(
-                            onClick = { importConfigJsonLauncher.launch(arrayOf("application/json", "text/plain", "*/*")) },
-                            modifier = Modifier.testTag("import_config_json_button"),
-                        ) {
-                            Icon(
-                                imageVector = PhoenixIcons.FileOpen,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                text = strings.importConfigJsonBtn,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-
-                        OutlinedButton(
-                            onClick = { importServerEntriesLauncher.launch(arrayOf("text/plain", "application/octet-stream", "*/*")) },
-                            modifier = Modifier.testTag("import_server_entries_button"),
-                        ) {
-                            Icon(
-                                imageVector = PhoenixIcons.FileOpen,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                text = strings.importServerEntriesBtn,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-
-                        OutlinedButton(
-                            onClick = { showImportUrlDialog = true },
-                            modifier = Modifier.testTag("import_from_url_button"),
-                        ) {
-                            Icon(
-                                imageVector = PhoenixIcons.Link,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                text = strings.importFromUrlBtn,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-
-                        OutlinedButton(
-                            onClick = { showCoreConfigDialog = true },
-                            modifier = Modifier.testTag("custom_core_config_button"),
-                        ) {
-                            Icon(
-                                imageVector = PhoenixIcons.Code,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                text = strings.customConfigButton,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-
-                        OutlinedButton(
-                            onClick = onResetPsiphonCache,
-                            modifier = Modifier.testTag("reset_psiphon_cache_button"),
-                        ) {
-                            Icon(
-                                imageVector = PhoenixIcons.DeleteSweep,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                text = strings.resetCacheBtn,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
-
-                    TextButton(
-                        onClick = {
-                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(PSIPHON_RELEASES_URL))
-                            runCatching { context.startActivity(intent) }
-                        },
-                        modifier = Modifier.testTag("psiphon_github_link"),
-                    ) {
-                        Text(text = strings.coreReleasesLink)
-                        Spacer(Modifier.width(6.dp))
-                        Icon(
-                            imageVector = PhoenixIcons.OpenInNew,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp),
-                        )
-                    }
                 }
-            }
 
-            Spacer(Modifier.height(12.dp))
+                Spacer(Modifier.height(14.dp))
+            }
         }
     }
 

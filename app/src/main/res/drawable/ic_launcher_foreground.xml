@@ -1,8 +1,91 @@
 <?xml version="1.0" encoding="utf-8"?>
-<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
-    <item
-        android:width="66dp"
-        android:height="66dp"
-        android:drawable="@drawable/phoenix_launcher_icon_1798561942766"
-        android:gravity="center" />
-</layer-list>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Left Wing (Upper + Mid Feathers) -->
+    <path android:pathData="M54,59 C43,53 31,42 23,28 C29,31 37,35 44,41 C37,34 31,26 27,19 C36,24 45,32 51,42 L54,59 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="23"
+                android:startY="19"
+                android:endX="54"
+                android:endY="62"
+                android:type="linear">
+                <item android:offset="0.0" android:color="#FFFFC837" />
+                <item android:offset="0.55" android:color="#FFFF6B2B" />
+                <item android:offset="1.0" android:color="#FFE02E1C" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Left Lower Wing Feather -->
+    <path android:pathData="M52,63 C41,60 30,53 22,42 C29,46 37,49 46,51 C41,55 44,61 52,63 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="22"
+                android:startY="42"
+                android:endX="52"
+                android:endY="64"
+                android:type="linear">
+                <item android:offset="0.0" android:color="#FFFF9436" />
+                <item android:offset="1.0" android:color="#FFD4261E" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Right Wing (Upper + Mid Feathers) -->
+    <path android:pathData="M54,59 C65,53 77,42 85,28 C79,31 71,35 64,41 C71,34 77,26 81,19 C72,24 63,32 57,42 L54,59 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="85"
+                android:startY="19"
+                android:endX="54"
+                android:endY="62"
+                android:type="linear">
+                <item android:offset="0.0" android:color="#FFFFC837" />
+                <item android:offset="0.55" android:color="#FFFF6B2B" />
+                <item android:offset="1.0" android:color="#FFE02E1C" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Right Lower Wing Feather -->
+    <path android:pathData="M56,63 C67,60 78,53 86,42 C79,46 71,49 62,51 C67,55 64,61 56,63 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="86"
+                android:startY="42"
+                android:endX="56"
+                android:endY="64"
+                android:type="linear">
+                <item android:offset="0.0" android:color="#FFFF9436" />
+                <item android:offset="1.0" android:color="#FFD4261E" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Central Phoenix Crest, Core Body & Rising Tail Flame -->
+    <path android:pathData="M54,21 C57,26 59,31 57.5,37 C61,43 62,52 57.5,63 L62,76 L54,69 L54,87 L48,74 L46,76 L50.5,63 C46,52 47,43 50.5,37 C49,31 51,26 54,21 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="54"
+                android:startY="21"
+                android:endX="54"
+                android:endY="87"
+                android:type="linear">
+                <item android:offset="0.0" android:color="#FFFFE36E" />
+                <item android:offset="0.45" android:color="#FFFF7A26" />
+                <item android:offset="1.0" android:color="#FFCC1D1D" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Bright Inner Flame Core Highlight -->
+    <path
+        android:fillColor="#FFFFF3B0"
+        android:pathData="M54,36 C56.2,41 56.8,47 54,54 C51.2,47 51.8,41 54,36 Z" />
+</vector>

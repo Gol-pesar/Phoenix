@@ -1,5 +1,7 @@
 package com.example.model
 
+import java.util.Locale
+
 enum class AppLanguage(
     val code: String,
     val shortBadge: String,
@@ -13,7 +15,66 @@ enum class AppLanguage(
 
     companion object {
         fun fromCode(code: String): AppLanguage =
-            entries.firstOrNull { it.code.equals(code, ignoreCase = true) } ?: FA
+            entries.firstOrNull { it.code.equals(code, ignoreCase = true) } ?: EN
+
+        fun fromSystemLocale(locale: Locale = Locale.getDefault()): AppLanguage {
+            return when (locale.language.lowercase(Locale.US)) {
+                "fa", "prs", "ps" -> FA
+                "zh" -> ZH
+                "ru", "be", "kk" -> RU
+                else -> EN
+            }
+        }
+    }
+}
+
+enum class LanguagePreference(val code: String) {
+    SYSTEM("system"),
+    FA("fa"),
+    EN("en"),
+    ZH("zh"),
+    RU("ru");
+
+    fun resolve(locale: Locale = Locale.getDefault()): AppLanguage = when (this) {
+        SYSTEM -> AppLanguage.fromSystemLocale(locale)
+        FA -> AppLanguage.FA
+        EN -> AppLanguage.EN
+        ZH -> AppLanguage.ZH
+        RU -> AppLanguage.RU
+    }
+
+    companion object {
+        fun fromCode(code: String?): LanguagePreference =
+            entries.firstOrNull { it.code.equals(code, ignoreCase = true) } ?: SYSTEM
+    }
+}
+
+enum class ThemeMode(val key: String) {
+    SYSTEM("system"),
+    DARK("dark"),
+    LIGHT("light");
+
+    companion object {
+        fun fromKey(key: String?): ThemeMode =
+            entries.firstOrNull { it.key.equals(key, ignoreCase = true) } ?: SYSTEM
+    }
+}
+
+enum class PhoenixColorPalette(
+    val key: String,
+    val swatchPrimaryHex: Long,
+    val swatchSecondaryHex: Long,
+) {
+    EMBER("ember", 0xFFFF5E2B, 0xFFFFB732),
+    CYBER_CYAN("cyber_cyan", 0xFF00D4FF, 0xFF2CEAA3),
+    ROYAL_VIOLET("royal_violet", 0xFF9D6CFF, 0xFFFF6B9D),
+    EMERALD_PULSE("emerald_pulse", 0xFF10D98E, 0xFF38BDF8),
+    CRIMSON_GOLD("crimson_gold", 0xFFF43F5E, 0xFFF59E0B),
+    OCEAN_COBALT("ocean_cobalt", 0xFF3B82F6, 0xFF06B6D4);
+
+    companion object {
+        fun fromKey(key: String?): PhoenixColorPalette =
+            entries.firstOrNull { it.key.equals(key, ignoreCase = true) } ?: EMBER
     }
 }
 
@@ -44,7 +105,6 @@ enum class TunnelProtocolPreset(
         listOf(
             "FRONTED-MEEK-OSSH",
             "FRONTED-MEEK-HTTP-OSSH",
-            "FRONTED-MEEK-TLS-OSSH",
             "FRONTED-MEEK-QUIC-OSSH",
         ),
     ),
@@ -236,6 +296,9 @@ data class ScannedIpResult(
     val httpStatus: Int,
     val serverHeader: String,
     val isClusterMatch: Boolean,
+    val uploadSpeedKbps: Long? = null,
+    val isTestingUpload: Boolean = false,
+    val uploadError: String? = null,
 )
 
 data class IpScanProgress(
@@ -278,7 +341,10 @@ data class InstalledAppInfo(
 )
 
 data class PhoenixSettings(
-    val language: AppLanguage = AppLanguage.FA,
+    val autoModeEnabled: Boolean = true,
+    val languagePreference: LanguagePreference = LanguagePreference.SYSTEM,
+    val themeMode: ThemeMode = ThemeMode.SYSTEM,
+    val colorPalette: PhoenixColorPalette = PhoenixColorPalette.EMBER,
     val egressRegion: String = "",
     val perAppMode: PerAppMode = PerAppMode.ALL_APPS,
     val selectedPackages: Set<String> = emptySet(),
@@ -292,9 +358,11 @@ data class PhoenixSettings(
     val upstreamPort: Int = 8080,
     val upstreamUsername: String = "",
     val upstreamPassword: String = "",
-    // Domain Fronting & IP Fronting (can be enabled simultaneously; cleanIp supports comma/newline multi-IP list)
+    // Domain Fronting, IP Fronting & Multi-Connection (simultaneous clean IPs)
     val domainFrontingEnabled: Boolean = false,
     val ipFrontingEnabled: Boolean = false,
+    val multiConnectionEnabled: Boolean = false,
+    val multiConnectionCount: Int = 3,
     val frontingCdnProvider: FrontingCdnProvider = FrontingCdnProvider.AKAMAI,
     val frontingSniDomain: String = "www.apple.com",
     val frontingEmptySni: Boolean = false,
@@ -308,8 +376,10 @@ data class PhoenixSettings(
     val disableTimeouts: Boolean = false,
     val customPsiphonConfigJson: String = "",
     val embeddedServerEntries: String = "",
-    val useDarkTheme: Boolean = true,
 ) {
+    val language: AppLanguage
+        get() = languagePreference.resolve()
+
     fun parsedCleanFrontingIps(): List<String> = frontingCleanIp
         .split(',', '\n', ';', ' ')
         .map { it.trim() }
@@ -331,6 +401,94 @@ data class PhoenixSettings(
             ""
         }
         return "${upstreamProtocol.scheme}://$authPart$cleanHost:$upstreamPort"
+    }
+}
+
+data class CachedAutoStrategy(
+    val name: String,
+    val domainFrontingEnabled: Boolean,
+    val ipFrontingEnabled: Boolean,
+    val multiConnectionEnabled: Boolean,
+    val multiConnectionCount: Int,
+    val frontingCdnProvider: FrontingCdnProvider,
+    val frontingSniDomain: String,
+    val frontingEmptySni: Boolean,
+    val frontingCleanIp: String,
+    val tunnelProtocolPreset: TunnelProtocolPreset,
+    val tlsProfilePreset: TlsProfilePreset,
+    val networkLatencyMultiplier: Float,
+    val disableTimeouts: Boolean,
+) {
+    fun applyTo(baseSettings: PhoenixSettings): PhoenixSettings = baseSettings.copy(
+        domainFrontingEnabled = domainFrontingEnabled,
+        ipFrontingEnabled = ipFrontingEnabled,
+        multiConnectionEnabled = multiConnectionEnabled,
+        multiConnectionCount = multiConnectionCount.coerceIn(2, 4),
+        frontingCdnProvider = frontingCdnProvider,
+        frontingSniDomain = frontingSniDomain,
+        frontingEmptySni = frontingEmptySni,
+        frontingCleanIp = frontingCleanIp,
+        tunnelProtocolPreset = tunnelProtocolPreset,
+        tlsProfilePreset = tlsProfilePreset,
+        networkLatencyMultiplier = networkLatencyMultiplier.coerceIn(1.0f, 3.0f),
+        disableTimeouts = disableTimeouts,
+    )
+
+    fun toJsonString(): String = org.json.JSONObject().apply {
+        put("name", name)
+        put("domainFrontingEnabled", domainFrontingEnabled)
+        put("ipFrontingEnabled", ipFrontingEnabled)
+        put("multiConnectionEnabled", multiConnectionEnabled)
+        put("multiConnectionCount", multiConnectionCount)
+        put("frontingCdnProvider", frontingCdnProvider.name)
+        put("frontingSniDomain", frontingSniDomain)
+        put("frontingEmptySni", frontingEmptySni)
+        put("frontingCleanIp", frontingCleanIp)
+        put("tunnelProtocolPreset", tunnelProtocolPreset.name)
+        put("tlsProfilePreset", tlsProfilePreset.name)
+        put("networkLatencyMultiplier", networkLatencyMultiplier.toDouble())
+        put("disableTimeouts", disableTimeouts)
+    }.toString()
+
+    companion object {
+        fun fromSettings(name: String, s: PhoenixSettings): CachedAutoStrategy = CachedAutoStrategy(
+            name = name,
+            domainFrontingEnabled = s.domainFrontingEnabled,
+            ipFrontingEnabled = s.ipFrontingEnabled,
+            multiConnectionEnabled = s.multiConnectionEnabled,
+            multiConnectionCount = s.multiConnectionCount,
+            frontingCdnProvider = s.frontingCdnProvider,
+            frontingSniDomain = s.frontingSniDomain,
+            frontingEmptySni = s.frontingEmptySni,
+            frontingCleanIp = s.frontingCleanIp,
+            tunnelProtocolPreset = s.tunnelProtocolPreset,
+            tlsProfilePreset = s.tlsProfilePreset,
+            networkLatencyMultiplier = s.networkLatencyMultiplier,
+            disableTimeouts = s.disableTimeouts,
+        )
+
+        fun fromJsonString(raw: String?): CachedAutoStrategy? {
+            if (raw.isNullOrBlank()) return null
+            return runCatching {
+                val obj = org.json.JSONObject(raw)
+                val cdn = FrontingCdnProvider.fromName(obj.optString("frontingCdnProvider"))
+                CachedAutoStrategy(
+                    name = obj.optString("name", "Cached Route"),
+                    domainFrontingEnabled = obj.optBoolean("domainFrontingEnabled", false),
+                    ipFrontingEnabled = obj.optBoolean("ipFrontingEnabled", false),
+                    multiConnectionEnabled = obj.optBoolean("multiConnectionEnabled", false),
+                    multiConnectionCount = obj.optInt("multiConnectionCount", 3).coerceIn(2, 4),
+                    frontingCdnProvider = cdn,
+                    frontingSniDomain = obj.optString("frontingSniDomain", cdn.defaultSni),
+                    frontingEmptySni = obj.optBoolean("frontingEmptySni", false),
+                    frontingCleanIp = obj.optString("frontingCleanIp", ""),
+                    tunnelProtocolPreset = TunnelProtocolPreset.fromName(obj.optString("tunnelProtocolPreset")),
+                    tlsProfilePreset = TlsProfilePreset.fromName(obj.optString("tlsProfilePreset")),
+                    networkLatencyMultiplier = obj.optDouble("networkLatencyMultiplier", 1.5).toFloat().coerceIn(1.0f, 3.0f),
+                    disableTimeouts = obj.optBoolean("disableTimeouts", false),
+                )
+            }.getOrNull()
+        }
     }
 }
 

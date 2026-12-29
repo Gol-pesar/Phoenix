@@ -16,14 +16,10 @@ import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.net.InetSocketAddress
 import java.net.Socket
-import java.security.SecureRandom
-import java.security.cert.X509Certificate
 import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.SNIHostName
-import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocket
-import javax.net.ssl.TrustManager
-import javax.net.ssl.X509TrustManager
+import javax.net.ssl.SSLSocketFactory
 import kotlin.coroutines.coroutineContext
 
 data class FrontingScanConfig(
@@ -100,7 +96,7 @@ object FrontingIpScanner {
         val foundLock = Any()
         val foundList = mutableListOf<ScannedIpResult>()
         val semaphore = Semaphore(config.concurrency.coerceIn(1, 16))
-        val sslFactory = createProbeSslContext().socketFactory
+        val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
 
         send(
             IpScanProgress(
@@ -163,11 +159,11 @@ object FrontingIpScanner {
         )
     }
 
-    private fun probeFrontingIp(
+    internal fun probeFrontingIp(
         ip: String,
         cidr: String,
         config: FrontingScanConfig,
-        sslFactory: javax.net.ssl.SSLSocketFactory,
+        sslFactory: SSLSocketFactory,
     ): ScannedIpResult? {
         val startMs = System.currentTimeMillis()
         var tcpSocket: Socket? = null
@@ -260,6 +256,78 @@ object FrontingIpScanner {
         }
     }
 
+    /**
+     * Measures real TLS port-443 upload throughput (KB/s) to a discovered clean CDN IP
+     * by streaming an HTTP/1.1 POST payload in chunks and waiting for the edge HTTP response
+     * so TCP send buffers actually drain across the network.
+     */
+    fun measureIpUploadSpeed(
+        ip: String,
+        provider: FrontingCdnProvider,
+        sniDomain: String,
+        emptySni: Boolean,
+        meekFrontingHost: String,
+        payloadBytes: Int = 262_144, // 256 KB upload burst
+        timeoutMs: Int = 6500,
+    ): Result<Long> {
+        var tcpSocket: Socket? = null
+        var sslSocket: SSLSocket? = null
+        return try {
+            val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
+            tcpSocket = Socket()
+            tcpSocket.connect(InetSocketAddress(ip, 443), timeoutMs)
+            tcpSocket.soTimeout = timeoutMs
+            tcpSocket.sendBufferSize = 32_768
+            tcpSocket.tcpNoDelay = true
+
+            val sniHost = if (emptySni) "" else sniDomain.trim().ifBlank { provider.defaultSni }
+            sslSocket = sslFactory.createSocket(tcpSocket, sniHost.ifBlank { ip }, 443, true) as SSLSocket
+            sslSocket.soTimeout = timeoutMs
+
+            val params = sslSocket.sslParameters
+            params.serverNames = if (sniHost.isNotBlank()) listOf(SNIHostName(sniHost)) else emptyList()
+            sslSocket.sslParameters = params
+            sslSocket.startHandshake()
+
+            val hostHeader = meekFrontingHost.trim().ifBlank { sniHost.ifBlank { provider.defaultSni } }
+            val headerBytes = buildString {
+                append("POST / HTTP/1.1\r\n")
+                append("Host: ").append(hostHeader).append("\r\n")
+                append("User-Agent: Mozilla/5.0\r\n")
+                append("Content-Type: application/octet-stream\r\n")
+                append("Content-Length: ").append(payloadBytes).append("\r\n")
+                append("Connection: close\r\n\r\n")
+            }.toByteArray(Charsets.US_ASCII)
+
+            val chunk = ByteArray(16_384) { 0x50 } // 16 KB chunks
+            val out = sslSocket.outputStream
+
+            val startNs = System.nanoTime()
+            out.write(headerBytes)
+            var remaining = payloadBytes
+            var totalWritten = headerBytes.size.toLong()
+            while (remaining > 0) {
+                val toWrite = minOf(chunk.size, remaining)
+                out.write(chunk, 0, toWrite)
+                remaining -= toWrite
+                totalWritten += toWrite
+            }
+            out.flush()
+
+            // Read first response line to ensure bytes reached the edge server
+            val reader = BufferedReader(InputStreamReader(sslSocket.inputStream, Charsets.ISO_8859_1))
+            reader.readLine()
+            val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(15L)
+            val speedKbps = ((totalWritten * 1000L) / (elapsedMs * 1024L)).coerceAtLeast(1L)
+            Result.success(speedKbps)
+        } catch (e: Exception) {
+            Result.failure(e)
+        } finally {
+            runCatching { sslSocket?.close() }
+            runCatching { tcpSocket?.close() }
+        }
+    }
+
     private fun parseHttpStatus(statusLine: String): Int? {
         val parts = statusLine.trim().split(Regex("\\s+"))
         return if (parts.size >= 2 && parts[0].startsWith("HTTP/")) {
@@ -289,19 +357,5 @@ object FrontingIpScanner {
 
     private fun longToIpv4(ip: Long): String {
         return "${(ip ushr 24) and 0xFF}.${(ip ushr 16) and 0xFF}.${(ip ushr 8) and 0xFF}.${ip and 0xFF}"
-    }
-
-    private fun createProbeSslContext(): SSLContext {
-        // Scoped exclusively to raw-IP port-443 reachability probing (supports Fastly Empty SNI default certs).
-        val probeTrustManagers = arrayOf<TrustManager>(
-            object : X509TrustManager {
-                override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
-                override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
-                override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
-            },
-        )
-        return SSLContext.getInstance("TLS").apply {
-            init(null, probeTrustManagers, SecureRandom())
-        }
     }
 }

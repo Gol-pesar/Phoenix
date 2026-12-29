@@ -586,4 +586,234 @@ object PhoenixIcons {
             }
         }
     }
+
+    val Settings: ImageVector by lazy {
+        icon("Settings") {
+            path(fill = FillBrush, pathFillType = PathFillType.EvenOdd) {
+                moveTo(19.4f, 13f)
+                curveTo(19.44f, 12.67f, 19.46f, 12.34f, 19.46f, 12f)
+                curveTo(19.46f, 11.66f, 19.44f, 11.33f, 19.4f, 11f)
+                lineTo(21.45f, 9.4f)
+                curveTo(21.64f, 9.25f, 21.69f, 8.98f, 21.57f, 8.76f)
+                lineTo(19.63f, 5.4f)
+                curveTo(19.51f, 5.18f, 19.25f, 5.1f, 19.02f, 5.18f)
+                lineTo(16.6f, 6.15f)
+                curveTo(16.1f, 5.77f, 15.55f, 5.44f, 14.96f, 5.2f)
+                lineTo(14.59f, 2.63f)
+                curveTo(14.55f, 2.39f, 14.34f, 2.2f, 14.09f, 2.2f)
+                horizontalLineTo(9.91f)
+                curveTo(9.66f, 2.2f, 9.45f, 2.39f, 9.41f, 2.63f)
+                lineTo(9.04f, 5.2f)
+                curveTo(8.45f, 5.44f, 7.9f, 5.77f, 7.4f, 6.15f)
+                lineTo(4.98f, 5.18f)
+                curveTo(4.75f, 5.1f, 4.49f, 5.18f, 4.37f, 5.4f)
+                lineTo(2.43f, 8.76f)
+                curveTo(2.31f, 8.98f, 2.36f, 9.25f, 2.55f, 9.4f)
+                lineTo(4.6f, 11f)
+                curveTo(4.56f, 11.33f, 4.54f, 11.66f, 4.54f, 12f)
+                curveTo(4.54f, 12.34f, 4.56f, 12.67f, 4.6f, 13f)
+                lineTo(2.55f, 14.6f)
+                curveTo(2.36f, 14.75f, 2.31f, 15.02f, 2.43f, 15.24f)
+                lineTo(4.37f, 18.6f)
+                curveTo(4.49f, 18.82f, 4.75f, 18.9f, 4.98f, 18.82f)
+                lineTo(7.4f, 17.85f)
+                curveTo(7.9f, 18.23f, 8.45f, 18.56f, 9.04f, 18.8f)
+                lineTo(9.41f, 21.37f)
+                curveTo(9.45f, 21.61f, 9.66f, 21.8f, 9.91f, 21.8f)
+                horizontalLineTo(14.09f)
+                curveTo(14.34f, 21.8f, 14.55f, 21.61f, 14.59f, 21.37f)
+                lineTo(14.96f, 18.8f)
+                curveTo(15.55f, 18.56f, 16.1f, 18.23f, 16.6f, 17.85f)
+                lineTo(19.02f, 18.82f)
+                curveTo(19.25f, 18.9f, 19.51f, 18.82f, 19.63f, 18.6f)
+                lineTo(21.57f, 15.24f)
+                curveTo(21.69f, 15.02f, 21.64f, 14.75f, 21.45f, 14.6f)
+                close()
+                moveTo(12f, 8.5f)
+                arcTo(3.5f, 3.5f, 0f, true, true, 11.99f, 8.5f)
+                close()
+            }
+        }
+    }
+
+    val SettingsOutlined: ImageVector by lazy {
+        icon("SettingsOutlined") {
+            path(stroke = FillBrush, strokeLineWidth = 1.85f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                moveTo(12f, 8.6f)
+                arcTo(3.4f, 3.4f, 0f, true, true, 11.99f, 8.6f)
+                close()
+                moveTo(19.2f, 12.9f)
+                lineTo(21f, 14.3f)
+                lineTo(19.2f, 17.4f)
+                lineTo(17.1f, 16.6f)
+                curveTo(16.5f, 17.1f, 15.8f, 17.5f, 15f, 17.8f)
+                lineTo(14.6f, 20f)
+                horizontalLineTo(9.4f)
+                lineTo(9f, 17.8f)
+                curveTo(8.2f, 17.5f, 7.5f, 17.1f, 6.9f, 16.6f)
+                lineTo(4.8f, 17.4f)
+                lineTo(3f, 14.3f)
+                lineTo(4.8f, 12.9f)
+                curveTo(4.7f, 12.3f, 4.7f, 11.7f, 4.8f, 11.1f)
+                lineTo(3f, 9.7f)
+                lineTo(4.8f, 6.6f)
+                lineTo(6.9f, 7.4f)
+                curveTo(7.5f, 6.9f, 8.2f, 6.5f, 9f, 6.2f)
+                lineTo(9.4f, 4f)
+                horizontalLineTo(14.6f)
+                lineTo(15f, 6.2f)
+                curveTo(15.8f, 6.5f, 16.5f, 6.9f, 17.1f, 7.4f)
+                lineTo(19.2f, 6.6f)
+                lineTo(21f, 9.7f)
+                lineTo(19.2f, 11.1f)
+                curveTo(19.3f, 11.7f, 19.3f, 12.3f, 19.2f, 12.9f)
+                close()
+            }
+        }
+    }
+
+    val LightMode: ImageVector by lazy {
+        icon("LightMode") {
+            path(stroke = FillBrush, strokeLineWidth = 2f, strokeLineCap = StrokeCap.Round) {
+                moveTo(12f, 7.5f)
+                arcTo(4.5f, 4.5f, 0f, true, true, 11.99f, 7.5f)
+                close()
+                moveTo(12f, 2.2f)
+                verticalLineTo(4.4f)
+                moveTo(12f, 19.6f)
+                verticalLineTo(21.8f)
+                moveTo(2.2f, 12f)
+                horizontalLineTo(4.4f)
+                moveTo(19.6f, 12f)
+                horizontalLineTo(21.8f)
+                moveTo(5.1f, 5.1f)
+                lineTo(6.6f, 6.6f)
+                moveTo(17.4f, 17.4f)
+                lineTo(18.9f, 18.9f)
+                moveTo(18.9f, 5.1f)
+                lineTo(17.4f, 6.6f)
+                moveTo(6.6f, 17.4f)
+                lineTo(5.1f, 18.9f)
+            }
+        }
+    }
+
+    val Palette: ImageVector by lazy {
+        icon("Palette") {
+            path(stroke = FillBrush, strokeLineWidth = 1.9f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                moveTo(12f, 3f)
+                curveTo(7f, 3f, 3f, 7f, 3f, 12f)
+                curveTo(3f, 17f, 7f, 21f, 12f, 21f)
+                curveTo(13.4f, 21f, 14.5f, 19.9f, 14.5f, 18.5f)
+                curveTo(14.5f, 17.9f, 14.3f, 17.3f, 13.9f, 16.9f)
+                curveTo(13.5f, 16.5f, 13.3f, 16f, 13.3f, 15.4f)
+                curveTo(13.3f, 14.3f, 14.2f, 13.4f, 15.3f, 13.4f)
+                horizontalLineTo(17.5f)
+                curveTo(19.4f, 13.4f, 21f, 11.8f, 21f, 9.9f)
+                curveTo(21f, 6.1f, 17f, 3f, 12f, 3f)
+                close()
+            }
+            path(fill = FillBrush) {
+                moveTo(7.5f, 11.5f)
+                arcTo(1.2f, 1.2f, 0f, true, true, 7.49f, 11.5f)
+                close()
+                moveTo(9.5f, 7.8f)
+                arcTo(1.2f, 1.2f, 0f, true, true, 9.49f, 7.8f)
+                close()
+                moveTo(14.2f, 7.8f)
+                arcTo(1.2f, 1.2f, 0f, true, true, 14.19f, 7.8f)
+                close()
+                moveTo(17f, 10.2f)
+                arcTo(1.2f, 1.2f, 0f, true, true, 16.99f, 10.2f)
+                close()
+            }
+        }
+    }
+
+    val Bolt: ImageVector by lazy {
+        icon("Bolt") {
+            path(fill = FillBrush) {
+                moveTo(13.2f, 2.5f)
+                lineTo(5.2f, 13.2f)
+                horizontalLineTo(11.3f)
+                lineTo(10.4f, 21.5f)
+                lineTo(18.8f, 10.8f)
+                horizontalLineTo(12.7f)
+                close()
+            }
+        }
+    }
+
+    val CloudUpload: ImageVector by lazy {
+        icon("CloudUpload") {
+            path(stroke = FillBrush, strokeLineWidth = 1.9f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                moveTo(7f, 18f)
+                horizontalLineTo(17.5f)
+                curveTo(19.7f, 18f, 21.5f, 16.2f, 21.5f, 14f)
+                curveTo(21.5f, 12f, 20f, 10.3f, 18f, 10f)
+                curveTo(17.3f, 6.9f, 14.5f, 4.8f, 11.3f, 5f)
+                curveTo(8.3f, 5.2f, 5.8f, 7.4f, 5.3f, 10.4f)
+                curveTo(3.4f, 10.9f, 2.2f, 12.6f, 2.5f, 14.6f)
+                curveTo(2.8f, 16.6f, 4.7f, 18f, 7f, 18f)
+                close()
+                moveTo(12f, 16f)
+                verticalLineTo(10.2f)
+                moveTo(9.4f, 12.6f)
+                lineTo(12f, 10f)
+                lineTo(14.6f, 12.6f)
+            }
+        }
+    }
+
+    val BrightnessAuto: ImageVector by lazy {
+        icon("BrightnessAuto") {
+            path(stroke = FillBrush, strokeLineWidth = 1.9f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                moveTo(12f, 3f)
+                arcTo(9f, 9f, 0f, true, true, 11.99f, 3f)
+                close()
+                moveTo(9.2f, 15.5f)
+                lineTo(12f, 8.2f)
+                lineTo(14.8f, 15.5f)
+                moveTo(10.2f, 13.4f)
+                horizontalLineTo(13.8f)
+            }
+        }
+    }
+
+    val AutoAwesome: ImageVector by lazy {
+        icon("AutoAwesome") {
+            path(fill = FillBrush) {
+                // Primary 4-point star
+                moveTo(10f, 3f)
+                lineTo(11.9f, 8.1f)
+                lineTo(17f, 10f)
+                lineTo(11.9f, 11.9f)
+                lineTo(10f, 17f)
+                lineTo(8.1f, 11.9f)
+                lineTo(3f, 10f)
+                lineTo(8.1f, 8.1f)
+                close()
+                // Secondary accent star (bottom-right)
+                moveTo(18f, 13.5f)
+                lineTo(19.1f, 16.4f)
+                lineTo(22f, 17.5f)
+                lineTo(19.1f, 18.6f)
+                lineTo(18f, 21.5f)
+                lineTo(16.9f, 18.6f)
+                lineTo(14f, 17.5f)
+                lineTo(16.9f, 16.4f)
+                close()
+                // Tiny sparkle (top-right)
+                moveTo(18.5f, 3.5f)
+                lineTo(19.2f, 5.3f)
+                lineTo(21f, 6f)
+                lineTo(19.2f, 6.7f)
+                lineTo(18.5f, 8.5f)
+                lineTo(17.8f, 6.7f)
+                lineTo(16f, 6f)
+                lineTo(17.8f, 5.3f)
+                close()
+            }
+        }
+    }
 }

@@ -44,6 +44,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -55,6 +56,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -87,8 +89,9 @@ fun TunnelDashboardScreen(
     elapsedSeconds: Long,
     onToggleConnection: () -> Unit,
     onReconnect: () -> Unit,
+    onToggleAutoMode: (Boolean) -> Unit,
     onSelectRegion: (String) -> Unit,
-    onOpenProxyTab: () -> Unit,
+    onOpenSettingsTab: () -> Unit,
     onOpenAppsTab: () -> Unit,
     onCopyText: (String) -> Unit,
     modifier: Modifier = Modifier,
@@ -133,7 +136,8 @@ fun TunnelDashboardScreen(
             .background(
                 Brush.verticalGradient(
                     colors = listOf(
-                        activeAccent.copy(alpha = 0.09f),
+                        activeAccent.copy(alpha = 0.12f),
+                        cs.secondary.copy(alpha = 0.04f),
                         cs.background,
                         cs.background,
                     ),
@@ -146,83 +150,143 @@ fun TunnelDashboardScreen(
                 .widthIn(max = 600.dp)
                 .fillMaxSize()
                 .verticalScroll(scrollState)
-                .padding(horizontal = 20.dp, vertical = 12.dp),
+                .padding(horizontal = 20.dp, vertical = 14.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            // Status Pill + Session Timer Row
+            // Top Status Capsules Row (Connection Status + Multi-Conn Badge + Session Timer)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Surface(
-                    shape = RoundedCornerShape(50),
-                    color = activeAccent.copy(alpha = 0.14f),
-                    border = BorderStroke(1.dp, activeAccent.copy(alpha = 0.35f)),
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = activeAccent.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, activeAccent.copy(alpha = 0.35f)),
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(9.dp)
-                                .clip(CircleShape)
-                                .background(activeAccent),
-                        )
-                        Text(
-                            text = statusText,
-                            style = MaterialTheme.typography.labelLarge,
-                            color = activeAccent,
-                        )
+                        Row(
+                            modifier = Modifier.padding(horizontal = 13.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(8.dp)
+                                    .clip(CircleShape)
+                                    .background(activeAccent),
+                            )
+                            Text(
+                                text = statusText,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = activeAccent,
+                            )
+                        }
+                    }
+
+                    if (settings.autoModeEnabled) {
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = cs.primaryContainer.copy(alpha = 0.72f),
+                            border = BorderStroke(1.dp, cs.primary.copy(alpha = 0.45f)),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Icon(
+                                    imageVector = PhoenixIcons.AutoAwesome,
+                                    contentDescription = strings.autoModeTitle,
+                                    tint = cs.primary,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                                Text(
+                                    text = strings.autoModeBadge,
+                                    fontFamily = MonoFontFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 11.sp,
+                                    color = cs.onPrimaryContainer,
+                                )
+                            }
+                        }
+                    } else if (settings.multiConnectionEnabled) {
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = cs.secondaryContainer.copy(alpha = 0.7f),
+                            border = BorderStroke(1.dp, cs.secondary.copy(alpha = 0.45f)),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Icon(
+                                    imageVector = PhoenixIcons.Bolt,
+                                    contentDescription = null,
+                                    tint = cs.secondary,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                                Text(
+                                    text = "${settings.multiConnectionCount}x",
+                                    fontFamily = MonoFontFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 11.5.sp,
+                                    color = cs.onSecondaryContainer,
+                                )
+                            }
+                        }
                     }
                 }
 
                 Surface(
                     shape = RoundedCornerShape(50),
-                    color = cs.surfaceContainer,
-                    border = BorderStroke(1.dp, cs.outline.copy(alpha = 0.45f)),
+                    color = cs.surfaceContainer.copy(alpha = 0.9f),
+                    border = BorderStroke(1.dp, cs.outline.copy(alpha = 0.35f)),
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Icon(
                             imageVector = PhoenixIcons.Timer,
                             contentDescription = strings.sessionTimeLabel,
-                            tint = cs.onSurfaceVariant,
-                            modifier = Modifier.size(16.dp),
+                            tint = cs.primary,
+                            modifier = Modifier.size(15.dp),
                         )
                         Text(
                             text = NetworkUtils.formatDuration(elapsedSeconds),
                             fontFamily = MonoFontFamily,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Medium,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold,
                             color = cs.onSurface,
                         )
                     }
                 }
             }
 
-            // Hero Phoenix Pulse Connect Orb
+            // Atmospheric Hero Phoenix Connect Orb
             PhoenixConnectOrb(
                 status = telemetry.status,
                 accentColor = activeAccent,
+                secondaryGlow = cs.secondary,
                 actionHint = if (isActiveOrBusy) strings.tapToDisconnect else strings.tapToConnect,
                 connectedRegionCode = telemetry.connectedRegion,
                 onClick = onToggleConnection,
             )
 
-            // Reconnect quick button while active
+            // Quick Reconnect Pill while active
             AnimatedVisibility(visible = isActiveOrBusy) {
                 FilledTonalButton(
                     onClick = onReconnect,
                     modifier = Modifier.testTag("reconnect_button"),
                     shape = RoundedCornerShape(50),
-                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
+                    contentPadding = PaddingValues(horizontal = 22.dp, vertical = 11.dp),
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Refresh,
@@ -234,7 +298,7 @@ fun TunnelDashboardScreen(
                 }
             }
 
-            // Error notice banner if present
+            // Error banner
             AnimatedVisibility(visible = !telemetry.lastError.isNullOrBlank()) {
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
@@ -261,32 +325,31 @@ fun TunnelDashboardScreen(
                 }
             }
 
-            // Bootstrap config warning banner when open-source Psiphon core has no server list yet
+            // Missing bootstrap banner (if user cleared everything)
             AnimatedVisibility(visible = !bootstrapStatus.isReady) {
                 Surface(
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("bootstrap_missing_banner")
                         .clip(MaterialTheme.shapes.medium)
-                        .clickable { onOpenProxyTab() },
+                        .clickable { onOpenSettingsTab() },
                     shape = MaterialTheme.shapes.medium,
                     color = cs.secondaryContainer.copy(alpha = 0.55f),
-                    border = BorderStroke(1.dp, cs.secondary.copy(alpha = 0.55f)),
+                    border = BorderStroke(1.dp, cs.secondary.copy(alpha = 0.5f)),
                 ) {
                     Row(
                         modifier = Modifier.padding(14.dp),
-                        verticalAlignment = Alignment.Top,
+                        verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         Icon(
                             imageVector = PhoenixIcons.ErrorOutline,
                             contentDescription = strings.bootstrapMissingTitle,
                             tint = cs.secondary,
-                            modifier = Modifier.padding(top = 2.dp),
                         )
                         Column(
                             modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
                         ) {
                             Text(
                                 text = strings.bootstrapMissingTitle,
@@ -301,14 +364,88 @@ fun TunnelDashboardScreen(
                         }
                         Icon(
                             imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                            contentDescription = strings.navProxy,
+                            contentDescription = strings.navSettings,
                             tint = cs.secondary,
                         )
                     }
                 }
             }
 
-            // Egress Region Picker Card
+            // Beginner-Friendly Auto Mode Card (Default ON)
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("auto_mode_card")
+                    .clip(MaterialTheme.shapes.large)
+                    .clickable { onToggleAutoMode(!settings.autoModeEnabled) },
+                shape = MaterialTheme.shapes.large,
+                color = if (settings.autoModeEnabled) cs.primaryContainer.copy(alpha = 0.45f) else cs.surfaceContainer,
+                border = BorderStroke(
+                    1.dp,
+                    if (settings.autoModeEnabled) cs.primary.copy(alpha = 0.55f) else cs.outline.copy(alpha = 0.4f),
+                ),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 13.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(RoundedCornerShape(13.dp))
+                            .background(
+                                if (settings.autoModeEnabled) {
+                                    Brush.linearGradient(
+                                        colors = listOf(
+                                            cs.primary.copy(alpha = 0.25f),
+                                            cs.secondary.copy(alpha = 0.25f),
+                                        ),
+                                    )
+                                } else {
+                                    Brush.linearGradient(
+                                        colors = listOf(cs.surfaceContainerHigh, cs.surfaceContainerHigh),
+                                    )
+                                },
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = PhoenixIcons.AutoAwesome,
+                            contentDescription = strings.autoModeTitle,
+                            tint = if (settings.autoModeEnabled) cs.primary else cs.onSurfaceVariant,
+                            modifier = Modifier.size(23.dp),
+                        )
+                    }
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text = strings.autoModeTitle,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = cs.onSurface,
+                        )
+                        Text(
+                            text = if (settings.autoModeEnabled) strings.autoModeSubtitleOn else strings.autoModeSubtitleOff,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = cs.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Switch(
+                        checked = settings.autoModeEnabled,
+                        onCheckedChange = onToggleAutoMode,
+                        modifier = Modifier.testTag("auto_mode_switch"),
+                    )
+                }
+            }
+
+            // Elevated Egress Server Region Selector Card
             Surface(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -317,7 +454,7 @@ fun TunnelDashboardScreen(
                     .clickable { showRegionSheet = true },
                 shape = MaterialTheme.shapes.large,
                 color = cs.surfaceContainer,
-                border = BorderStroke(1.dp, cs.outline.copy(alpha = 0.55f)),
+                border = BorderStroke(1.dp, cs.outline.copy(alpha = 0.4f)),
             ) {
                 Row(
                     modifier = Modifier
@@ -328,9 +465,16 @@ fun TunnelDashboardScreen(
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(46.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(cs.primaryContainer),
+                            .size(48.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(
+                                Brush.linearGradient(
+                                    colors = listOf(
+                                        cs.primaryContainer,
+                                        cs.secondaryContainer.copy(alpha = 0.65f),
+                                    ),
+                                ),
+                            ),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
@@ -359,14 +503,14 @@ fun TunnelDashboardScreen(
                             )
                             Surface(
                                 shape = RoundedCornerShape(6.dp),
-                                color = cs.surfaceContainerHigh,
+                                color = cs.primary.copy(alpha = 0.14f),
                             ) {
                                 Text(
                                     text = selectedRegionItem.badge,
                                     fontFamily = MonoFontFamily,
                                     fontSize = 10.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = cs.onSurfaceVariant,
+                                    fontWeight = FontWeight.Bold,
+                                    color = cs.primary,
                                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                                 )
                             }
@@ -389,12 +533,12 @@ fun TunnelDashboardScreen(
                 }
             }
 
-            // Live Traffic Telemetry Card + Sparkline
+            // Glass-Layered Live Traffic Card + Glowing Sparkline
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 shape = MaterialTheme.shapes.large,
                 color = cs.surfaceContainer,
-                border = BorderStroke(1.dp, cs.outline.copy(alpha = 0.55f)),
+                border = BorderStroke(1.dp, cs.outline.copy(alpha = 0.4f)),
             ) {
                 Column(
                     modifier = Modifier.padding(16.dp),
@@ -427,15 +571,15 @@ fun TunnelDashboardScreen(
                         lineColor = activeAccent,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(44.dp),
+                            .height(46.dp),
                     )
                 }
             }
 
-            // Quick Feature Status Tiles (Per-App + LAN + Upstream)
+            // Quick Feature Status Tiles (Per-App + Settings/Fronting/Multi-Conn)
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 val perAppLabel = when (settings.perAppMode) {
                     PerAppMode.ALL_APPS -> strings.perAppSummaryAll
@@ -454,32 +598,39 @@ fun TunnelDashboardScreen(
                         .testTag("quick_per_app_card"),
                 )
 
-                val proxySummary = when {
-                    settings.domainFrontingEnabled && settings.ipFrontingEnabled -> "Domain + IP Fronting"
+                val settingsSummary = when {
+                    settings.autoModeEnabled -> "Auto Mode"
+                    settings.multiConnectionEnabled -> String.format(strings.multiConnActiveBadge, settings.multiConnectionCount)
+                    settings.domainFrontingEnabled && settings.ipFrontingEnabled -> "Domain + IP"
                     settings.domainFrontingEnabled -> "Domain Fronting"
                     settings.ipFrontingEnabled -> "IP Fronting"
-                    settings.lanProxyEnabled && settings.upstreamProxyEnabled -> "LAN + Upstream"
                     settings.lanProxyEnabled -> "LAN :${settings.localSocksPort}"
                     settings.upstreamProxyEnabled -> settings.upstreamProtocol.label
                     else -> strings.localOnlyMode
                 }
 
                 QuickStatusPillCard(
-                    icon = if (settings.lanProxyEnabled) PhoenixIcons.Router else PhoenixIcons.Hub,
-                    title = strings.navProxy,
-                    value = proxySummary,
-                    highlighted = settings.lanProxyEnabled ||
+                    icon = when {
+                        settings.autoModeEnabled -> PhoenixIcons.AutoAwesome
+                        settings.multiConnectionEnabled -> PhoenixIcons.Bolt
+                        else -> PhoenixIcons.Settings
+                    },
+                    title = strings.navSettings,
+                    value = settingsSummary,
+                    highlighted = settings.autoModeEnabled ||
+                        settings.multiConnectionEnabled ||
+                        settings.lanProxyEnabled ||
                         settings.upstreamProxyEnabled ||
                         settings.domainFrontingEnabled ||
                         settings.ipFrontingEnabled,
-                    onClick = onOpenProxyTab,
+                    onClick = onOpenSettingsTab,
                     modifier = Modifier
                         .weight(1f)
-                        .testTag("quick_proxy_card"),
+                        .testTag("quick_settings_card"),
                 )
             }
 
-            // Active Proxy Endpoints Card (SOCKS5 & HTTP + LAN info)
+            // Local Proxy Endpoints Card (SOCKS5 + HTTP)
             val socksPort = telemetry.activeSocksPort.takeIf { it > 0 } ?: settings.localSocksPort
             val httpPort = telemetry.activeHttpPort.takeIf { it > 0 } ?: settings.localHttpPort
             val bindHost = if (settings.lanProxyEnabled) lanIp else "127.0.0.1"
@@ -490,11 +641,11 @@ fun TunnelDashboardScreen(
                 modifier = Modifier.fillMaxWidth(),
                 shape = MaterialTheme.shapes.large,
                 color = cs.surfaceContainer,
-                border = BorderStroke(1.dp, cs.outline.copy(alpha = 0.55f)),
+                border = BorderStroke(1.dp, cs.outline.copy(alpha = 0.4f)),
             ) {
                 Column(
                     modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -524,8 +675,8 @@ fun TunnelDashboardScreen(
                             Text(
                                 text = if (settings.lanProxyEnabled) "LAN" else "LOCAL",
                                 fontFamily = MonoFontFamily,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Bold,
                                 color = if (settings.lanProxyEnabled) cs.onTertiaryContainer else cs.onSurfaceVariant,
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
                             )
@@ -538,7 +689,7 @@ fun TunnelDashboardScreen(
                         copyDesc = strings.copy,
                         onCopy = { onCopyText(socksUri) },
                     )
-                    HorizontalDivider(color = cs.outline.copy(alpha = 0.35f))
+                    HorizontalDivider(color = cs.outline.copy(alpha = 0.28f))
                     EndpointCopyRow(
                         protocol = "HTTP",
                         uri = httpUri,
@@ -547,7 +698,7 @@ fun TunnelDashboardScreen(
                     )
 
                     if (settings.upstreamProxyEnabled && settings.upstreamHost.isNotBlank()) {
-                        HorizontalDivider(color = cs.outline.copy(alpha = 0.35f))
+                        HorizontalDivider(color = cs.outline.copy(alpha = 0.28f))
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
@@ -640,7 +791,7 @@ fun TunnelDashboardScreen(
                             color = if (isSelected) cs.primaryContainer else cs.surfaceContainer,
                             border = BorderStroke(
                                 1.dp,
-                                if (isSelected) cs.primary else cs.outline.copy(alpha = 0.4f),
+                                if (isSelected) cs.primary else cs.outline.copy(alpha = 0.35f),
                             ),
                         ) {
                             Row(
@@ -653,7 +804,7 @@ fun TunnelDashboardScreen(
                                 Box(
                                     modifier = Modifier
                                         .size(42.dp)
-                                        .clip(RoundedCornerShape(10.dp))
+                                        .clip(RoundedCornerShape(12.dp))
                                         .background(if (isSelected) cs.primary.copy(alpha = 0.22f) else cs.surfaceContainerHigh),
                                     contentAlignment = Alignment.Center,
                                 ) {
@@ -697,6 +848,7 @@ fun TunnelDashboardScreen(
 private fun PhoenixConnectOrb(
     status: TunnelStatus,
     accentColor: Color,
+    secondaryGlow: Color,
     actionHint: String,
     connectedRegionCode: String,
     onClick: () -> Unit,
@@ -710,16 +862,16 @@ private fun PhoenixConnectOrb(
         initialValue = 0f,
         targetValue = 360f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1800, easing = LinearEasing),
+            animation = tween(durationMillis = 1650, easing = LinearEasing),
             repeatMode = RepeatMode.Restart,
         ),
         label = "sweep_angle",
     )
     val pulseRadius by infiniteTransition.animateFloat(
-        initialValue = 0.86f,
+        initialValue = 0.88f,
         targetValue = 1.0f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1400),
+            animation = tween(durationMillis = 1500),
             repeatMode = RepeatMode.Reverse,
         ),
         label = "pulse_radius",
@@ -730,63 +882,84 @@ private fun PhoenixConnectOrb(
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Box(
-            modifier = Modifier.size(216.dp),
+            modifier = Modifier.size(230.dp),
             contentAlignment = Alignment.Center,
         ) {
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val center = Offset(size.width / 2f, size.height / 2f)
                 val maxR = size.minDimension / 2f
 
-                // Outer atmospheric radial glow
+                // Outer dual-tone atmospheric bloom
                 drawCircle(
                     brush = Brush.radialGradient(
                         colors = listOf(
-                            accentColor.copy(alpha = if (isConnected || isConnecting) 0.28f else 0.14f),
-                            accentColor.copy(alpha = 0.04f),
+                            accentColor.copy(alpha = if (isConnected || isConnecting) 0.30f else 0.16f),
+                            secondaryGlow.copy(alpha = if (isConnected) 0.10f else 0.05f),
                             Color.Transparent,
                         ),
                         center = center,
-                        radius = maxR * (if (isConnected || isConnecting) pulseRadius else 0.9f),
+                        radius = maxR * (if (isConnected || isConnecting) pulseRadius else 0.92f),
                     ),
                     radius = maxR,
                     center = center,
                 )
 
-                // Subtle outer orbital track
+                // Outer dashed/faint orbital track
                 drawCircle(
-                    color = accentColor.copy(alpha = 0.22f),
-                    radius = maxR * 0.84f,
+                    color = accentColor.copy(alpha = 0.18f),
+                    radius = maxR * 0.85f,
                     center = center,
-                    style = Stroke(width = 2.dp.toPx()),
+                    style = Stroke(width = 1.5.dp.toPx()),
                 )
 
-                // Active animated sweep arc during connecting/connected
+                // Secondary inner halo ring
+                drawCircle(
+                    color = accentColor.copy(alpha = 0.12f),
+                    radius = maxR * 0.74f,
+                    center = center,
+                    style = Stroke(width = 1.dp.toPx()),
+                )
+
+                // Active animated gradient sweep arc
                 if (isConnecting || isConnected) {
-                    val arcTopLeft = Offset(center.x - maxR * 0.84f, center.y - maxR * 0.84f)
-                    val arcSize = androidx.compose.ui.geometry.Size(maxR * 1.68f, maxR * 1.68f)
+                    val ringRadius = maxR * 0.85f
+                    val arcTopLeft = Offset(center.x - ringRadius, center.y - ringRadius)
+                    val arcSize = Size(ringRadius * 2f, ringRadius * 2f)
                     drawArc(
-                        color = accentColor,
+                        brush = Brush.sweepGradient(
+                            colors = listOf(accentColor, secondaryGlow, accentColor),
+                            center = center,
+                        ),
                         startAngle = sweepAngle,
-                        sweepAngle = if (isConnecting) 110f else 360f,
+                        sweepAngle = if (isConnecting) 125f else 360f,
                         useCenter = false,
                         topLeft = arcTopLeft,
                         size = arcSize,
-                        style = Stroke(width = 4.dp.toPx(), cap = StrokeCap.Round),
+                        style = Stroke(width = 4.5.dp.toPx(), cap = StrokeCap.Round),
                     )
                 }
             }
 
-            // Center tactile connect button
+            // Center tactile glass connect core
             Surface(
                 modifier = Modifier
-                    .size(146.dp)
+                    .size(152.dp)
                     .testTag("connect_toggle_button")
                     .clip(CircleShape)
                     .clickable(onClick = onClick),
                 shape = CircleShape,
                 color = cs.surfaceContainerHigh,
-                border = BorderStroke(2.dp, accentColor.copy(alpha = 0.75f)),
-                tonalElevation = 8.dp,
+                border = BorderStroke(
+                    width = 2.dp,
+                    brush = Brush.linearGradient(
+                        colors = listOf(
+                            accentColor.copy(alpha = 0.85f),
+                            secondaryGlow.copy(alpha = 0.45f),
+                        ),
+                    ),
+                ),
+                tonalElevation = 10.dp,
+                shadowElevation = 12.dp,
             ) {
                 Box(
                     modifier = Modifier
@@ -794,7 +967,7 @@ private fun PhoenixConnectOrb(
                         .background(
                             Brush.radialGradient(
                                 colors = listOf(
-                                    accentColor.copy(alpha = if (isConnected) 0.24f else 0.12f),
+                                    accentColor.copy(alpha = if (isConnected) 0.26f else 0.13f),
                                     Color.Transparent,
                                 ),
                             ),
@@ -809,7 +982,7 @@ private fun PhoenixConnectOrb(
                             imageVector = PhoenixIcons.PowerSettingsNew,
                             contentDescription = actionHint,
                             tint = accentColor,
-                            modifier = Modifier.size(52.dp),
+                            modifier = Modifier.size(54.dp),
                         )
                         if (isConnected && connectedRegionCode.isNotBlank()) {
                             Text(
@@ -846,7 +1019,8 @@ private fun TrafficMetricBlock(
     Surface(
         modifier = modifier,
         shape = MaterialTheme.shapes.medium,
-        color = cs.surfaceContainerHigh.copy(alpha = 0.65f),
+        color = cs.surfaceContainerHigh.copy(alpha = 0.7f),
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.16f)),
     ) {
         Column(
             modifier = Modifier.padding(12.dp),
@@ -856,12 +1030,20 @@ private fun TrafficMetricBlock(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = label,
-                    tint = accent,
-                    modifier = Modifier.size(16.dp),
-                )
+                Box(
+                    modifier = Modifier
+                        .size(24.dp)
+                        .clip(RoundedCornerShape(7.dp))
+                        .background(accent.copy(alpha = 0.14f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = label,
+                        tint = accent,
+                        modifier = Modifier.size(14.dp),
+                    )
+                }
                 Text(
                     text = label,
                     style = MaterialTheme.typography.labelMedium,
@@ -872,7 +1054,7 @@ private fun TrafficMetricBlock(
                 text = speed,
                 fontFamily = MonoFontFamily,
                 fontSize = 15.sp,
-                fontWeight = FontWeight.SemiBold,
+                fontWeight = FontWeight.Bold,
                 color = cs.onSurface,
                 maxLines = 1,
             )
@@ -892,11 +1074,10 @@ private fun ThroughputSparkline(
     lineColor: Color,
     modifier: Modifier = Modifier,
 ) {
-    val gridColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)
+    val gridColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.22f)
     Canvas(modifier = modifier) {
         val w = size.width
         val h = size.height
-        // Subtle baseline
         drawLine(
             color = gridColor,
             start = Offset(0f, h - 2f),
@@ -928,13 +1109,13 @@ private fun ThroughputSparkline(
         drawPath(
             path = fillPath,
             brush = Brush.verticalGradient(
-                colors = listOf(lineColor.copy(alpha = 0.28f), Color.Transparent),
+                colors = listOf(lineColor.copy(alpha = 0.30f), Color.Transparent),
             ),
         )
         drawPath(
             path = linePath,
             color = lineColor,
-            style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round),
+            style = Stroke(width = 2.2.dp.toPx(), cap = StrokeCap.Round),
         )
     }
 }
@@ -954,23 +1135,31 @@ private fun QuickStatusPillCard(
             .clip(MaterialTheme.shapes.medium)
             .clickable(onClick = onClick),
         shape = MaterialTheme.shapes.medium,
-        color = if (highlighted) cs.primaryContainer.copy(alpha = 0.5f) else cs.surfaceContainer,
+        color = if (highlighted) cs.primaryContainer.copy(alpha = 0.45f) else cs.surfaceContainer,
         border = BorderStroke(
             1.dp,
-            if (highlighted) cs.primary.copy(alpha = 0.5f) else cs.outline.copy(alpha = 0.5f),
+            if (highlighted) cs.primary.copy(alpha = 0.5f) else cs.outline.copy(alpha = 0.4f),
         ),
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
+            modifier = Modifier.padding(horizontal = 13.dp, vertical = 13.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = title,
-                tint = if (highlighted) cs.primary else cs.onSurfaceVariant,
-                modifier = Modifier.size(20.dp),
-            )
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(if (highlighted) cs.primary.copy(alpha = 0.18f) else cs.surfaceContainerHigh),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = title,
+                    tint = if (highlighted) cs.primary else cs.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = title,
@@ -1004,13 +1193,13 @@ private fun EndpointCopyRow(
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Surface(
-            shape = RoundedCornerShape(6.dp),
-            color = cs.surfaceContainerHigh,
+            shape = RoundedCornerShape(7.dp),
+            color = cs.primary.copy(alpha = 0.12f),
         ) {
             Text(
                 text = protocol,
                 fontFamily = MonoFontFamily,
-                fontSize = 11.sp,
+                fontSize = 10.5.sp,
                 fontWeight = FontWeight.Bold,
                 color = cs.primary,
                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),

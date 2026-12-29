@@ -16,8 +16,8 @@ android {
     applicationId = "com.golpesar.phoenix"
     minSdk = 24
     targetSdk = 37
-    versionCode = System.getenv("APP_VERSION_CODE")?.toIntOrNull() ?: 2
-    versionName = System.getenv("APP_VERSION_NAME") ?: "1.0.2"
+    versionCode = System.getenv("APP_VERSION_CODE")?.toIntOrNull() ?: 3
+    versionName = System.getenv("APP_VERSION_NAME") ?: "1.1.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -53,6 +53,7 @@ android {
 
   buildTypes {
     release {
+      isDebuggable = false
       isCrunchPngs = false
       isMinifyEnabled = true
       isShrinkResources = true
