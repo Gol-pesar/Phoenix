@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">Phoenix</string>
+    <string name="vpn_notification_channel_name">Статус туннеля Phoenix</string>
+    <string name="vpn_notification_channel_desc">Показывает состояние подключения Psiphon и адреса прокси</string>
+    <string name="vpn_notification_connected">Phoenix подключён</string>
+    <string name="vpn_notification_connecting">Подключение через Psiphon…</string>
+    <string name="vpn_notification_disconnect_action">Отключить</string>
+</resources>

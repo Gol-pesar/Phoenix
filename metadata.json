@@ -1,0 +1,6 @@
+{
+  "name": "Phoenix",
+  "description": "Psiphon tunnel client with Per-App Proxy/Bypass, LAN Proxy, Upstream Proxy, and Persian/English/Chinese/Russian support.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
