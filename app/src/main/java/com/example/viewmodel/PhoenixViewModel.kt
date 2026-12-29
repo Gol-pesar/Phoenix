@@ -1,25 +1,45 @@
 package com.example.viewmodel
 
 import android.app.Application
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.net.Uri
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.FrontingIpScanner
+import com.example.data.FrontingScanConfig
 import com.example.data.InstalledAppsRepository
 import com.example.data.NetworkUtils
 import com.example.data.ProxyTestResult
 import com.example.data.SettingsRepository
 import com.example.model.AppLanguage
+import com.example.model.FrontingCdnProvider
 import com.example.model.InstalledAppInfo
+import com.example.model.IpScanProgress
 import com.example.model.LogEntry
+import com.example.model.LogLevel
 import com.example.model.PerAppMode
 import com.example.model.PhoenixSettings
+import com.example.model.TlsProfilePreset
+import com.example.model.TunnelProtocolPreset
 import com.example.model.TunnelStatus
 import com.example.model.TunnelTelemetry
 import com.example.model.UpstreamProxyProtocol
+import java.io.ByteArrayInputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.zip.GZIPInputStream
+import com.example.vpn.BootstrapConfigStatus
+import com.example.vpn.PhoenixVpnIpc
 import com.example.vpn.PhoenixVpnService
+import com.example.vpn.PsiphonConfigBuilder
 import com.example.vpn.TunnelStateHolder
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -27,6 +47,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 sealed class UpstreamTestState {
     data object Idle : UpstreamTestState()
@@ -64,10 +85,85 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
     private val _upstreamTestState = MutableStateFlow<UpstreamTestState>(UpstreamTestState.Idle)
     val upstreamTestState: StateFlow<UpstreamTestState> = _upstreamTestState.asStateFlow()
 
+    private val _scanProgress = MutableStateFlow(IpScanProgress())
+    val scanProgress: StateFlow<IpScanProgress> = _scanProgress.asStateFlow()
+
+    private val _bootstrapStatus = MutableStateFlow(
+        BootstrapConfigStatus(
+            hasRemoteServerList = false,
+            hasTargetServerEntry = false,
+            hasEmbeddedEntries = false,
+            hasCachedDatastore = false,
+        ),
+    )
+    val bootstrapStatus: StateFlow<BootstrapConfigStatus> = _bootstrapStatus.asStateFlow()
+
+    private var scanJob: Job? = null
+
+    private val vpnIpcReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                PhoenixVpnIpc.ACTION_TELEMETRY_UPDATE -> {
+                    TunnelStateHolder.applySnapshot(PhoenixVpnIpc.readTelemetryExtras(intent))
+                }
+                PhoenixVpnIpc.ACTION_LOG_APPEND -> {
+                    val level = PhoenixVpnIpc.readLogLevel(intent)
+                    val message = intent.getStringExtra(PhoenixVpnIpc.EXTRA_LOG_MESSAGE).orEmpty()
+                    if (message.isNotEmpty()) {
+                        TunnelStateHolder.appendLog(level, message)
+                    }
+                }
+                PhoenixVpnIpc.ACTION_LOGS_CLEARED -> {
+                    TunnelStateHolder.clearLogs()
+                }
+            }
+        }
+    }
+
     init {
+        registerVpnIpcReceiver()
         refreshLanIp()
         loadInstalledApps()
         startSessionTicker()
+        observeBootstrapReadiness()
+    }
+
+    private fun observeBootstrapReadiness() {
+        viewModelScope.launch {
+            settings.collect { current ->
+                refreshBootstrapStatus(current)
+            }
+        }
+    }
+
+    fun refreshBootstrapStatus(current: PhoenixSettings = settings.value) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _bootstrapStatus.value = PsiphonConfigBuilder.analyzeBootstrapReadiness(
+                context = getApplication(),
+                settings = current,
+            )
+        }
+    }
+
+    private fun registerVpnIpcReceiver() {
+        val ctx = getApplication<Application>()
+        val filter = IntentFilter().apply {
+            addAction(PhoenixVpnIpc.ACTION_TELEMETRY_UPDATE)
+            addAction(PhoenixVpnIpc.ACTION_LOG_APPEND)
+            addAction(PhoenixVpnIpc.ACTION_LOGS_CLEARED)
+        }
+        ContextCompat.registerReceiver(
+            ctx,
+            vpnIpcReceiver,
+            filter,
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+    }
+
+    override fun onCleared() {
+        runCatching { getApplication<Application>().unregisterReceiver(vpnIpcReceiver) }
+        scanJob?.cancel()
+        super.onCleared()
     }
 
     private fun startSessionTicker() {
@@ -103,11 +199,53 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
 
     fun startVpnService() {
         val ctx = getApplication<Application>()
+        val currentSettings = settings.value
         refreshLanIp()
-        val intent = Intent(ctx, PhoenixVpnService::class.java).apply {
-            action = PhoenixVpnService.ACTION_START
+
+        viewModelScope.launch(Dispatchers.IO) {
+            val bootstrap = PsiphonConfigBuilder.analyzeBootstrapReadiness(ctx, currentSettings)
+            _bootstrapStatus.value = bootstrap
+
+            val configJson = PsiphonConfigBuilder.buildConfigJson(ctx, currentSettings)
+            val serverEntries = PsiphonConfigBuilder.resolveEffectiveServerEntries(ctx, currentSettings)
+            val ipcPaths = PsiphonConfigBuilder.writeIpcPayloadFiles(ctx, configJson, serverEntries)
+
+            val frontingSummary = buildString {
+                if (currentSettings.domainFrontingEnabled && currentSettings.ipFrontingEnabled) {
+                    append("Fronting=Domain+IP(${currentSettings.frontingCdnProvider.label}")
+                    if (currentSettings.frontingCleanIp.isNotBlank()) append(":${currentSettings.frontingCleanIp}")
+                    append(")")
+                } else if (currentSettings.domainFrontingEnabled) {
+                    val sni = if (currentSettings.frontingEmptySni) "EMPTY_SNI" else currentSettings.frontingSniDomain
+                    append("Fronting=Domain(${currentSettings.frontingCdnProvider.label}:$sni)")
+                } else if (currentSettings.ipFrontingEnabled) {
+                    append("Fronting=IP(${currentSettings.frontingCleanIp.ifBlank { "AUTO" }})")
+                } else {
+                    append("Fronting=OFF")
+                }
+            }
+
+            val intent = Intent(ctx, PhoenixVpnService::class.java).apply {
+                action = PhoenixVpnService.ACTION_START
+                putExtra(PhoenixVpnIpc.EXTRA_CONFIG_FILE_PATH, ipcPaths.configFilePath)
+                putExtra(PhoenixVpnIpc.EXTRA_SERVER_ENTRIES_FILE_PATH, ipcPaths.serverEntriesFilePath)
+                putExtra(PhoenixVpnIpc.EXTRA_HAS_BOOTSTRAP_SERVERS, bootstrap.isReady)
+                putExtra(PhoenixVpnIpc.EXTRA_PER_APP_MODE, currentSettings.perAppMode.name)
+                putStringArrayListExtra(
+                    PhoenixVpnIpc.EXTRA_SELECTED_PACKAGES,
+                    ArrayList(currentSettings.selectedPackages),
+                )
+                putExtra(PhoenixVpnIpc.EXTRA_LAN_PROXY_ENABLED, currentSettings.lanProxyEnabled)
+                putExtra(PhoenixVpnIpc.EXTRA_SOCKS_PORT, currentSettings.localSocksPort)
+                putExtra(PhoenixVpnIpc.EXTRA_HTTP_PORT, currentSettings.localHttpPort)
+                putExtra(PhoenixVpnIpc.EXTRA_EGRESS_REGION, currentSettings.egressRegion)
+                putExtra(PhoenixVpnIpc.EXTRA_UPSTREAM_ENABLED, currentSettings.upstreamProxyEnabled)
+                putExtra(PhoenixVpnIpc.EXTRA_FRONTING_SUMMARY, frontingSummary)
+            }
+            withContext(Dispatchers.Main) {
+                ContextCompat.startForegroundService(ctx, intent)
+            }
         }
-        ContextCompat.startForegroundService(ctx, intent)
     }
 
     fun stopVpnService() {
@@ -193,9 +331,296 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun updateFrontingSettings(
+        domainFrontingEnabled: Boolean,
+        ipFrontingEnabled: Boolean,
+        provider: FrontingCdnProvider,
+        sniDomain: String,
+        emptySni: Boolean,
+        meekHost: String,
+        cleanIp: String,
+        customCidr: String,
+    ) {
+        viewModelScope.launch {
+            settingsRepository.updateFrontingSettings(
+                domainFrontingEnabled = domainFrontingEnabled,
+                ipFrontingEnabled = ipFrontingEnabled,
+                provider = provider,
+                sniDomain = sniDomain,
+                emptySni = emptySni,
+                meekHost = meekHost,
+                cleanIp = cleanIp,
+                customCidr = customCidr,
+            )
+        }
+    }
+
+    fun startFrontingIpScan(
+        provider: FrontingCdnProvider,
+        fullScan: Boolean,
+        sniDomain: String,
+        emptySni: Boolean,
+        meekHost: String,
+        customCidr: String,
+    ) {
+        scanJob?.cancel()
+        val cidrs = buildList {
+            val custom = customCidr.trim()
+            if (custom.isNotBlank() && FrontingIpScanner.isValidCidr(custom)) {
+                add(custom)
+            } else if (fullScan) {
+                addAll(provider.allCidrs)
+            } else {
+                addAll(provider.priorityCidrs)
+            }
+        }
+        val maxTargets = if (fullScan) 72 else 30
+
+        TunnelStateHolder.appendLog(
+            LogLevel.INFO,
+            "Starting ${provider.label} /24 Anycast IP scan (${cidrs.size} CIDRs, up to $maxTargets gateways, SNI=${if (emptySni) "EMPTY" else sniDomain.ifBlank { provider.defaultSni }})",
+        )
+
+        scanJob = viewModelScope.launch {
+            try {
+                FrontingIpScanner.scan(
+                    FrontingScanConfig(
+                        provider = provider,
+                        cidrs = cidrs,
+                        sniDomain = sniDomain,
+                        emptySni = emptySni,
+                        meekFrontingHost = meekHost,
+                        maxTargets = maxTargets,
+                    ),
+                ).collect { progress ->
+                    _scanProgress.value = progress
+                }
+                val finalClean = _scanProgress.value.cleanCount
+                TunnelStateHolder.appendLog(
+                    LogLevel.TUNNEL,
+                    "Finished ${provider.label} IP scan: $finalClean clean Anycast IPs found.",
+                )
+            } catch (_: CancellationException) {
+                _scanProgress.value = _scanProgress.value.copy(isScanning = false)
+                TunnelStateHolder.appendLog(LogLevel.INFO, "Fronting IP scan stopped by user.")
+            } catch (e: Exception) {
+                _scanProgress.value = _scanProgress.value.copy(
+                    isScanning = false,
+                    lastError = e.message ?: "Scan error",
+                )
+            }
+        }
+    }
+
+    fun stopFrontingIpScan() {
+        scanJob?.cancel()
+        scanJob = null
+        _scanProgress.value = _scanProgress.value.copy(isScanning = false)
+    }
+
+    fun selectScannedFrontingIp(ip: String, provider: FrontingCdnProvider) {
+        viewModelScope.launch {
+            settingsRepository.applyScannedFrontingIp(ip, provider)
+            TunnelStateHolder.appendLog(LogLevel.TUNNEL, "Selected clean IP Fronting gateway: $ip (${provider.label})")
+        }
+    }
+
     fun updateCustomCoreConfig(configJson: String, serverEntries: String) {
         viewModelScope.launch {
             settingsRepository.updateCustomCoreConfig(configJson, serverEntries)
+            refreshBootstrapStatus(
+                settings.value.copy(
+                    customPsiphonConfigJson = configJson,
+                    embeddedServerEntries = serverEntries,
+                ),
+            )
+        }
+    }
+
+    fun importCoreFileFromUri(uri: Uri, isServerEntriesFile: Boolean, onComplete: (Boolean) -> Unit) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val ctx = getApplication<Application>()
+            val text = runCatching {
+                ctx.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+            }.getOrNull()?.trim().orEmpty()
+
+            if (text.isBlank()) {
+                withContext(Dispatchers.Main) { onComplete(false) }
+                return@launch
+            }
+
+            val current = settings.value
+            val success = if (isServerEntriesFile) {
+                settingsRepository.updateCustomCoreConfig(current.customPsiphonConfigJson, text)
+                val lineCount = text.lines().count { it.isNotBlank() }
+                TunnelStateHolder.appendLog(LogLevel.TUNNEL, "Imported Psiphon server entries file ($lineCount lines).")
+                true
+            } else {
+                if (PsiphonConfigBuilder.isValidJson(text)) {
+                    settingsRepository.updateCustomCoreConfig(text, current.embeddedServerEntries)
+                    TunnelStateHolder.appendLog(LogLevel.TUNNEL, "Imported psiphon_config.json (${text.length} bytes).")
+                    true
+                } else {
+                    TunnelStateHolder.appendLog(LogLevel.ERROR, "Imported config file is not valid JSON.")
+                    false
+                }
+            }
+
+            refreshBootstrapStatus()
+            withContext(Dispatchers.Main) { onComplete(success) }
+        }
+    }
+
+    fun updateTunnelTuning(
+        protocolPreset: TunnelProtocolPreset,
+        tlsProfile: TlsProfilePreset,
+        latencyMultiplier: Float,
+        disableTimeouts: Boolean,
+    ) {
+        viewModelScope.launch {
+            settingsRepository.updateTunnelTuning(
+                protocolPreset = protocolPreset,
+                tlsProfile = tlsProfile,
+                latencyMultiplier = latencyMultiplier,
+                disableTimeouts = disableTimeouts,
+            )
+            TunnelStateHolder.appendLog(
+                LogLevel.INFO,
+                "Updated tunnel tuning: Protocol=${protocolPreset.label}, TLS=${tlsProfile.label}, Latency=${"%.1f".format(latencyMultiplier)}x, DisableTimeouts=$disableTimeouts",
+            )
+        }
+    }
+
+    fun importCleanIpsFromUri(uri: Uri, onComplete: (Int) -> Unit) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val ctx = getApplication<Application>()
+            val rawText = runCatching {
+                ctx.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+            }.getOrNull().orEmpty()
+
+            val ipv4Regex = Regex("""\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b""")
+            val extractedIps = ipv4Regex.findAll(rawText)
+                .map { it.value }
+                .distinct()
+                .take(100)
+                .toList()
+
+            if (extractedIps.isNotEmpty()) {
+                val current = settings.value
+                val merged = (current.parsedCleanFrontingIps() + extractedIps).distinct().take(100)
+                settingsRepository.updateFrontingSettings(
+                    domainFrontingEnabled = current.domainFrontingEnabled,
+                    ipFrontingEnabled = true,
+                    provider = current.frontingCdnProvider,
+                    sniDomain = current.frontingSniDomain,
+                    emptySni = current.frontingEmptySni,
+                    meekHost = current.frontingMeekHost,
+                    cleanIp = merged.joinToString("\n"),
+                    customCidr = current.frontingCustomCidr,
+                )
+                TunnelStateHolder.appendLog(
+                    LogLevel.TUNNEL,
+                    "Imported ${extractedIps.size} clean fronting IPs from file (total active: ${merged.size}).",
+                )
+            }
+
+            withContext(Dispatchers.Main) { onComplete(extractedIps.size) }
+        }
+    }
+
+    fun importConfigFromUrl(rawUrl: String, onComplete: (Boolean) -> Unit) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val trimmed = rawUrl.trim()
+            val parsedUrl = runCatching { URL(trimmed) }.getOrNull()
+            if (parsedUrl == null || (parsedUrl.protocol != "https" && parsedUrl.protocol != "http")) {
+                TunnelStateHolder.appendLog(LogLevel.ERROR, "Invalid config URL: must start with https://")
+                withContext(Dispatchers.Main) { onComplete(false) }
+                return@launch
+            }
+
+            val bytes = runCatching {
+                val conn = (parsedUrl.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 12_000
+                    readTimeout = 15_000
+                    instanceFollowRedirects = true
+                    setRequestProperty("User-Agent", "Phoenix/1.0")
+                }
+                try {
+                    if (conn.responseCode !in 200..299) {
+                        throw IllegalStateException("HTTP ${conn.responseCode}")
+                    }
+                    conn.inputStream.use { input ->
+                        // Cap download to 5 MB to protect memory
+                        val buffer = ByteArray(8192)
+                        val out = java.io.ByteArrayOutputStream()
+                        var total = 0
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read <= 0) break
+                            total += read
+                            if (total > 5 * 1024 * 1024) break
+                            out.write(buffer, 0, read)
+                        }
+                        out.toByteArray()
+                    }
+                } finally {
+                    conn.disconnect()
+                }
+            }.onFailure { err ->
+                TunnelStateHolder.appendLog(LogLevel.ERROR, "URL import failed: ${err.message}")
+            }.getOrNull()
+
+            if (bytes == null || bytes.isEmpty()) {
+                withContext(Dispatchers.Main) { onComplete(false) }
+                return@launch
+            }
+
+            val text = runCatching {
+                val isGzip = bytes.size >= 2 &&
+                    bytes[0] == 0x1F.toByte() &&
+                    bytes[1] == 0x8B.toByte()
+                if (isGzip) {
+                    GZIPInputStream(ByteArrayInputStream(bytes)).bufferedReader(Charsets.UTF_8).use { it.readText() }
+                } else {
+                    bytes.toString(Charsets.UTF_8)
+                }
+            }.getOrNull()?.trim().orEmpty()
+
+            if (text.isBlank()) {
+                withContext(Dispatchers.Main) { onComplete(false) }
+                return@launch
+            }
+
+            val current = settings.value
+            val success = if (text.startsWith("{") && PsiphonConfigBuilder.isValidJson(text)) {
+                settingsRepository.updateCustomCoreConfig(text, current.embeddedServerEntries)
+                TunnelStateHolder.appendLog(LogLevel.TUNNEL, "Downloaded psiphon_config.json from URL (${text.length} bytes).")
+                true
+            } else if (!text.startsWith("<")) {
+                // Reject HTML error pages; accept raw/base64/hex server entries
+                settingsRepository.updateCustomCoreConfig(current.customPsiphonConfigJson, text)
+                val lineCount = text.lines().count { it.isNotBlank() }
+                TunnelStateHolder.appendLog(LogLevel.TUNNEL, "Downloaded server entries from URL ($lineCount lines).")
+                true
+            } else {
+                TunnelStateHolder.appendLog(LogLevel.ERROR, "URL returned an HTML page instead of JSON or server entries.")
+                false
+            }
+
+            refreshBootstrapStatus()
+            withContext(Dispatchers.Main) { onComplete(success) }
+        }
+    }
+
+    fun resetPsiphonCache(onComplete: (Boolean) -> Unit) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val ok = PsiphonConfigBuilder.resetPsiphonDataStore(getApplication())
+            if (ok) {
+                TunnelStateHolder.appendLog(LogLevel.INFO, "Cleared Psiphon datastore cache (psiphon_core).")
+            }
+            refreshBootstrapStatus()
+            withContext(Dispatchers.Main) { onComplete(ok) }
         }
     }
 

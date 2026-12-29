@@ -135,6 +135,10 @@ object TunnelStateHolder {
         }
     }
 
+    fun applySnapshot(snapshot: TunnelTelemetry) {
+        _telemetry.value = snapshot
+    }
+
     fun clearLogs() {
         _logs.value = emptyList()
     }

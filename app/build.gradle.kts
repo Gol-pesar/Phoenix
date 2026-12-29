@@ -13,13 +13,24 @@ android {
   compileSdk { version = release(37) { minorApiLevel = 0 } }
 
   defaultConfig {
-    applicationId = "com.aistudio.phoenix.kxvnrq"
+    applicationId = "com.golpesar.phoenix"
     minSdk = 24
     targetSdk = 37
-    versionCode = 1
-    versionName = "1.0"
+    versionCode = System.getenv("APP_VERSION_CODE")?.toIntOrNull() ?: 2
+    versionName = System.getenv("APP_VERSION_NAME") ?: "1.0.2"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+    ndk {
+      val abiEnv = System.getenv("APP_ABI_FILTER")?.trim().orEmpty()
+      val selectedAbis = when {
+        abiEnv.equals("all", ignoreCase = true) -> listOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
+        abiEnv.isNotEmpty() -> abiEnv.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+        // Default keeps arm64-v8a (modern phones) + x86_64 (emulators) while cutting unused 32-bit native bloat in half
+        else -> listOf("arm64-v8a", "x86_64")
+      }
+      abiFilters.addAll(selectedAbis)
+    }
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,
@@ -43,7 +54,8 @@ android {
   buildTypes {
     release {
       isCrunchPngs = false
-      isMinifyEnabled = false
+      isMinifyEnabled = true
+      isShrinkResources = true
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
       // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
       // AI Studio.
@@ -67,6 +79,12 @@ android {
   dependenciesInfo {
     includeInApk = false
     includeInBundle = true
+  }
+  packaging {
+    jniLibs {
+      // Compress Go native libraries (libgojni.so) inside the APK (~65% smaller APK size)
+      useLegacyPackaging = true
+    }
   }
 }
 
@@ -92,7 +110,8 @@ dependencies {
   // implementation(libs.androidx.camera.lifecycle)
   // implementation(libs.androidx.camera.view)
   implementation(libs.androidx.compose.material.icons.core)
-  implementation(libs.androidx.compose.material.icons.extended)
+  // Removed material-icons-extended (~22 MB DEX bloat); lightweight PhoenixIcons.kt provides all custom vectors
+  // implementation(libs.androidx.compose.material.icons.extended)
   implementation(libs.androidx.compose.material3)
   implementation(libs.androidx.compose.ui)
   implementation(libs.androidx.compose.ui.graphics)

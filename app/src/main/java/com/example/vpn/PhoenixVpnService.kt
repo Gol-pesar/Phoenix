@@ -16,19 +16,21 @@ import ca.psiphon.PsiphonTunnel
 import com.example.MainActivity
 import com.example.R
 import com.example.data.NetworkUtils
-import com.example.data.SettingsRepository
 import com.example.model.LogLevel
 import com.example.model.PerAppMode
-import com.example.model.PhoenixSettings
 import com.example.model.TunnelStatus
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.io.File
+import java.io.FileInputStream
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
 
@@ -36,84 +38,150 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
         const val ACTION_START = "com.example.vpn.ACTION_START"
         const val ACTION_STOP = "com.example.vpn.ACTION_STOP"
         const val ACTION_RECONNECT = "com.example.vpn.ACTION_RECONNECT"
+        const val ACTION_REQUEST_STATE = "com.example.vpn.ACTION_REQUEST_STATE"
 
         private const val NOTIFICATION_CHANNEL_ID = "phoenix_vpn_channel"
         private const val NOTIFICATION_ID = 4201
     }
 
+    private data class ActiveRunParams(
+        val configFilePath: String = "",
+        val serverEntriesFilePath: String = "",
+        val hasBootstrapServers: Boolean = false,
+        val perAppMode: PerAppMode = PerAppMode.ALL_APPS,
+        val selectedPackages: Set<String> = emptySet(),
+        val lanProxyEnabled: Boolean = false,
+        val socksPort: Int = 10808,
+        val httpPort: Int = 10809,
+        val egressRegion: String = "",
+        val upstreamEnabled: Boolean = false,
+        val frontingSummary: String = "Fronting=OFF",
+    )
+
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private lateinit var settingsRepository: SettingsRepository
 
     private var psiphonTunnel: PsiphonTunnel? = null
     private var vpnInterface: ParcelFileDescriptor? = null
+    private var tunDrainJob: Job? = null
+
     @Volatile
-    private var activeSettings: PhoenixSettings = PhoenixSettings()
+    private var activeParams: ActiveRunParams = ActiveRunParams()
     private val isRunning = AtomicBoolean(false)
+    private val isConnected = AtomicBoolean(false)
+    private val listeningHttpPort = AtomicInteger(0)
 
     override fun onCreate() {
         super.onCreate()
-        settingsRepository = SettingsRepository(applicationContext)
         createNotificationChannel()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
+            ACTION_REQUEST_STATE -> {
+                broadcastTelemetry()
+                return if (isRunning.get()) START_STICKY else START_NOT_STICKY
+            }
             ACTION_STOP -> {
                 stopTunnelAndSelf()
                 return START_NOT_STICKY
             }
             ACTION_RECONNECT -> {
                 serviceScope.launch {
-                    TunnelStateHolder.appendLog(LogLevel.INFO, "Reconnecting Psiphon tunnel…")
+                    emitLog(LogLevel.INFO, "Reconnecting Psiphon tunnel…")
                     try {
                         psiphonTunnel?.reconnectPsiphon()
                     } catch (e: Exception) {
-                        TunnelStateHolder.appendLog(LogLevel.ERROR, "Reconnect failed: ${e.message}")
+                        emitLog(LogLevel.ERROR, "Reconnect failed: ${e.message}")
                     }
                 }
                 return START_STICKY
             }
             else -> {
+                val params = extractRunParams(intent)
                 promoteToForeground(isConnected = false)
-                startTunnelAsync()
+                startTunnelAsync(params)
                 return START_STICKY
             }
         }
     }
 
-    private fun startTunnelAsync() {
-        if (!isRunning.compareAndSet(false, true)) {
-            TunnelStateHolder.appendLog(LogLevel.INFO, "Tunnel already active; restarting with latest settings…")
+    private fun extractRunParams(intent: Intent?): ActiveRunParams {
+        if (intent == null) return activeParams
+        return ActiveRunParams(
+            configFilePath = intent.getStringExtra(PhoenixVpnIpc.EXTRA_CONFIG_FILE_PATH).orEmpty(),
+            serverEntriesFilePath = intent.getStringExtra(PhoenixVpnIpc.EXTRA_SERVER_ENTRIES_FILE_PATH).orEmpty(),
+            hasBootstrapServers = intent.getBooleanExtra(PhoenixVpnIpc.EXTRA_HAS_BOOTSTRAP_SERVERS, false),
+            perAppMode = PhoenixVpnIpc.readPerAppMode(intent),
+            selectedPackages = intent.getStringArrayListExtra(PhoenixVpnIpc.EXTRA_SELECTED_PACKAGES)?.toSet().orEmpty(),
+            lanProxyEnabled = intent.getBooleanExtra(PhoenixVpnIpc.EXTRA_LAN_PROXY_ENABLED, false),
+            socksPort = intent.getIntExtra(PhoenixVpnIpc.EXTRA_SOCKS_PORT, 10808),
+            httpPort = intent.getIntExtra(PhoenixVpnIpc.EXTRA_HTTP_PORT, 10809),
+            egressRegion = intent.getStringExtra(PhoenixVpnIpc.EXTRA_EGRESS_REGION).orEmpty(),
+            upstreamEnabled = intent.getBooleanExtra(PhoenixVpnIpc.EXTRA_UPSTREAM_ENABLED, false),
+            frontingSummary = intent.getStringExtra(PhoenixVpnIpc.EXTRA_FRONTING_SUMMARY) ?: "Fronting=OFF",
+        )
+    }
+
+    private fun readFileText(path: String): String {
+        if (path.isBlank()) return ""
+        return runCatching {
+            val f = File(path)
+            if (f.exists() && f.isFile) f.readText(Charsets.UTF_8) else ""
+        }.getOrDefault("")
+    }
+
+    private fun startTunnelAsync(params: ActiveRunParams) {
+        val wasRunning = !isRunning.compareAndSet(false, true)
+        if (wasRunning) {
+            emitLog(LogLevel.INFO, "Restarting Phoenix tunnel with latest settings…")
             stopTunnelCoreOnly()
             isRunning.set(true)
         }
 
         serviceScope.launch {
             try {
-                val settings = settingsRepository.settingsFlow.first()
-                activeSettings = settings
+                activeParams = params
+                isConnected.set(false)
+                listeningHttpPort.set(0)
                 TunnelStateHolder.resetSessionCounters()
                 TunnelStateHolder.updateLanIp(NetworkUtils.detectLanIpv4Address())
                 TunnelStateHolder.updateStatus(TunnelStatus.CONNECTING)
-                TunnelStateHolder.appendLog(
+                broadcastTelemetry()
+
+                emitLog(
                     LogLevel.INFO,
-                    "Starting Phoenix (Psiphon Core 2.0.44) | Region=${settings.egressRegion.ifBlank { "AUTO" }} | LAN=${settings.lanProxyEnabled} | Upstream=${settings.upstreamProxyEnabled}",
+                    "Starting Phoenix (Psiphon Core 2.0.44) | Region=${params.egressRegion.ifBlank { "AUTO" }} | LAN=${params.lanProxyEnabled} | Upstream=${params.upstreamEnabled} | ${params.frontingSummary}",
                 )
 
-                // Establish Android VpnService TUN interface with Per-App Proxy / Bypass rules
-                establishVpnInterface(settings, httpProxyPort = null)
+                if (!params.hasBootstrapServers) {
+                    val missingMsg =
+                        "No Psiphon server list loaded. Import psiphon_config.json or embedded_server_entries / server-entry.dat in Proxy → Psiphon Core."
+                    emitLog(LogLevel.WARN, missingMsg)
+                    TunnelStateHolder.updateStatus(TunnelStatus.ERROR, missingMsg)
+                    broadcastTelemetry()
+                    isRunning.set(false)
+                    isConnected.set(false)
+                    stopForegroundCompat()
+                    stopSelf()
+                    return@launch
+                }
 
+                // Do NOT establish a catch-all 0.0.0.0/0 TUN before Psiphon connects:
+                // doing so resets Android's active network monitor mid-handshake and drops non-proxy packets.
+                // Psiphon Core establishes its tunnel first over the live network, and VpnService binds cleanly once connected.
+                val serverEntries = readFileText(params.serverEntriesFilePath)
                 val tunnel = PsiphonTunnel.newPsiphonTunnel(this@PhoenixVpnService)
                 tunnel.setVpnMode(true)
                 psiphonTunnel = tunnel
 
-                val embeddedEntries = settings.embeddedServerEntries.trim()
-                tunnel.startTunneling(embeddedEntries)
+                tunnel.startTunneling(serverEntries)
             } catch (e: Exception) {
                 val msg = e.message ?: e.javaClass.simpleName
-                TunnelStateHolder.appendLog(LogLevel.ERROR, "Failed to start Psiphon tunnel: $msg")
+                emitLog(LogLevel.ERROR, "Failed to start Psiphon tunnel: $msg")
                 TunnelStateHolder.updateStatus(TunnelStatus.ERROR, msg)
+                broadcastTelemetry()
                 isRunning.set(false)
+                isConnected.set(false)
                 closeVpnInterface()
                 stopForegroundCompat()
                 stopSelf()
@@ -122,77 +190,78 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
     }
 
     @Synchronized
-    private fun establishVpnInterface(settings: PhoenixSettings, httpProxyPort: Int?) {
-        closeVpnInterface()
+    private fun ensureVpnInterfaceActive(params: ActiveRunParams, httpProxyPort: Int) {
+        if (!isRunning.get() || httpProxyPort <= 0) return
+        if (vpnInterface != null) return
+
         val builder = Builder()
             .setSession("Phoenix")
             .setMtu(1500)
             .addAddress("10.10.0.2", 32)
-            .addRoute("0.0.0.0", 0)
-            .addDnsServer("1.1.1.1")
-            .addDnsServer("8.8.8.8")
+            // Use dedicated virtual subnet so raw non-HTTP sockets are not blackholed while HTTP/HTTPS proxy-aware apps route via ProxyInfo.
+            .addRoute("10.10.0.0", 24)
 
-        // Apply Per-App Proxy / Bypass rules
         val selfPkg = packageName
-        when (settings.perAppMode) {
+        when (params.perAppMode) {
             PerAppMode.ALL_APPS -> {
-                try {
-                    builder.addDisallowedApplication(selfPkg)
-                } catch (_: Exception) {
-                }
-                TunnelStateHolder.appendLog(LogLevel.INFO, "Per-App Routing: ALL_APPS (self excluded)")
+                runCatching { builder.addDisallowedApplication(selfPkg) }
+                emitLog(LogLevel.INFO, "Per-App Routing: ALL_APPS (self excluded)")
             }
             PerAppMode.BYPASS_SELECTED -> {
-                val bypassList = settings.selectedPackages + selfPkg
+                val bypassList = params.selectedPackages + selfPkg
                 var applied = 0
                 bypassList.forEach { pkg ->
-                    try {
-                        builder.addDisallowedApplication(pkg)
+                    if (runCatching { builder.addDisallowedApplication(pkg) }.isSuccess) {
                         applied++
-                    } catch (_: Exception) {
                     }
                 }
-                TunnelStateHolder.appendLog(LogLevel.INFO, "Per-App Routing: BYPASS_SELECTED ($applied apps bypassed)")
+                emitLog(LogLevel.INFO, "Per-App Routing: BYPASS_SELECTED ($applied apps bypassed)")
             }
             PerAppMode.PROXY_SELECTED -> {
-                val allowedList = settings.selectedPackages.filter { it != selfPkg }
+                val allowedList = params.selectedPackages.filter { it != selfPkg }
                 if (allowedList.isEmpty()) {
-                    try {
-                        builder.addDisallowedApplication(selfPkg)
-                    } catch (_: Exception) {
-                    }
-                    TunnelStateHolder.appendLog(LogLevel.WARN, "Per-App Routing: PROXY_SELECTED empty, falling back to ALL_APPS")
+                    runCatching { builder.addDisallowedApplication(selfPkg) }
+                    emitLog(LogLevel.WARN, "Per-App Routing: PROXY_SELECTED empty, falling back to ALL_APPS")
                 } else {
                     var applied = 0
                     allowedList.forEach { pkg ->
-                        try {
-                            builder.addAllowedApplication(pkg)
+                        if (runCatching { builder.addAllowedApplication(pkg) }.isSuccess) {
                             applied++
-                        } catch (_: Exception) {
                         }
                     }
-                    TunnelStateHolder.appendLog(LogLevel.INFO, "Per-App Routing: PROXY_SELECTED ($applied apps proxied)")
+                    emitLog(LogLevel.INFO, "Per-App Routing: PROXY_SELECTED ($applied apps proxied)")
                 }
             }
         }
 
-        // Route system HTTP/HTTPS through Psiphon local HTTP proxy on Android 10+
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && httpProxyPort != null && httpProxyPort > 0) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             builder.setHttpProxy(ProxyInfo.buildDirectProxy("127.0.0.1", httpProxyPort))
-            TunnelStateHolder.appendLog(LogLevel.TUNNEL, "Applied VPN HTTP Proxy -> 127.0.0.1:$httpProxyPort")
+            emitLog(LogLevel.TUNNEL, "Applied Android VPN HTTP Proxy -> 127.0.0.1:$httpProxyPort")
         }
 
-        vpnInterface = builder.establish()
-        if (vpnInterface == null) {
-            throw IOException("VpnService.Builder.establish() returned null (VPN permission not granted)")
+        val established = builder.establish()
+            ?: throw IOException("VpnService.Builder.establish() returned null (VPN permission not granted)")
+        vpnInterface = established
+
+        // Drain the TUN fd cleanly so the kernel buffer never stalls
+        tunDrainJob?.cancel()
+        tunDrainJob = serviceScope.launch {
+            val buf = ByteArray(4096)
+            runCatching {
+                FileInputStream(established.fileDescriptor).use { input ->
+                    while (isActive && isRunning.get()) {
+                        val read = input.read(buf)
+                        if (read < 0) break
+                    }
+                }
+            }
         }
     }
 
     private fun stopTunnelCoreOnly() {
-        try {
-            psiphonTunnel?.stop()
-        } catch (_: Exception) {
-        }
+        isConnected.set(false)
+        listeningHttpPort.set(0)
+        runCatching { psiphonTunnel?.stop() }
         psiphonTunnel = null
         closeVpnInterface()
         isRunning.set(false)
@@ -200,11 +269,13 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
 
     private fun stopTunnelAndSelf() {
         TunnelStateHolder.updateStatus(TunnelStatus.STOPPING)
-        TunnelStateHolder.appendLog(LogLevel.INFO, "Stopping Phoenix tunnel…")
+        broadcastTelemetry()
+        emitLog(LogLevel.INFO, "Stopping Phoenix tunnel…")
         serviceScope.launch {
             stopTunnelCoreOnly()
             TunnelStateHolder.updateStatus(TunnelStatus.DISCONNECTED)
-            TunnelStateHolder.appendLog(LogLevel.INFO, "Tunnel disconnected cleanly.")
+            broadcastTelemetry()
+            emitLog(LogLevel.INFO, "Tunnel disconnected cleanly.")
             stopForegroundCompat()
             stopSelf()
         }
@@ -212,15 +283,14 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
 
     @Synchronized
     private fun closeVpnInterface() {
-        try {
-            vpnInterface?.close()
-        } catch (_: Exception) {
-        }
+        tunDrainJob?.cancel()
+        tunDrainJob = null
+        runCatching { vpnInterface?.close() }
         vpnInterface = null
     }
 
     override fun onRevoke() {
-        TunnelStateHolder.appendLog(LogLevel.WARN, "VPN permission revoked by system.")
+        emitLog(LogLevel.WARN, "VPN permission revoked by system.")
         stopTunnelAndSelf()
         super.onRevoke()
     }
@@ -231,21 +301,38 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
         super.onDestroy()
     }
 
+    // ---- IPC Broadcast Helpers (package-scoped, never exported) ----
+
+    private fun broadcastTelemetry() {
+        val intent = Intent(PhoenixVpnIpc.ACTION_TELEMETRY_UPDATE).setPackage(packageName)
+        PhoenixVpnIpc.putTelemetryExtras(intent, TunnelStateHolder.telemetry.value)
+        sendBroadcast(intent)
+    }
+
+    private fun emitLog(level: LogLevel, message: String) {
+        TunnelStateHolder.appendLog(level, message)
+        val intent = Intent(PhoenixVpnIpc.ACTION_LOG_APPEND).setPackage(packageName)
+        PhoenixVpnIpc.putLogExtras(intent, level, message)
+        sendBroadcast(intent)
+    }
+
     // ---- PsiphonTunnel.HostService Implementation ----
 
     override fun getContext(): Context = applicationContext
 
     override fun getPsiphonConfig(): String {
-        val json = PsiphonConfigBuilder.buildConfigJson(applicationContext, activeSettings)
-        TunnelStateHolder.appendLog(
+        val json = readFileText(activeParams.configFilePath).ifBlank {
+            PsiphonConfigBuilder.buildConfigJson(applicationContext, com.example.model.PhoenixSettings())
+        }
+        emitLog(
             LogLevel.INFO,
-            "Loaded Psiphon config (Listen=${if (activeSettings.lanProxyEnabled) "0.0.0.0" else "127.0.0.1"}, SOCKS=${activeSettings.localSocksPort}, HTTP=${activeSettings.localHttpPort})",
+            "Loaded Psiphon config (Listen=${if (activeParams.lanProxyEnabled) "any (LAN)" else "127.0.0.1 (local)"}, SOCKS=${activeParams.socksPort}, HTTP=${activeParams.httpPort})",
         )
         return json
     }
 
     override fun bindToDevice(fileDescriptor: Long) {
-        if (!protect(fileDescriptor.toInt())) {
+        if (vpnInterface != null && !protect(fileDescriptor.toInt())) {
             throw PsiphonTunnel.Exception("VpnService.protect($fileDescriptor) failed")
         }
     }
@@ -256,93 +343,114 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
             message.contains("tunnel", ignoreCase = true) || message.contains("connected", ignoreCase = true) -> LogLevel.TUNNEL
             else -> LogLevel.INFO
         }
-        TunnelStateHolder.appendLog(level, message)
+        emitLog(level, message)
     }
 
     override fun onAvailableEgressRegions(regions: MutableList<String>) {
         TunnelStateHolder.updateRegions(availableRegions = regions.toList())
-        TunnelStateHolder.appendLog(LogLevel.INFO, "Available egress regions: ${regions.joinToString(", ")}")
+        broadcastTelemetry()
+        emitLog(LogLevel.INFO, "Available egress regions: ${regions.joinToString(", ")}")
     }
 
     override fun onSocksProxyPortInUse(port: Int) {
-        TunnelStateHolder.appendLog(LogLevel.WARN, "SOCKS5 port $port already in use; Psiphon will assign alternate port.")
+        emitLog(LogLevel.WARN, "SOCKS5 port $port already in use; Psiphon will assign alternate port.")
     }
 
     override fun onHttpProxyPortInUse(port: Int) {
-        TunnelStateHolder.appendLog(LogLevel.WARN, "HTTP port $port already in use; Psiphon will assign alternate port.")
+        emitLog(LogLevel.WARN, "HTTP port $port already in use; Psiphon will assign alternate port.")
     }
 
     override fun onListeningSocksProxyPort(port: Int) {
         TunnelStateHolder.updatePorts(socksPort = port)
-        val iface = if (activeSettings.lanProxyEnabled) TunnelStateHolder.telemetry.value.lanIpAddress.ifBlank { "0.0.0.0" } else "127.0.0.1"
-        TunnelStateHolder.appendLog(LogLevel.TUNNEL, "SOCKS5 proxy listening on $iface:$port")
+        broadcastTelemetry()
+        val iface = if (activeParams.lanProxyEnabled) TunnelStateHolder.telemetry.value.lanIpAddress.ifBlank { "0.0.0.0" } else "127.0.0.1"
+        emitLog(LogLevel.TUNNEL, "SOCKS5 proxy listening on $iface:$port")
     }
 
     override fun onListeningHttpProxyPort(port: Int) {
+        listeningHttpPort.set(port)
         TunnelStateHolder.updatePorts(httpPort = port)
-        val iface = if (activeSettings.lanProxyEnabled) TunnelStateHolder.telemetry.value.lanIpAddress.ifBlank { "0.0.0.0" } else "127.0.0.1"
-        TunnelStateHolder.appendLog(LogLevel.TUNNEL, "HTTP proxy listening on $iface:$port")
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && isRunning.get()) {
+        broadcastTelemetry()
+        val iface = if (activeParams.lanProxyEnabled) TunnelStateHolder.telemetry.value.lanIpAddress.ifBlank { "0.0.0.0" } else "127.0.0.1"
+        emitLog(LogLevel.TUNNEL, "HTTP proxy listening on $iface:$port")
+        if (isConnected.get() && isRunning.get()) {
             serviceScope.launch {
-                try {
-                    establishVpnInterface(activeSettings, httpProxyPort = port)
-                } catch (e: Exception) {
-                    TunnelStateHolder.appendLog(LogLevel.WARN, "Could not bind VPN HTTP proxy: ${e.message}")
-                }
+                runCatching { ensureVpnInterfaceActive(activeParams, port) }
+                    .onFailure { e -> emitLog(LogLevel.WARN, "Could not bind VPN HTTP proxy: ${e.message}") }
             }
         }
     }
 
     override fun onUpstreamProxyError(message: String) {
-        TunnelStateHolder.appendLog(LogLevel.ERROR, "Upstream proxy error: $message")
+        emitLog(LogLevel.ERROR, "Upstream proxy error: $message")
         TunnelStateHolder.updateStatus(TunnelStatus.ERROR, message)
+        broadcastTelemetry()
     }
 
     override fun onConnecting() {
+        isConnected.set(false)
         TunnelStateHolder.updateStatus(TunnelStatus.CONNECTING)
-        TunnelStateHolder.appendLog(LogLevel.TUNNEL, "Connecting to Psiphon network…")
+        broadcastTelemetry()
+        emitLog(LogLevel.TUNNEL, "Connecting to Psiphon network…")
         updateNotification(isConnected = false)
     }
 
     override fun onConnected() {
+        isConnected.set(true)
         TunnelStateHolder.updateStatus(TunnelStatus.CONNECTED)
-        TunnelStateHolder.appendLog(LogLevel.TUNNEL, "Psiphon tunnel CONNECTED.")
+        broadcastTelemetry()
+        emitLog(LogLevel.TUNNEL, "Psiphon tunnel CONNECTED.")
         updateNotification(isConnected = true)
+        val httpPort = listeningHttpPort.get().takeIf { it > 0 } ?: activeParams.httpPort
+        if (isRunning.get() && httpPort > 0) {
+            serviceScope.launch {
+                runCatching { ensureVpnInterfaceActive(activeParams, httpPort) }
+                    .onFailure { e -> emitLog(LogLevel.WARN, "VPN interface binding notice: ${e.message}") }
+            }
+        }
     }
 
     override fun onConnectedServerRegion(region: String) {
         TunnelStateHolder.updateRegions(connectedRegion = region)
-        TunnelStateHolder.appendLog(LogLevel.TUNNEL, "Connected exit region: $region")
+        broadcastTelemetry()
+        emitLog(LogLevel.TUNNEL, "Connected exit region: $region")
         updateNotification(isConnected = true)
     }
 
     override fun onClientRegion(region: String) {
         TunnelStateHolder.updateRegions(clientRegion = region)
+        broadcastTelemetry()
     }
 
     override fun onClientAddress(address: String) {
         TunnelStateHolder.updateRegions(clientAddress = address)
+        broadcastTelemetry()
     }
 
     override fun onBytesTransferred(sent: Long, received: Long) {
         TunnelStateHolder.updateBytesTransferred(sent, received)
+        broadcastTelemetry()
     }
 
     override fun onStartedWaitingForNetworkConnectivity() {
         TunnelStateHolder.updateStatus(TunnelStatus.WAITING_FOR_NETWORK)
-        TunnelStateHolder.appendLog(LogLevel.WARN, "Waiting for network connectivity…")
+        broadcastTelemetry()
+        emitLog(LogLevel.WARN, "Waiting for network connectivity…")
     }
 
     override fun onStoppedWaitingForNetworkConnectivity() {
         TunnelStateHolder.updateStatus(TunnelStatus.CONNECTING)
-        TunnelStateHolder.appendLog(LogLevel.INFO, "Network connectivity restored.")
+        broadcastTelemetry()
+        emitLog(LogLevel.INFO, "Network connectivity restored.")
     }
 
     override fun onExiting() {
-        TunnelStateHolder.appendLog(LogLevel.INFO, "Psiphon core exiting.")
+        emitLog(LogLevel.INFO, "Psiphon core exiting.")
         if (isRunning.get()) {
             isRunning.set(false)
+            isConnected.set(false)
             TunnelStateHolder.updateStatus(TunnelStatus.DISCONNECTED)
+            broadcastTelemetry()
         }
     }
 
@@ -396,7 +504,7 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
                 if (isNotEmpty()) append(" • ")
                 append("HTTP :${telemetry.activeHttpPort}")
             }
-            if (activeSettings.lanProxyEnabled) {
+            if (activeParams.lanProxyEnabled) {
                 if (isNotEmpty()) append(" • ")
                 append("LAN")
             }

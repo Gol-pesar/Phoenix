@@ -34,6 +34,220 @@ enum class UpstreamProxyProtocol(val scheme: String, val label: String) {
     }
 }
 
+enum class TunnelProtocolPreset(
+    val label: String,
+    val psiphonProtocols: List<String>,
+) {
+    AUTO("AUTO", emptyList()),
+    FRONTED_MEEK(
+        "FRONTED-MEEK",
+        listOf(
+            "FRONTED-MEEK-OSSH",
+            "FRONTED-MEEK-HTTP-OSSH",
+            "FRONTED-MEEK-TLS-OSSH",
+            "FRONTED-MEEK-QUIC-OSSH",
+        ),
+    ),
+    UNFRONTED_MEEK(
+        "MEEK",
+        listOf(
+            "UNFRONTED-MEEK-OSSH",
+            "UNFRONTED-MEEK-HTTPS-OSSH",
+            "UNFRONTED-MEEK-SESSION-TICKET-OSSH",
+        ),
+    ),
+    OSSH("OSSH", listOf("OSSH", "SSH")),
+    TLS_OSSH("TLS-OSSH", listOf("TLS-OSSH")),
+    QUIC("QUIC", listOf("QUIC-OSSH", "FRONTED-MEEK-QUIC-OSSH")),
+    INPROXY(
+        "INPROXY",
+        listOf(
+            "INPROXY-WEBRTC-OSSH",
+            "INPROXY-WEBRTC-UNFRONTED-MEEK-OSSH",
+            "INPROXY-WEBRTC-FRONTED-MEEK-OSSH",
+        ),
+    );
+
+    companion object {
+        fun fromName(name: String): TunnelProtocolPreset =
+            entries.firstOrNull { it.name.equals(name, ignoreCase = true) } ?: AUTO
+    }
+}
+
+enum class TlsProfilePreset(
+    val label: String,
+    val psiphonProfileName: String,
+) {
+    AUTO("Auto", ""),
+    CHROME("Chrome", "Chrome120"),
+    FIREFOX("Firefox", "Firefox120"),
+    SAFARI_IOS("iOS Safari", "iOS14"),
+    RANDOMIZED("Randomized", "Randomized");
+
+    companion object {
+        fun fromName(name: String): TlsProfilePreset =
+            entries.firstOrNull { it.name.equals(name, ignoreCase = true) } ?: AUTO
+    }
+}
+
+enum class FrontingCdnProvider(
+    val label: String,
+    val defaultSni: String,
+    val sniPresets: List<String>,
+    val priorityCidrs: List<String>,
+    val allCidrs: List<String>,
+) {
+    AKAMAI(
+        label = "Akamai",
+        defaultSni = "www.apple.com",
+        sniPresets = listOf("www.apple.com", "www.adobe.com", "www.microsoft.com"),
+        priorityCidrs = listOf(
+            "104.64.0.0/12",
+            "23.32.0.0/12",
+            "184.24.0.0/14",
+        ),
+        allCidrs = listOf(
+            "104.64.0.0/12",
+            "23.32.0.0/12",
+            "184.24.0.0/14",
+            "23.0.0.0/12",
+            "23.32.0.0/11",
+            "23.64.0.0/14",
+            "23.192.0.0/11",
+            "104.64.0.0/10",
+            "104.64.0.0/11",
+            "104.96.0.0/11",
+            "184.24.0.0/13",
+            "184.28.0.0/14",
+            "184.50.0.0/15",
+            "184.84.0.0/14",
+            "2.16.0.0/13",
+            "2.16.0.0/14",
+            "2.20.0.0/14",
+            "96.6.0.0/15",
+            "96.16.0.0/15",
+            "173.222.0.0/15",
+        ),
+    ),
+    FASTLY(
+        label = "Fastly",
+        defaultSni = "www.github.com",
+        sniPresets = listOf("www.github.com", "www.reddit.com", "cdn.jsdelivr.net"),
+        priorityCidrs = listOf(
+            "146.75.0.0/16",
+            "199.232.0.0/16",
+        ),
+        allCidrs = listOf(
+            "146.75.0.0/16",
+            "199.232.0.0/16",
+            "146.75.0.0/17",
+            "146.75.128.0/17",
+            "199.232.0.0/17",
+            "199.232.128.0/17",
+            "151.101.0.0/16",
+            "151.101.0.0/22",
+            "151.101.64.0/22",
+            "151.101.128.0/22",
+            "151.101.192.0/22",
+            "23.235.32.0/20",
+            "43.249.72.0/22",
+            "103.244.50.0/24",
+            "103.245.222.0/23",
+            "185.31.16.0/22",
+        ),
+    ),
+    AZURE(
+        label = "Azure CDN",
+        defaultSni = "ajax.aspnetcdn.com",
+        sniPresets = listOf("ajax.aspnetcdn.com", "www.microsoft.com", "cdn.office.net"),
+        priorityCidrs = listOf(
+            "13.107.246.0/24",
+            "13.107.213.0/24",
+            "152.199.19.0/24",
+            "152.199.21.0/24",
+        ),
+        allCidrs = listOf(
+            "13.107.246.0/24",
+            "13.107.213.0/24",
+            "13.107.42.0/24",
+            "204.79.197.0/24",
+            "152.199.19.0/24",
+            "152.199.21.0/24",
+            "152.199.0.0/16",
+            "117.18.232.0/21",
+            "117.18.237.0/24",
+            "72.21.81.0/24",
+            "93.184.215.0/24",
+            "93.184.216.0/24",
+        ),
+    ),
+    CLOUDFRONT(
+        label = "CloudFront",
+        defaultSni = "d111111abcdef8.cloudfront.net",
+        sniPresets = listOf("d111111abcdef8.cloudfront.net", "images-na.ssl-images-amazon.com", "a0.awsstatic.com"),
+        priorityCidrs = listOf(
+            "13.32.0.0/15",
+            "52.84.0.0/15",
+            "99.84.0.0/16",
+        ),
+        allCidrs = listOf(
+            "13.32.0.0/15",
+            "13.35.0.0/16",
+            "18.64.0.0/14",
+            "52.84.0.0/15",
+            "54.182.0.0/16",
+            "54.230.0.0/16",
+            "99.84.0.0/16",
+            "108.156.0.0/14",
+            "143.204.0.0/16",
+            "144.220.0.0/16",
+        ),
+    ),
+    GOOGLE_CDN(
+        label = "Google CDN",
+        defaultSni = "www.google.com",
+        sniPresets = listOf("www.google.com", "fonts.googleapis.com", "ajax.googleapis.com"),
+        priorityCidrs = listOf(
+            "142.250.0.0/15",
+            "172.217.0.0/16",
+            "216.58.192.0/19",
+        ),
+        allCidrs = listOf(
+            "142.250.0.0/15",
+            "172.217.0.0/16",
+            "216.58.192.0/19",
+            "74.125.0.0/16",
+            "34.117.0.0/16",
+            "35.190.0.0/16",
+        ),
+    );
+
+    companion object {
+        fun fromName(name: String): FrontingCdnProvider =
+            entries.firstOrNull { it.name.equals(name, ignoreCase = true) } ?: AKAMAI
+    }
+}
+
+data class ScannedIpResult(
+    val ip: String,
+    val cidr: String,
+    val provider: FrontingCdnProvider,
+    val latencyMs: Long,
+    val httpStatus: Int,
+    val serverHeader: String,
+    val isClusterMatch: Boolean,
+)
+
+data class IpScanProgress(
+    val isScanning: Boolean = false,
+    val scannedCount: Int = 0,
+    val totalCount: Int = 0,
+    val cleanCount: Int = 0,
+    val currentIp: String = "",
+    val results: List<ScannedIpResult> = emptyList(),
+    val lastError: String? = null,
+)
+
 enum class TunnelStatus {
     DISCONNECTED,
     CONNECTING,
@@ -78,10 +292,30 @@ data class PhoenixSettings(
     val upstreamPort: Int = 8080,
     val upstreamUsername: String = "",
     val upstreamPassword: String = "",
+    // Domain Fronting & IP Fronting (can be enabled simultaneously; cleanIp supports comma/newline multi-IP list)
+    val domainFrontingEnabled: Boolean = false,
+    val ipFrontingEnabled: Boolean = false,
+    val frontingCdnProvider: FrontingCdnProvider = FrontingCdnProvider.AKAMAI,
+    val frontingSniDomain: String = "www.apple.com",
+    val frontingEmptySni: Boolean = false,
+    val frontingMeekHost: String = "",
+    val frontingCleanIp: String = "",
+    val frontingCustomCidr: String = "",
+    // Shir-o-Khorshid inspired protocol & TLS tuning
+    val tunnelProtocolPreset: TunnelProtocolPreset = TunnelProtocolPreset.AUTO,
+    val tlsProfilePreset: TlsProfilePreset = TlsProfilePreset.AUTO,
+    val networkLatencyMultiplier: Float = 1.0f,
+    val disableTimeouts: Boolean = false,
     val customPsiphonConfigJson: String = "",
     val embeddedServerEntries: String = "",
     val useDarkTheme: Boolean = true,
 ) {
+    fun parsedCleanFrontingIps(): List<String> = frontingCleanIp
+        .split(',', '\n', ';', ' ')
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+        .distinct()
+
     fun buildUpstreamProxyUrl(maskPassword: Boolean = false): String {
         if (!upstreamProxyEnabled || upstreamHost.isBlank() || upstreamPort !in 1..65535) return ""
         val cleanHost = upstreamHost.trim()
@@ -121,6 +355,7 @@ data class TunnelTelemetry(
 data class EgressRegionItem(
     val code: String,
     val badge: String,
+    val flag: String,
     val nameEn: String,
     val nameFa: String,
     val nameZh: String,
@@ -135,24 +370,58 @@ data class EgressRegionItem(
 }
 
 object EgressRegions {
+    fun flagForCode(code: String): String {
+        val clean = code.trim().uppercase()
+        if (clean.length != 2 || clean.any { it !in 'A'..'Z' }) return "\uD83C\uDF10" // 🌐
+        val first = 0x1F1E6 + (clean[0] - 'A')
+        val second = 0x1F1E6 + (clean[1] - 'A')
+        return String(Character.toChars(first)) + String(Character.toChars(second))
+    }
+
     val defaultList: List<EgressRegionItem> = listOf(
-        EgressRegionItem("", "AUTO", "Best Performance", "بهترین عملکرد (خودکار)", "最佳性能（自动）", "Лучший сервер (Авто)"),
-        EgressRegionItem("DE", "DE", "Germany", "آلمان", "德国", "Германия"),
-        EgressRegionItem("NL", "NL", "Netherlands", "هلند", "荷兰", "Нидерланды"),
-        EgressRegionItem("US", "US", "United States", "ایالات متحده", "美国", "США"),
-        EgressRegionItem("GB", "GB", "United Kingdom", "بریتانیا", "英国", "Великобритания"),
-        EgressRegionItem("CA", "CA", "Canada", "کانادا", "加拿大", "Канада"),
-        EgressRegionItem("FR", "FR", "France", "فرانسه", "法国", "Франция"),
-        EgressRegionItem("CH", "CH", "Switzerland", "سوئیس", "瑞士", "Швейцария"),
-        EgressRegionItem("SE", "SE", "Sweden", "سوئد", "瑞典", "Швеция"),
-        EgressRegionItem("SG", "SG", "Singapore", "سنگاپور", "新加坡", "Сингапур"),
-        EgressRegionItem("JP", "JP", "Japan", "ژاپن", "日本", "Япония"),
-        EgressRegionItem("FI", "FI", "Finland", "فنلاند", "芬兰", "Финляндия"),
-        EgressRegionItem("AT", "AT", "Austria", "اتریش", "奥地利", "Австрия"),
-        EgressRegionItem("PL", "PL", "Poland", "لهستان", "波兰", "Польша"),
+        EgressRegionItem("", "AUTO", "\uD83C\uDF10", "Best Performance", "بهترین عملکرد (خودکار)", "最佳性能（自动）", "Лучший сервер (Авто)"),
+        EgressRegionItem("DE", "DE", flagForCode("DE"), "Germany", "آلمان", "德国", "Германия"),
+        EgressRegionItem("NL", "NL", flagForCode("NL"), "Netherlands", "هلند", "荷兰", "Нидерланды"),
+        EgressRegionItem("US", "US", flagForCode("US"), "United States", "ایالات متحده", "美国", "США"),
+        EgressRegionItem("GB", "GB", flagForCode("GB"), "United Kingdom", "بریتانیا", "英国", "Великобритания"),
+        EgressRegionItem("CA", "CA", flagForCode("CA"), "Canada", "کانادا", "加拿大", "Канада"),
+        EgressRegionItem("FR", "FR", flagForCode("FR"), "France", "فرانسه", "法国", "Франция"),
+        EgressRegionItem("CH", "CH", flagForCode("CH"), "Switzerland", "سوئیس", "瑞士", "Швейцария"),
+        EgressRegionItem("SE", "SE", flagForCode("SE"), "Sweden", "سوئد", "瑞典", "Швеция"),
+        EgressRegionItem("SG", "SG", flagForCode("SG"), "Singapore", "سنگاپور", "新加坡", "Сингапур"),
+        EgressRegionItem("JP", "JP", flagForCode("JP"), "Japan", "ژاپن", "日本", "Япония"),
+        EgressRegionItem("FI", "FI", flagForCode("FI"), "Finland", "فنلاند", "芬兰", "Финляндия"),
+        EgressRegionItem("AT", "AT", flagForCode("AT"), "Austria", "اتریش", "奥地利", "Австрия"),
+        EgressRegionItem("PL", "PL", flagForCode("PL"), "Poland", "لهستان", "波兰", "Польша"),
+        EgressRegionItem("ES", "ES", flagForCode("ES"), "Spain", "اسپانیا", "西班牙", "Испания"),
+        EgressRegionItem("IT", "IT", flagForCode("IT"), "Italy", "ایتالیا", "意大利", "Италия"),
+        EgressRegionItem("NO", "NO", flagForCode("NO"), "Norway", "نروژ", "挪威", "Норвегия"),
+        EgressRegionItem("DK", "DK", flagForCode("DK"), "Denmark", "دانمارک", "丹麦", "Дания"),
+        EgressRegionItem("BE", "BE", flagForCode("BE"), "Belgium", "بلژیک", "比利时", "Бельгия"),
+        EgressRegionItem("CZ", "CZ", flagForCode("CZ"), "Czechia", "جمهوری چک", "捷克", "Чехия"),
+        EgressRegionItem("IE", "IE", flagForCode("IE"), "Ireland", "ایرلند", "爱尔兰", "Ирландия"),
+        EgressRegionItem("AU", "AU", flagForCode("AU"), "Australia", "استرالیا", "澳大利亚", "Австралия"),
+        EgressRegionItem("RO", "RO", flagForCode("RO"), "Romania", "رومانی", "罗马尼亚", "Румыния"),
+        EgressRegionItem("BG", "BG", flagForCode("BG"), "Bulgaria", "بلغارستان", "保加利亚", "Болгария"),
+        EgressRegionItem("HU", "HU", flagForCode("HU"), "Hungary", "مجارستان", "匈牙利", "Венгрия"),
+        EgressRegionItem("EE", "EE", flagForCode("EE"), "Estonia", "استونی", "爱沙尼亚", "Эстония"),
+        EgressRegionItem("LV", "LV", flagForCode("LV"), "Latvia", "لتونی", "拉脱维亚", "Латвия"),
+        EgressRegionItem("UA", "UA", flagForCode("UA"), "Ukraine", "اوکراین", "乌克兰", "Украина"),
+        EgressRegionItem("IN", "IN", flagForCode("IN"), "India", "هند", "印度", "Индия"),
+        EgressRegionItem("KR", "KR", flagForCode("KR"), "South Korea", "کره جنوبی", "韩国", "Южная Корея"),
     )
 
-    fun findByCode(code: String): EgressRegionItem =
-        defaultList.firstOrNull { it.code.equals(code, ignoreCase = true) }
-            ?: EgressRegionItem(code.uppercase(), code.uppercase(), code.uppercase(), code.uppercase(), code.uppercase(), code.uppercase())
+    fun findByCode(code: String): EgressRegionItem {
+        val clean = code.trim().uppercase()
+        return defaultList.firstOrNull { it.code.equals(clean, ignoreCase = true) }
+            ?: EgressRegionItem(
+                code = clean,
+                badge = clean.ifBlank { "AUTO" },
+                flag = flagForCode(clean),
+                nameEn = clean,
+                nameFa = clean,
+                nameZh = clean,
+                nameRu = clean,
+            )
+    }
 }

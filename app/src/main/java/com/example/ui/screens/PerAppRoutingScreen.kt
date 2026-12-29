@@ -22,9 +22,9 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.Android
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Search
+import com.example.ui.theme.PhoenixIcons
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
@@ -275,7 +275,7 @@ fun PerAppRoutingScreen(
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.Android,
+                                imageVector = PhoenixIcons.Android,
                                 contentDescription = null,
                                 tint = cs.onSurfaceVariant,
                                 modifier = Modifier.size(44.dp),
@@ -407,7 +407,7 @@ private fun AppRoutingItemRow(
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.Android,
+                        imageVector = PhoenixIcons.Android,
                         contentDescription = app.label,
                         tint = cs.primary,
                         modifier = Modifier.size(22.dp),

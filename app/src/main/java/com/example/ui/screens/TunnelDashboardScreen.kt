@@ -34,19 +34,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
-import androidx.compose.material.icons.rounded.Apps
-import androidx.compose.material.icons.rounded.ArrowDownward
-import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.ContentCopy
-import androidx.compose.material.icons.rounded.ErrorOutline
-import androidx.compose.material.icons.rounded.Hub
-import androidx.compose.material.icons.rounded.PowerSettingsNew
-import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Router
-import androidx.compose.material.icons.rounded.Shield
-import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
@@ -85,12 +74,15 @@ import com.example.model.PhoenixSettings
 import com.example.model.TunnelStatus
 import com.example.model.TunnelTelemetry
 import com.example.ui.theme.MonoFontFamily
+import com.example.ui.theme.PhoenixIcons
+import com.example.vpn.BootstrapConfigStatus
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun TunnelDashboardScreen(
     settings: PhoenixSettings,
     telemetry: TunnelTelemetry,
+    bootstrapStatus: BootstrapConfigStatus,
     lanIp: String,
     elapsedSeconds: Long,
     onToggleConnection: () -> Unit,
@@ -199,7 +191,7 @@ fun TunnelDashboardScreen(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.Timer,
+                            imageVector = PhoenixIcons.Timer,
                             contentDescription = strings.sessionTimeLabel,
                             tint = cs.onSurfaceVariant,
                             modifier = Modifier.size(16.dp),
@@ -256,7 +248,7 @@ fun TunnelDashboardScreen(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.ErrorOutline,
+                            imageVector = PhoenixIcons.ErrorOutline,
                             contentDescription = strings.statusError,
                             tint = cs.error,
                         )
@@ -264,6 +256,53 @@ fun TunnelDashboardScreen(
                             text = telemetry.lastError.orEmpty(),
                             style = MaterialTheme.typography.bodyMedium,
                             color = cs.onErrorContainer,
+                        )
+                    }
+                }
+            }
+
+            // Bootstrap config warning banner when open-source Psiphon core has no server list yet
+            AnimatedVisibility(visible = !bootstrapStatus.isReady) {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("bootstrap_missing_banner")
+                        .clip(MaterialTheme.shapes.medium)
+                        .clickable { onOpenProxyTab() },
+                    shape = MaterialTheme.shapes.medium,
+                    color = cs.secondaryContainer.copy(alpha = 0.55f),
+                    border = BorderStroke(1.dp, cs.secondary.copy(alpha = 0.55f)),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(14.dp),
+                        verticalAlignment = Alignment.Top,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Icon(
+                            imageVector = PhoenixIcons.ErrorOutline,
+                            contentDescription = strings.bootstrapMissingTitle,
+                            tint = cs.secondary,
+                            modifier = Modifier.padding(top = 2.dp),
+                        )
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text(
+                                text = strings.bootstrapMissingTitle,
+                                style = MaterialTheme.typography.titleSmall,
+                                color = cs.onSurface,
+                            )
+                            Text(
+                                text = strings.bootstrapMissingDesc,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = cs.onSurfaceVariant,
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                            contentDescription = strings.navProxy,
+                            tint = cs.secondary,
                         )
                     }
                 }
@@ -289,17 +328,14 @@ fun TunnelDashboardScreen(
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(44.dp)
+                            .size(46.dp)
                             .clip(RoundedCornerShape(12.dp))
                             .background(cs.primaryContainer),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
-                            text = selectedRegionItem.badge,
-                            fontFamily = MonoFontFamily,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = if (selectedRegionItem.badge.length > 2) 11.sp else 14.sp,
-                            color = cs.onPrimaryContainer,
+                            text = selectedRegionItem.flag,
+                            fontSize = 24.sp,
                         )
                     }
                     Column(modifier = Modifier.weight(1f)) {
@@ -309,16 +345,35 @@ fun TunnelDashboardScreen(
                             color = cs.onSurfaceVariant,
                         )
                         Spacer(Modifier.height(2.dp))
-                        Text(
-                            text = selectedRegionItem.displayName(settings.language),
-                            style = MaterialTheme.typography.titleMedium,
-                            color = cs.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = selectedRegionItem.displayName(settings.language),
+                                style = MaterialTheme.typography.titleMedium,
+                                color = cs.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = cs.surfaceContainerHigh,
+                            ) {
+                                Text(
+                                    text = selectedRegionItem.badge,
+                                    fontFamily = MonoFontFamily,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = cs.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
                         if (telemetry.connectedRegion.isNotBlank() && telemetry.status == TunnelStatus.CONNECTED) {
                             Text(
-                                text = "Exit: ${telemetry.connectedRegion}" +
+                                text = "${EgressRegions.flagForCode(telemetry.connectedRegion)} ${telemetry.connectedRegion.uppercase()}" +
                                     if (telemetry.clientAddress.isNotBlank()) " • ${telemetry.clientAddress}" else "",
                                 fontFamily = MonoFontFamily,
                                 fontSize = 11.sp,
@@ -350,7 +405,7 @@ fun TunnelDashboardScreen(
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         TrafficMetricBlock(
-                            icon = Icons.Rounded.ArrowDownward,
+                            icon = PhoenixIcons.ArrowDownward,
                             label = strings.downloadLabel,
                             speed = NetworkUtils.formatSpeed(telemetry.speedDownBps),
                             total = NetworkUtils.formatBytes(telemetry.bytesReceived),
@@ -358,7 +413,7 @@ fun TunnelDashboardScreen(
                             modifier = Modifier.weight(1f),
                         )
                         TrafficMetricBlock(
-                            icon = Icons.Rounded.ArrowUpward,
+                            icon = PhoenixIcons.ArrowUpward,
                             label = strings.uploadLabel,
                             speed = NetworkUtils.formatSpeed(telemetry.speedUpBps),
                             total = NetworkUtils.formatBytes(telemetry.bytesSent),
@@ -389,7 +444,7 @@ fun TunnelDashboardScreen(
                 }
 
                 QuickStatusPillCard(
-                    icon = Icons.Rounded.Apps,
+                    icon = PhoenixIcons.Apps,
                     title = strings.navApps,
                     value = perAppLabel,
                     highlighted = settings.perAppMode != PerAppMode.ALL_APPS,
@@ -400,6 +455,9 @@ fun TunnelDashboardScreen(
                 )
 
                 val proxySummary = when {
+                    settings.domainFrontingEnabled && settings.ipFrontingEnabled -> "Domain + IP Fronting"
+                    settings.domainFrontingEnabled -> "Domain Fronting"
+                    settings.ipFrontingEnabled -> "IP Fronting"
                     settings.lanProxyEnabled && settings.upstreamProxyEnabled -> "LAN + Upstream"
                     settings.lanProxyEnabled -> "LAN :${settings.localSocksPort}"
                     settings.upstreamProxyEnabled -> settings.upstreamProtocol.label
@@ -407,10 +465,13 @@ fun TunnelDashboardScreen(
                 }
 
                 QuickStatusPillCard(
-                    icon = if (settings.lanProxyEnabled) Icons.Rounded.Router else Icons.Rounded.Hub,
+                    icon = if (settings.lanProxyEnabled) PhoenixIcons.Router else PhoenixIcons.Hub,
                     title = strings.navProxy,
                     value = proxySummary,
-                    highlighted = settings.lanProxyEnabled || settings.upstreamProxyEnabled,
+                    highlighted = settings.lanProxyEnabled ||
+                        settings.upstreamProxyEnabled ||
+                        settings.domainFrontingEnabled ||
+                        settings.ipFrontingEnabled,
                     onClick = onOpenProxyTab,
                     modifier = Modifier
                         .weight(1f)
@@ -445,7 +506,7 @@ fun TunnelDashboardScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.Shield,
+                                imageVector = PhoenixIcons.Shield,
                                 contentDescription = null,
                                 tint = cs.primary,
                                 modifier = Modifier.size(18.dp),
@@ -493,7 +554,7 @@ fun TunnelDashboardScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.Hub,
+                                imageVector = PhoenixIcons.Hub,
                                 contentDescription = null,
                                 tint = cs.secondary,
                                 modifier = Modifier.size(16.dp),
@@ -540,7 +601,7 @@ fun TunnelDashboardScreen(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.Public,
+                        imageVector = PhoenixIcons.Public,
                         contentDescription = null,
                         tint = cs.primary,
                     )
@@ -591,25 +652,31 @@ fun TunnelDashboardScreen(
                             ) {
                                 Box(
                                     modifier = Modifier
-                                        .size(38.dp)
+                                        .size(42.dp)
                                         .clip(RoundedCornerShape(10.dp))
-                                        .background(if (isSelected) cs.primary else cs.surfaceContainerHigh),
+                                        .background(if (isSelected) cs.primary.copy(alpha = 0.22f) else cs.surfaceContainerHigh),
                                     contentAlignment = Alignment.Center,
                                 ) {
                                     Text(
-                                        text = item.badge,
-                                        fontFamily = MonoFontFamily,
-                                        fontSize = if (item.badge.length > 2) 10.sp else 13.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = if (isSelected) cs.onPrimary else cs.onSurface,
+                                        text = item.flag,
+                                        fontSize = 22.sp,
                                     )
                                 }
-                                Text(
-                                    text = item.displayName(settings.language),
-                                    style = MaterialTheme.typography.titleSmall,
-                                    color = if (isSelected) cs.onPrimaryContainer else cs.onSurface,
-                                    modifier = Modifier.weight(1f),
-                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = item.displayName(settings.language),
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = if (isSelected) cs.onPrimaryContainer else cs.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = item.badge,
+                                        fontFamily = MonoFontFamily,
+                                        fontSize = 11.sp,
+                                        color = if (isSelected) cs.primary else cs.onSurfaceVariant,
+                                    )
+                                }
                                 if (isSelected) {
                                     Icon(
                                         imageVector = Icons.Rounded.CheckCircle,
@@ -739,14 +806,14 @@ private fun PhoenixConnectOrb(
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.PowerSettingsNew,
+                            imageVector = PhoenixIcons.PowerSettingsNew,
                             contentDescription = actionHint,
                             tint = accentColor,
                             modifier = Modifier.size(52.dp),
                         )
                         if (isConnected && connectedRegionCode.isNotBlank()) {
                             Text(
-                                text = connectedRegionCode.uppercase(),
+                                text = "${EgressRegions.flagForCode(connectedRegionCode)} ${connectedRegionCode.uppercase()}",
                                 fontFamily = MonoFontFamily,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Bold,
@@ -960,7 +1027,7 @@ private fun EndpointCopyRow(
         )
         IconButton(onClick = onCopy) {
             Icon(
-                imageVector = Icons.Rounded.ContentCopy,
+                imageVector = PhoenixIcons.ContentCopy,
                 contentDescription = copyDesc,
                 tint = cs.onSurfaceVariant,
                 modifier = Modifier.size(18.dp),

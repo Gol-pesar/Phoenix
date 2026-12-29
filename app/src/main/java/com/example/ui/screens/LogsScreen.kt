@@ -17,10 +17,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.ContentCopy
-import androidx.compose.material.icons.rounded.DeleteOutline
-import androidx.compose.material.icons.rounded.Terminal
+import com.example.ui.theme.PhoenixIcons
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -109,7 +106,7 @@ fun LogsScreen(
                         modifier = Modifier.testTag("copy_logs_button"),
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.ContentCopy,
+                            imageVector = PhoenixIcons.ContentCopy,
                             contentDescription = strings.copyLogs,
                             tint = cs.onSurfaceVariant,
                         )
@@ -119,7 +116,7 @@ fun LogsScreen(
                         modifier = Modifier.testTag("clear_logs_button"),
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.DeleteOutline,
+                            imageVector = PhoenixIcons.DeleteOutline,
                             contentDescription = strings.clearLogs,
                             tint = cs.onSurfaceVariant,
                         )
@@ -167,7 +164,7 @@ fun LogsScreen(
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.Terminal,
+                                imageVector = PhoenixIcons.Terminal,
                                 contentDescription = null,
                                 tint = cs.primary.copy(alpha = 0.7f),
                                 modifier = Modifier.size(44.dp),

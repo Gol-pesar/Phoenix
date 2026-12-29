@@ -2,6 +2,8 @@ package com.example.ui.screens
 
 import android.content.Intent
 import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
@@ -23,20 +25,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.Code
-import androidx.compose.material.icons.rounded.ContentCopy
-import androidx.compose.material.icons.rounded.DarkMode
-import androidx.compose.material.icons.rounded.ErrorOutline
-import androidx.compose.material.icons.rounded.Hub
-import androidx.compose.material.icons.rounded.Language
-import androidx.compose.material.icons.rounded.NetworkCheck
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Router
-import androidx.compose.material.icons.rounded.Terminal
-import androidx.compose.material.icons.rounded.Visibility
-import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -70,10 +60,18 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.i18n.LocalAppStrings
 import com.example.model.AppLanguage
+import com.example.model.FrontingCdnProvider
+import com.example.model.IpScanProgress
 import com.example.model.PhoenixSettings
+import com.example.model.TlsProfilePreset
+import com.example.model.TunnelProtocolPreset
 import com.example.model.UpstreamProxyProtocol
+import com.example.ui.components.FrontingSectionCard
+import com.example.ui.components.TunnelTuningSectionCard
 import com.example.ui.theme.MonoFontFamily
+import com.example.ui.theme.PhoenixIcons
 import com.example.viewmodel.UpstreamTestState
+import com.example.vpn.BootstrapConfigStatus
 import com.example.vpn.PsiphonConfigBuilder
 
 private const val PSIPHON_RELEASES_URL = "https://github.com/Psiphon-Labs/psiphon-tunnel-core/releases"
@@ -82,8 +80,10 @@ private const val PSIPHON_RELEASES_URL = "https://github.com/Psiphon-Labs/psipho
 @Composable
 fun ProxySettingsScreen(
     settings: PhoenixSettings,
+    bootstrapStatus: BootstrapConfigStatus,
     lanIp: String,
     upstreamTestState: UpstreamTestState,
+    scanProgress: IpScanProgress,
     onRefreshLanIp: () -> Unit,
     onSaveLanProxy: (enabled: Boolean, socksPort: Int, httpPort: Int) -> Unit,
     onSaveUpstreamProxy: (
@@ -95,7 +95,37 @@ fun ProxySettingsScreen(
         password: String,
     ) -> Unit,
     onTestUpstreamProxy: (host: String, port: Int) -> Unit,
+    onSaveFronting: (
+        domainFrontingEnabled: Boolean,
+        ipFrontingEnabled: Boolean,
+        provider: FrontingCdnProvider,
+        sniDomain: String,
+        emptySni: Boolean,
+        meekHost: String,
+        cleanIp: String,
+        customCidr: String,
+    ) -> Unit,
+    onStartFrontingScan: (
+        provider: FrontingCdnProvider,
+        fullScan: Boolean,
+        sniDomain: String,
+        emptySni: Boolean,
+        meekHost: String,
+        customCidr: String,
+    ) -> Unit,
+    onStopFrontingScan: () -> Unit,
+    onSelectScannedIp: (ip: String, provider: FrontingCdnProvider) -> Unit,
+    onImportCleanIpsFile: (uri: Uri) -> Unit,
+    onSaveTunnelTuning: (
+        protocolPreset: TunnelProtocolPreset,
+        tlsProfile: TlsProfilePreset,
+        latencyMultiplier: Float,
+        disableTimeouts: Boolean,
+    ) -> Unit,
     onSaveCustomCoreConfig: (configJson: String, serverEntries: String) -> Unit,
+    onImportCoreFile: (uri: Uri, isServerEntriesFile: Boolean) -> Unit,
+    onImportConfigUrl: (url: String, onDone: (Boolean) -> Unit) -> Unit,
+    onResetPsiphonCache: () -> Unit,
     onSelectLanguage: (AppLanguage) -> Unit,
     onToggleDarkTheme: (Boolean) -> Unit,
     onCopyText: (String) -> Unit,
@@ -104,6 +134,18 @@ fun ProxySettingsScreen(
     val strings = LocalAppStrings.current
     val cs = MaterialTheme.colorScheme
     val context = LocalContext.current
+
+    val importConfigJsonLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) onImportCoreFile(uri, false)
+    }
+
+    val importServerEntriesLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) onImportCoreFile(uri, true)
+    }
 
     // Local editable state synchronized with DataStore
     var lanEnabled by remember(settings.lanProxyEnabled) { mutableStateOf(settings.lanProxyEnabled) }
@@ -119,6 +161,7 @@ fun ProxySettingsScreen(
     var showPassword by remember { mutableStateOf(false) }
 
     var showCoreConfigDialog by remember { mutableStateOf(false) }
+    var showImportUrlDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         onRefreshLanIp()
@@ -142,6 +185,23 @@ fun ProxySettingsScreen(
                 color = cs.onSurface,
             )
 
+            // 0. Domain Fronting & IP Fronting + Anycast CDN IP Scanner (5 CDNs)
+            FrontingSectionCard(
+                settings = settings,
+                scanProgress = scanProgress,
+                onSaveFronting = onSaveFronting,
+                onStartScan = onStartFrontingScan,
+                onStopScan = onStopFrontingScan,
+                onSelectScannedIp = onSelectScannedIp,
+                onImportCleanIpsFile = onImportCleanIpsFile,
+            )
+
+            // 0.5. Tunnel Protocol, TLS Fingerprint & Timeout Tuning (Shir-o-Khorshid style)
+            TunnelTuningSectionCard(
+                settings = settings,
+                onSaveTunnelTuning = onSaveTunnelTuning,
+            )
+
             // 1. LAN Proxy Card
             Surface(
                 modifier = Modifier.fillMaxWidth(),
@@ -162,7 +222,7 @@ fun ProxySettingsScreen(
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.Router,
+                            imageVector = PhoenixIcons.Router,
                             contentDescription = strings.lanProxyTitle,
                             tint = if (lanEnabled) cs.tertiary else cs.primary,
                             modifier = Modifier.size(24.dp),
@@ -305,7 +365,7 @@ fun ProxySettingsScreen(
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.Hub,
+                            imageVector = PhoenixIcons.Hub,
                             contentDescription = strings.upstreamProxyTitle,
                             tint = if (upstreamEnabled) cs.secondary else cs.primary,
                             modifier = Modifier.size(24.dp),
@@ -461,7 +521,7 @@ fun ProxySettingsScreen(
                                     trailingIcon = {
                                         IconButton(onClick = { showPassword = !showPassword }) {
                                             Icon(
-                                                imageVector = if (showPassword) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                                imageVector = if (showPassword) PhoenixIcons.VisibilityOff else PhoenixIcons.Visibility,
                                                 contentDescription = strings.passwordOptional,
                                             )
                                         }
@@ -527,7 +587,7 @@ fun ProxySettingsScreen(
                                         Text(strings.testingConnection)
                                     } else {
                                         Icon(
-                                            imageVector = Icons.Rounded.NetworkCheck,
+                                            imageVector = PhoenixIcons.NetworkCheck,
                                             contentDescription = null,
                                             modifier = Modifier.size(18.dp),
                                         )
@@ -563,7 +623,7 @@ fun ProxySettingsScreen(
                                             modifier = Modifier.weight(1f),
                                         ) {
                                             Icon(
-                                                imageVector = Icons.Rounded.ErrorOutline,
+                                                imageVector = PhoenixIcons.ErrorOutline,
                                                 contentDescription = null,
                                                 tint = cs.error,
                                                 modifier = Modifier.size(16.dp),
@@ -601,7 +661,7 @@ fun ProxySettingsScreen(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.Language,
+                            imageVector = PhoenixIcons.Language,
                             contentDescription = strings.languageSectionTitle,
                             tint = cs.primary,
                         )
@@ -650,7 +710,7 @@ fun ProxySettingsScreen(
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.DarkMode,
+                                imageVector = PhoenixIcons.DarkMode,
                                 contentDescription = strings.appearanceDarkTheme,
                                 tint = cs.onSurfaceVariant,
                             )
@@ -685,7 +745,7 @@ fun ProxySettingsScreen(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.Terminal,
+                            imageVector = PhoenixIcons.Terminal,
                             contentDescription = strings.coreSectionTitle,
                             tint = cs.primary,
                         )
@@ -703,24 +763,128 @@ fun ProxySettingsScreen(
                         color = cs.onSurfaceVariant,
                     )
 
-                    Row(
+                    Surface(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        shape = MaterialTheme.shapes.medium,
+                        color = if (bootstrapStatus.isReady) cs.tertiaryContainer.copy(alpha = 0.4f) else cs.secondaryContainer.copy(alpha = 0.5f),
+                        border = BorderStroke(
+                            1.dp,
+                            if (bootstrapStatus.isReady) cs.tertiary.copy(alpha = 0.5f) else cs.secondary.copy(alpha = 0.55f),
+                        ),
                     ) {
-                        OutlinedButton(
-                            onClick = { showCoreConfigDialog = true },
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("custom_core_config_button"),
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            verticalAlignment = Alignment.Top,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.Code,
+                                imageVector = if (bootstrapStatus.isReady) Icons.Rounded.CheckCircle else PhoenixIcons.ErrorOutline,
+                                contentDescription = null,
+                                tint = if (bootstrapStatus.isReady) cs.tertiary else cs.secondary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = if (bootstrapStatus.isReady) strings.bootstrapReadyBadge else strings.bootstrapMissingTitle,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = cs.onSurface,
+                                )
+                                if (!bootstrapStatus.isReady) {
+                                    Text(
+                                        text = strings.bootstrapMissingDesc,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = cs.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = { importConfigJsonLauncher.launch(arrayOf("application/json", "text/plain", "*/*")) },
+                            modifier = Modifier.testTag("import_config_json_button"),
+                        ) {
+                            Icon(
+                                imageVector = PhoenixIcons.FileOpen,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = strings.importConfigJsonBtn,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+
+                        OutlinedButton(
+                            onClick = { importServerEntriesLauncher.launch(arrayOf("text/plain", "application/octet-stream", "*/*")) },
+                            modifier = Modifier.testTag("import_server_entries_button"),
+                        ) {
+                            Icon(
+                                imageVector = PhoenixIcons.FileOpen,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = strings.importServerEntriesBtn,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+
+                        OutlinedButton(
+                            onClick = { showImportUrlDialog = true },
+                            modifier = Modifier.testTag("import_from_url_button"),
+                        ) {
+                            Icon(
+                                imageVector = PhoenixIcons.Link,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = strings.importFromUrlBtn,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+
+                        OutlinedButton(
+                            onClick = { showCoreConfigDialog = true },
+                            modifier = Modifier.testTag("custom_core_config_button"),
+                        ) {
+                            Icon(
+                                imageVector = PhoenixIcons.Code,
                                 contentDescription = null,
                                 modifier = Modifier.size(18.dp),
                             )
                             Spacer(Modifier.width(6.dp))
                             Text(
                                 text = strings.customConfigButton,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+
+                        OutlinedButton(
+                            onClick = onResetPsiphonCache,
+                            modifier = Modifier.testTag("reset_psiphon_cache_button"),
+                        ) {
+                            Icon(
+                                imageVector = PhoenixIcons.DeleteSweep,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = strings.resetCacheBtn,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -737,7 +901,7 @@ fun ProxySettingsScreen(
                         Text(text = strings.coreReleasesLink)
                         Spacer(Modifier.width(6.dp))
                         Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                            imageVector = PhoenixIcons.OpenInNew,
                             contentDescription = null,
                             modifier = Modifier.size(16.dp),
                         )
@@ -807,6 +971,67 @@ fun ProxySettingsScreen(
             },
         )
     }
+
+    if (showImportUrlDialog) {
+        var urlDraft by remember { mutableStateOf("") }
+        var isFetching by remember { mutableStateOf(false) }
+
+        AlertDialog(
+            onDismissRequest = { if (!isFetching) showImportUrlDialog = false },
+            title = { Text(strings.importUrlDialogTitle) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = urlDraft,
+                        onValueChange = { urlDraft = it },
+                        placeholder = { Text(strings.importUrlPlaceholder) },
+                        singleLine = true,
+                        enabled = !isFetching,
+                        textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = MonoFontFamily),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("import_url_input"),
+                    )
+                    if (isFetching) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                            Text(
+                                text = strings.importingUrlLabel,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = cs.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        isFetching = true
+                        onImportConfigUrl(urlDraft.trim()) { ok ->
+                            isFetching = false
+                            if (ok) showImportUrlDialog = false
+                        }
+                    },
+                    enabled = urlDraft.isNotBlank() && !isFetching,
+                    modifier = Modifier.testTag("confirm_import_url_button"),
+                ) {
+                    Text(strings.save)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showImportUrlDialog = false },
+                    enabled = !isFetching,
+                ) {
+                    Text(strings.cancel)
+                }
+            },
+        )
+    }
 }
 
 @Composable
@@ -838,7 +1063,7 @@ private fun LanCopyChip(
             )
             IconButton(onClick = onCopy) {
                 Icon(
-                    imageVector = Icons.Rounded.ContentCopy,
+                    imageVector = PhoenixIcons.ContentCopy,
                     contentDescription = copyLabel,
                     tint = cs.tertiary,
                     modifier = Modifier.size(18.dp),

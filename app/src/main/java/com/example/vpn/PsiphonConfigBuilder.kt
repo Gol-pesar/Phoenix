@@ -1,18 +1,102 @@
 package com.example.vpn
 
 import android.content.Context
+import android.os.Build
 import com.example.model.PhoenixSettings
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.Locale
+
+data class BootstrapConfigStatus(
+    val hasRemoteServerList: Boolean,
+    val hasTargetServerEntry: Boolean,
+    val hasEmbeddedEntries: Boolean,
+    val hasCachedDatastore: Boolean,
+) {
+    val isReady: Boolean
+        get() = hasRemoteServerList || hasTargetServerEntry || hasEmbeddedEntries || hasCachedDatastore
+}
+
+data class IpcPayloadPaths(
+    val configFilePath: String,
+    val serverEntriesFilePath: String,
+)
 
 object PsiphonConfigBuilder {
     private const val DEFAULT_PROPAGATION_CHANNEL_ID = "FFFFFFFFFFFFFFFF"
     private const val DEFAULT_SPONSOR_ID = "FFFFFFFFFFFFFFFF"
+    private const val PSIPHON_DATA_DIR_NAME = "psiphon_core"
+    private const val IPC_DIR_NAME = "phoenix_ipc"
+
+    private const val BUNDLED_CONFIG_ASSET_JSON = "psiphon_config.json"
+    private const val BUNDLED_CONFIG_ASSET_RAW = "psiphon_config"
+    private const val BUNDLED_ENTRIES_ASSET = "embedded_server_entries"
+    private const val BUNDLED_ENTRIES_DAT = "server-entry.dat"
+
+    fun loadBundledConfigJson(context: Context): String {
+        val fromAssets = listOf(BUNDLED_CONFIG_ASSET_JSON, BUNDLED_CONFIG_ASSET_RAW)
+            .firstNotNullOfOrNull { name ->
+                runCatching {
+                    context.assets.open(name).bufferedReader(Charsets.UTF_8).use { it.readText().trim() }
+                }.getOrNull()?.takeIf { it.isNotBlank() }
+            }
+        if (fromAssets != null) return fromAssets
+
+        val rawResId = context.resources.getIdentifier("psiphon_config", "raw", context.packageName)
+        if (rawResId != 0) {
+            return runCatching {
+                context.resources.openRawResource(rawResId).bufferedReader(Charsets.UTF_8).use { it.readText().trim() }
+            }.getOrNull().orEmpty()
+        }
+        return ""
+    }
+
+    fun loadBundledServerEntries(context: Context): String {
+        val fromAssets = listOf(BUNDLED_ENTRIES_ASSET, BUNDLED_ENTRIES_DAT)
+            .firstNotNullOfOrNull { name ->
+                runCatching {
+                    context.assets.open(name).bufferedReader(Charsets.UTF_8).use { it.readText().trim() }
+                }.getOrNull()?.takeIf { it.isNotBlank() }
+            }
+        if (fromAssets != null) return fromAssets
+
+        val rawResId = context.resources.getIdentifier("embedded_server_entries", "raw", context.packageName)
+        if (rawResId != 0) {
+            return runCatching {
+                context.resources.openRawResource(rawResId).bufferedReader(Charsets.UTF_8).use { it.readText().trim() }
+            }.getOrNull().orEmpty()
+        }
+        return ""
+    }
+
+    fun resolveEffectiveServerEntries(context: Context, settings: PhoenixSettings): String {
+        val combined = buildList {
+            val userEntries = settings.embeddedServerEntries.trim()
+            if (userEntries.isNotBlank()) add(userEntries)
+            val bundled = loadBundledServerEntries(context)
+            if (bundled.isNotBlank()) add(bundled)
+        }.joinToString("\n")
+        return applyFrontingToServerEntries(combined, settings)
+    }
 
     fun buildConfigJson(context: Context, settings: PhoenixSettings): String {
         val root = JSONObject()
 
-        // Merge user-supplied custom Psiphon config JSON first if present and valid
+        // 1. Load bundled psiphon_config (assets/res/raw, matching official Psiphon Android build pipeline)
+        val bundledJsonText = loadBundledConfigJson(context)
+        if (bundledJsonText.isNotBlank()) {
+            runCatching {
+                val bundledJson = JSONObject(bundledJsonText)
+                val keys = bundledJson.keys()
+                while (keys.hasNext()) {
+                    val key = keys.next()
+                    root.put(key, bundledJson.get(key))
+                }
+            }
+        }
+
+        // 2. Merge user-supplied psiphon_config.json overrides on top if present and valid
         if (settings.customPsiphonConfigJson.isNotBlank()) {
             try {
                 val customJson = JSONObject(settings.customPsiphonConfigJson.trim())
@@ -33,8 +117,24 @@ object PsiphonConfigBuilder {
             root.put("SponsorId", DEFAULT_SPONSOR_ID)
         }
 
-        val dataDir = File(context.filesDir, "psiphon_core").apply { mkdirs() }
+        val dataDir = File(context.filesDir, PSIPHON_DATA_DIR_NAME).apply { mkdirs() }
         root.put("DataRootDirectory", dataDir.absolutePath)
+
+        // Official Psiphon Android client identity & retry fields
+        if (!root.has("ClientPlatform") || root.optString("ClientPlatform").isBlank()) {
+            root.put("ClientPlatform", "Android_${Build.VERSION.RELEASE}_${Build.VERSION.SDK_INT}")
+        }
+        if (!root.has("ClientVersion") || root.optString("ClientVersion").isBlank()) {
+            root.put("ClientVersion", "1")
+        }
+        val deviceCountry = Locale.getDefault().country.trim().uppercase(Locale.US)
+        if (deviceCountry.length == 2 && !root.has("DeviceRegion")) {
+            root.put("DeviceRegion", deviceCountry)
+        }
+        if (!root.has("EstablishTunnelTimeoutSeconds")) {
+            // 0 matches official Psiphon Android: keep attempting continuously rather than aborting early
+            root.put("EstablishTunnelTimeoutSeconds", 0)
+        }
 
         // Proxy Ports
         val socksPort = settings.localSocksPort.takeIf { it in 1024..65535 } ?: 10808
@@ -44,11 +144,20 @@ object PsiphonConfigBuilder {
         root.put("DisableLocalHTTPProxy", false)
         root.put("DisableLocalSocksProxy", false)
 
-        // LAN Proxy Binding ("0.0.0.0" exposes proxy on LAN, "127.0.0.1" restricts to loopback)
-        root.put("ListenInterface", if (settings.lanProxyEnabled) "0.0.0.0" else "127.0.0.1")
+        // psiphon-tunnel-core ListenInterface takes "any" for 0.0.0.0 (LAN) or must be omitted for 127.0.0.1.
+        if (settings.lanProxyEnabled) {
+            root.put("ListenInterface", "any")
+        } else {
+            root.remove("ListenInterface")
+        }
 
         // Egress Region
-        root.put("EgressRegion", settings.egressRegion.trim().uppercase())
+        val region = settings.egressRegion.trim().uppercase(Locale.US)
+        if (region.isNotEmpty()) {
+            root.put("EgressRegion", region)
+        } else {
+            root.put("EgressRegion", "")
+        }
 
         // Upstream Proxy URL
         val upstreamUrl = settings.buildUpstreamProxyUrl(maskPassword = false)
@@ -58,13 +167,238 @@ object PsiphonConfigBuilder {
             root.remove("UpstreamProxyURL")
         }
 
-        // Core telemetry & compatibility flags
-        root.put("EmitDiagnosticNotices", true)
+        // Shir-o-Khorshid inspired protocol selector, TLS profile, and network latency tuning
+        if (settings.tunnelProtocolPreset.psiphonProtocols.isNotEmpty()) {
+            root.put("LimitTunnelProtocols", JSONArray(settings.tunnelProtocolPreset.psiphonProtocols))
+        } else if (settings.domainFrontingEnabled || settings.ipFrontingEnabled) {
+            if (!root.has("LimitTunnelProtocols")) {
+                root.put(
+                    "LimitTunnelProtocols",
+                    JSONArray(
+                        listOf(
+                            "FRONTED-MEEK-OSSH",
+                            "FRONTED-MEEK-HTTP-OSSH",
+                            "FRONTED-MEEK-TLS-OSSH",
+                            "FRONTED-MEEK-QUIC-OSSH",
+                        ),
+                    ),
+                )
+            }
+        }
+
+        val hasExplicitFrontingPatch = (settings.domainFrontingEnabled &&
+            (settings.frontingEmptySni || settings.frontingSniDomain.isNotBlank() || settings.frontingMeekHost.isNotBlank())) ||
+            (settings.ipFrontingEnabled && settings.parsedCleanFrontingIps().isNotEmpty())
+        if (hasExplicitFrontingPatch) {
+            // Patched FRONTED-MEEK entries modify meekFronting* fields, so skip per-entry Ed25519 signature check
+            root.remove("ServerEntrySignaturePublicKey")
+        }
+
+        if (settings.domainFrontingEnabled && settings.frontingMeekHost.isNotBlank()) {
+            val customHeaders = root.optJSONObject("CustomHeaders") ?: JSONObject()
+            customHeaders.put("Host", JSONArray(listOf(settings.frontingMeekHost.trim())))
+            root.put("CustomHeaders", customHeaders)
+        }
+
+        if (settings.tlsProfilePreset.psiphonProfileName.isNotBlank()) {
+            root.put("CustomTLSProfile", settings.tlsProfilePreset.psiphonProfileName)
+        }
+        if (settings.networkLatencyMultiplier > 1.05f) {
+            root.put("NetworkLatencyMultiplier", settings.networkLatencyMultiplier.toDouble())
+        }
+        if (settings.disableTimeouts) {
+            root.put("DisableTimeouts", true)
+        }
+
+        // Disable verbose diagnostic notices to prevent Go core from writing Info JSON to stderr (E/GoLog)
+        root.put("EmitDiagnosticNotices", false)
         root.put("EmitBytesTransferred", true)
+        root.put("EmitServerAlerts", true)
         root.put("UseIndistinguishableTLS", true)
-        root.put("ClientVersion", "1")
 
         return root.toString(2)
+    }
+
+    fun analyzeBootstrapReadiness(context: Context, settings: PhoenixSettings): BootstrapConfigStatus {
+        var hasRemote = false
+        var hasTarget = false
+        val jsonCandidates = listOf(
+            loadBundledConfigJson(context),
+            settings.customPsiphonConfigJson.trim(),
+        ).filter { it.isNotBlank() }
+
+        for (candidate in jsonCandidates) {
+            runCatching {
+                val json = JSONObject(candidate)
+                val hasPubKey = json.optString("RemoteServerListSignaturePublicKey").isNotBlank() ||
+                    json.optString("ServerEntrySignaturePublicKey").isNotBlank()
+                val hasRemoteUrls = (json.optJSONArray("RemoteServerListURLs")?.length() ?: 0) > 0 ||
+                    json.optString("RemoteServerListUrl").isNotBlank() ||
+                    (json.optJSONArray("ObfuscatedServerListRootURLs")?.length() ?: 0) > 0 ||
+                    json.optString("AdditionalParameters").isNotBlank()
+                if (hasPubKey && hasRemoteUrls) hasRemote = true
+                if (json.optString("TargetServerEntry").isNotBlank() ||
+                    json.optString("EmbeddedServerEntryList").isNotBlank()
+                ) {
+                    hasTarget = true
+                }
+            }
+        }
+        val hasEmbedded = settings.embeddedServerEntries.trim().isNotEmpty() ||
+            loadBundledServerEntries(context).isNotBlank()
+        val dataDir = File(context.filesDir, PSIPHON_DATA_DIR_NAME)
+        val hasCachedDb = dataDir.listFiles()?.any { file ->
+            file.isFile && file.name.contains("boltdb", ignoreCase = true) && file.length() > 32_768L
+        } == true
+
+        return BootstrapConfigStatus(
+            hasRemoteServerList = hasRemote,
+            hasTargetServerEntry = hasTarget,
+            hasEmbeddedEntries = hasEmbedded,
+            hasCachedDatastore = hasCachedDb,
+        )
+    }
+
+    fun resetPsiphonDataStore(context: Context): Boolean {
+        return runCatching {
+            val dataDir = File(context.filesDir, PSIPHON_DATA_DIR_NAME)
+            if (dataDir.exists()) {
+                dataDir.deleteRecursively()
+            }
+            dataDir.mkdirs()
+            true
+        }.getOrDefault(false)
+    }
+
+    fun writeIpcPayloadFiles(context: Context, configJson: String, serverEntries: String): IpcPayloadPaths {
+        val dir = File(context.filesDir, IPC_DIR_NAME).apply { mkdirs() }
+        val configFile = File(dir, "active_config.json")
+        val entriesFile = File(dir, "active_server_entries.txt")
+        configFile.writeText(configJson, Charsets.UTF_8)
+        entriesFile.writeText(serverEntries, Charsets.UTF_8)
+        return IpcPayloadPaths(
+            configFilePath = configFile.absolutePath,
+            serverEntriesFilePath = entriesFile.absolutePath,
+        )
+    }
+
+    private data class DecodedServerEntry(
+        val prefix: String,
+        val json: JSONObject,
+    )
+
+    /**
+     * Applies Domain Fronting (SNI / Meek Host) and/or IP Fronting (clean CDN IP)
+     * to hex-encoded or raw JSON Psiphon server entry lines when provided.
+     * Supports enabling Domain Fronting and IP Fronting simultaneously while preserving
+     * Psiphon's 4-field legacy header prefix (e.g. "0 0 0 0 ").
+     */
+    fun applyFrontingToServerEntries(rawEntries: String, settings: PhoenixSettings): String {
+        val trimmed = rawEntries.trim()
+        if (trimmed.isBlank()) return ""
+        if (!settings.domainFrontingEnabled && !settings.ipFrontingEnabled) return trimmed
+
+        val cleanIps = settings.parsedCleanFrontingIps()
+        val sniDomain = if (settings.frontingEmptySni) "" else settings.frontingSniDomain.trim()
+        val meekHost = settings.frontingMeekHost.trim()
+
+        val hasExplicitOverride = (settings.domainFrontingEnabled && (settings.frontingEmptySni || sniDomain.isNotBlank() || meekHost.isNotBlank())) ||
+            (settings.ipFrontingEnabled && cleanIps.isNotEmpty())
+        if (!hasExplicitOverride) return trimmed
+
+        val processedLines = trimmed.lines().mapNotNull { line ->
+            val cleanLine = line.trim()
+            if (cleanLine.isEmpty()) return@mapNotNull null
+
+            val decoded = decodeServerEntryLine(cleanLine) ?: return@mapNotNull cleanLine
+            val capabilities = decoded.json.optJSONArray("capabilities")
+            val isFrontedCapable = decoded.json.has("meekFrontingDomain") ||
+                decoded.json.has("meekFrontingHost") ||
+                (capabilities != null && (0 until capabilities.length()).any { idx ->
+                    capabilities.optString(idx).startsWith("FRONTED-", ignoreCase = true)
+                })
+
+            if (!isFrontedCapable) {
+                return@mapNotNull cleanLine
+            }
+
+            val patched = patchServerEntryJson(
+                json = decoded.json,
+                domainFrontingEnabled = settings.domainFrontingEnabled,
+                ipFrontingEnabled = settings.ipFrontingEnabled,
+                sniDomain = sniDomain,
+                emptySni = settings.frontingEmptySni,
+                meekHost = meekHost,
+                cleanIps = cleanIps,
+            )
+            encodeHex(decoded.prefix + patched.toString())
+        }
+
+        return processedLines.joinToString("\n")
+    }
+
+    private fun patchServerEntryJson(
+        json: JSONObject,
+        domainFrontingEnabled: Boolean,
+        ipFrontingEnabled: Boolean,
+        sniDomain: String,
+        emptySni: Boolean,
+        meekHost: String,
+        cleanIps: List<String>,
+    ): JSONObject {
+        if (domainFrontingEnabled) {
+            if (meekHost.isNotBlank()) {
+                json.put("meekFrontingHost", meekHost)
+            }
+            if (emptySni) {
+                json.put("meekFrontingDomain", "")
+                json.put("meekFrontingDisableSNI", true)
+            } else if (sniDomain.isNotBlank()) {
+                json.put("meekFrontingDomain", sniDomain)
+                json.put("meekFrontingDisableSNI", false)
+            }
+        }
+        if (ipFrontingEnabled && cleanIps.isNotEmpty()) {
+            json.put("meekFrontingAddresses", JSONArray(cleanIps))
+            if (!domainFrontingEnabled) {
+                if (emptySni) {
+                    json.put("meekFrontingDomain", "")
+                    json.put("meekFrontingDisableSNI", true)
+                } else {
+                    json.put("meekFrontingDomain", cleanIps.first())
+                }
+            }
+        }
+        return json
+    }
+
+    private fun decodeServerEntryLine(line: String): DecodedServerEntry? {
+        if (line.startsWith("{")) {
+            return runCatching { DecodedServerEntry("", JSONObject(line)) }.getOrNull()
+        }
+        if (line.length % 2 == 0 && line.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) {
+            return runCatching {
+                val bytes = ByteArray(line.length / 2) { idx ->
+                    line.substring(idx * 2, idx * 2 + 2).toInt(16).toByte()
+                }
+                val text = String(bytes, Charsets.UTF_8)
+                val braceIdx = text.indexOf('{')
+                if (braceIdx < 0) return null
+                val prefix = text.substring(0, braceIdx)
+                val jsonPart = text.substring(braceIdx)
+                DecodedServerEntry(prefix, JSONObject(jsonPart))
+            }.getOrNull()
+        }
+        return null
+    }
+
+    private fun encodeHex(input: String): String {
+        val bytes = input.toByteArray(Charsets.UTF_8)
+        val sb = StringBuilder(bytes.size * 2)
+        for (b in bytes) {
+            sb.append(String.format(Locale.US, "%02x", b.toInt() and 0xFF))
+        }
+        return sb.toString()
     }
 
     fun isValidJson(raw: String): Boolean {

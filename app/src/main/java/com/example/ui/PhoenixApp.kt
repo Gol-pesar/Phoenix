@@ -26,16 +26,7 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Apps
-import androidx.compose.material.icons.filled.Hub
-import androidx.compose.material.icons.filled.Shield
-import androidx.compose.material.icons.filled.Terminal
-import androidx.compose.material.icons.outlined.Apps
-import androidx.compose.material.icons.outlined.Hub
-import androidx.compose.material.icons.outlined.Shield
-import androidx.compose.material.icons.outlined.Terminal
-import androidx.compose.material.icons.rounded.Language
+import com.example.ui.theme.PhoenixIcons
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -108,10 +99,10 @@ private data class NavDestination(
 )
 
 private val PhoenixNavDestinations = listOf(
-    NavDestination(ROUTE_TUNNEL, Icons.Filled.Shield, Icons.Outlined.Shield, { it.navTunnel }, "nav_tunnel"),
-    NavDestination(ROUTE_PROXY, Icons.Filled.Hub, Icons.Outlined.Hub, { it.navProxy }, "nav_proxy"),
-    NavDestination(ROUTE_APPS, Icons.Filled.Apps, Icons.Outlined.Apps, { it.navApps }, "nav_apps"),
-    NavDestination(ROUTE_LOGS, Icons.Filled.Terminal, Icons.Outlined.Terminal, { it.navLogs }, "nav_logs"),
+    NavDestination(ROUTE_TUNNEL, PhoenixIcons.Shield, PhoenixIcons.ShieldOutlined, { it.navTunnel }, "nav_tunnel"),
+    NavDestination(ROUTE_PROXY, PhoenixIcons.Hub, PhoenixIcons.HubOutlined, { it.navProxy }, "nav_proxy"),
+    NavDestination(ROUTE_APPS, PhoenixIcons.Apps, PhoenixIcons.AppsOutlined, { it.navApps }, "nav_apps"),
+    NavDestination(ROUTE_LOGS, PhoenixIcons.Terminal, PhoenixIcons.TerminalOutlined, { it.navLogs }, "nav_logs"),
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -127,6 +118,8 @@ fun PhoenixApp(
     val lanIp by viewModel.lanIp.collectAsStateWithLifecycle()
     val elapsedSeconds by viewModel.elapsedSeconds.collectAsStateWithLifecycle()
     val upstreamTestState by viewModel.upstreamTestState.collectAsStateWithLifecycle()
+    val scanProgress by viewModel.scanProgress.collectAsStateWithLifecycle()
+    val bootstrapStatus by viewModel.bootstrapStatus.collectAsStateWithLifecycle()
 
     val strings = remember(settings.language) { AppStringsProvider.get(settings.language) }
     val layoutDirection = if (settings.language.isRtl) LayoutDirection.Rtl else LayoutDirection.Ltr
@@ -266,7 +259,7 @@ fun PhoenixApp(
                                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                                         ) {
                                             Icon(
-                                                imageVector = Icons.Rounded.Language,
+                                                imageVector = PhoenixIcons.Language,
                                                 contentDescription = strings.languageSectionTitle,
                                                 tint = cs.primary,
                                                 modifier = Modifier.size(18.dp),
@@ -389,6 +382,7 @@ fun PhoenixApp(
                                 TunnelDashboardScreen(
                                     settings = settings,
                                     telemetry = telemetry,
+                                    bootstrapStatus = bootstrapStatus,
                                     lanIp = lanIp,
                                     elapsedSeconds = elapsedSeconds,
                                     onToggleConnection = handleToggleConnection,
@@ -402,8 +396,10 @@ fun PhoenixApp(
                             composable(ROUTE_PROXY) {
                                 ProxySettingsScreen(
                                     settings = settings,
+                                    bootstrapStatus = bootstrapStatus,
                                     lanIp = lanIp,
                                     upstreamTestState = upstreamTestState,
+                                    scanProgress = scanProgress,
                                     onRefreshLanIp = { viewModel.refreshLanIp() },
                                     onSaveLanProxy = { enabled, socks, http ->
                                         viewModel.updateLanProxy(enabled, socks, http)
@@ -414,8 +410,58 @@ fun PhoenixApp(
                                     onTestUpstreamProxy = { host, port ->
                                         viewModel.testUpstreamProxy(host, port)
                                     },
+                                    onSaveFronting = { dom, ip, cdn, sni, emptySni, meek, cleanIp, cidr ->
+                                        viewModel.updateFrontingSettings(dom, ip, cdn, sni, emptySni, meek, cleanIp, cidr)
+                                    },
+                                    onStartFrontingScan = { cdn, full, sni, emptySni, meek, cidr ->
+                                        viewModel.startFrontingIpScan(cdn, full, sni, emptySni, meek, cidr)
+                                    },
+                                    onStopFrontingScan = { viewModel.stopFrontingIpScan() },
+                                    onSelectScannedIp = { ip, cdn ->
+                                        viewModel.selectScannedFrontingIp(ip, cdn)
+                                    },
+                                    onImportCleanIpsFile = { uri ->
+                                        viewModel.importCleanIpsFromUri(uri) { count ->
+                                            coroutineScope.launch {
+                                                snackbarHostState.showSnackbar(
+                                                    if (count > 0) String.format(strings.cleanIpsImportedToast, count) else strings.importFailedToast,
+                                                )
+                                            }
+                                        }
+                                    },
+                                    onSaveTunnelTuning = { proto, tls, latency, disableTimeouts ->
+                                        viewModel.updateTunnelTuning(proto, tls, latency, disableTimeouts)
+                                    },
                                     onSaveCustomCoreConfig = { json, entries ->
                                         viewModel.updateCustomCoreConfig(json, entries)
+                                    },
+                                    onImportCoreFile = { uri, isServerEntries ->
+                                        viewModel.importCoreFileFromUri(uri, isServerEntries) { ok ->
+                                            coroutineScope.launch {
+                                                snackbarHostState.showSnackbar(
+                                                    if (ok) strings.importSuccessToast else strings.importFailedToast,
+                                                )
+                                            }
+                                        }
+                                    },
+                                    onImportConfigUrl = { url, onDone ->
+                                        viewModel.importConfigFromUrl(url) { ok ->
+                                            onDone(ok)
+                                            coroutineScope.launch {
+                                                snackbarHostState.showSnackbar(
+                                                    if (ok) strings.importUrlSuccessToast else strings.importUrlFailedToast,
+                                                )
+                                            }
+                                        }
+                                    },
+                                    onResetPsiphonCache = {
+                                        viewModel.resetPsiphonCache { ok ->
+                                            if (ok) {
+                                                coroutineScope.launch {
+                                                    snackbarHostState.showSnackbar(strings.cacheClearedToast)
+                                                }
+                                            }
+                                        }
                                     },
                                     onSelectLanguage = { lang -> viewModel.setLanguage(lang) },
                                     onToggleDarkTheme = { dark -> viewModel.setUseDarkTheme(dark) },
