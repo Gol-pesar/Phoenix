@@ -27,7 +27,7 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.MyApplication"
         android:usesCleartextTraffic="false"
-        tools:replace="android:allowBackup,android:fullBackupContent">
+        tools:replace="android:fullBackupContent">
         <activity
             android:name=".MainActivity"
             android:exported="true"

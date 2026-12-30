@@ -187,9 +187,9 @@ object PsiphonConfigBuilder {
 
         // Multi-Connection mode: run parallel Psiphon tunnels simultaneously across multiple clean IPs
         if (settings.multiConnectionEnabled) {
-            val poolSize = settings.multiConnectionCount.coerceIn(2, 4)
+            val poolSize = settings.multiConnectionCount.coerceIn(2, 8)
             root.put("TunnelPoolSize", poolSize)
-            root.put("ConnectionWorkerPoolSize", (poolSize * 4).coerceAtLeast(10))
+            root.put("ConnectionWorkerPoolSize", (poolSize * 4).coerceIn(10, 32))
         }
 
         val hasExplicitFrontingPatch = (settings.domainFrontingEnabled &&

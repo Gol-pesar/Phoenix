@@ -28,9 +28,9 @@ data class FrontingScanConfig(
     val sniDomain: String,
     val emptySni: Boolean,
     val meekFrontingHost: String,
-    val maxTargets: Int = 36,
-    val timeoutMs: Int = 2600,
-    val concurrency: Int = 10,
+    val maxTargets: Int = 48,
+    val timeoutMs: Int = 1800,
+    val concurrency: Int = 48,
 )
 
 object FrontingIpScanner {
@@ -104,7 +104,7 @@ object FrontingIpScanner {
         val scanned = AtomicInteger(0)
         val foundLock = Any()
         val foundList = mutableListOf<ScannedIpResult>()
-        val semaphore = Semaphore(config.concurrency.coerceIn(1, 16))
+        val semaphore = Semaphore(config.concurrency.coerceIn(1, 128))
         val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
 
         send(

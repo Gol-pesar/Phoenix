@@ -239,7 +239,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                         val cachedSettings = cached.applyTo(currentSettings)
                         launchVpnWithSettings(ctx, cachedSettings, autoStrategyTag = "Cached:${cached.name}")
 
-                        val outcome = awaitAutoAttemptOutcome(timeoutMs = 12_000L)
+                        val outcome = awaitAutoAttemptOutcome(timeoutMs = 9_000L)
                         when (outcome) {
                             AutoAttemptOutcome.CONNECTED -> {
                                 // Still healthy — keep cached strategy
@@ -251,7 +251,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                             AutoAttemptOutcome.FAILED_OR_TIMEOUT -> {
                                 TunnelStateHolder.appendLog(
                                     LogLevel.INFO,
-                                    "Auto Mode: cached route did not connect in time; switching to multi-threaded probe…",
+                                    "Auto Mode: cached route timed out (9s); running high-concurrency Akamai probe…",
                                 )
                             }
                         }
@@ -259,11 +259,12 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                 }
 
                 if (!isActive) return@launch
+                val profile = AutoModeOptimizer.detectDeviceProfile(ctx)
                 TunnelStateHolder.appendLog(
                     LogLevel.INFO,
-                    "Auto Mode: probing CDN pools, clean IPs, and protocols across high-concurrency threads…",
+                    "Auto Mode: probing ${profile.akamaiSampleCount} Akamai IPs across ${profile.probeThreads} threads (CPU=${profile.cpuCores}, RAM=${profile.totalRamMb}MB, MaxPool=${profile.maxParallelTunnels}x)…",
                 )
-                val strategies = AutoModeOptimizer.discoverRankedStrategies(currentSettings)
+                val strategies = AutoModeOptimizer.discoverRankedStrategies(ctx, currentSettings)
                 if (!isActive) return@launch
 
                 for ((index, strategy) in strategies.withIndex()) {

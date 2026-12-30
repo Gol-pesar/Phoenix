@@ -197,8 +197,8 @@ jobs:
           APP_ABI_FILTER: arm64-v8a
         run: |
           set -euo pipefail
-          export APP_VERSION_CODE=$((100 + GITHUB_RUN_NUMBER))
-          export APP_VERSION_NAME="1.1.${GITHUB_RUN_NUMBER}"
+          export APP_VERSION_CODE=$((200 + GITHUB_RUN_NUMBER))
+          export APP_VERSION_NAME="1.2.${GITHUB_RUN_NUMBER}"
           echo "Building ${GRADLE_TASK} (ABI=${APP_ABI_FILTER}) | versionCode=${APP_VERSION_CODE} | versionName=${APP_VERSION_NAME}"
           gradle "$GRADLE_TASK" --stacktrace --no-daemon
 
@@ -254,7 +254,7 @@ jobs:
             SANITIZED_REPO="phoenix"
           fi
 
-          ASSET_NAME="${SANITIZED_REPO}-release-v1.1.${GITHUB_RUN_NUMBER}.apk"
+          ASSET_NAME="${SANITIZED_REPO}-release-v1.2.${GITHUB_RUN_NUMBER}.apk"
           RELEASE_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/apk-release-XXXXXX")"
           ASSET_PATH="${RELEASE_DIR}/${ASSET_NAME}"
 
@@ -289,8 +289,8 @@ jobs:
             exit 1
           fi
 
-          RELEASE_TAG="phoenix-v1.1.${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
-          RELEASE_TITLE="Phoenix v1.1.${GITHUB_RUN_NUMBER} (Release)"
+          RELEASE_TAG="phoenix-v1.2.${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
+          RELEASE_TITLE="Phoenix v1.2.${GITHUB_RUN_NUMBER} (Release)"
 
           {
             echo "release_tag=${RELEASE_TAG}"
@@ -300,7 +300,7 @@ jobs:
           RELEASE_NOTES="$(cat <<EOF
           Official **Phoenix** Android Release APK (\`com.golpesar.phoenix\`) built automatically by GitHub Actions.
 
-          - **Version:** 1.1.${GITHUB_RUN_NUMBER} (versionCode $((100 + GITHUB_RUN_NUMBER)))
+          - **Version:** 1.2.${GITHUB_RUN_NUMBER} (versionCode $((200 + GITHUB_RUN_NUMBER)))
           - **Build Type:** Official Release (\`isDebuggable = false\`, R8 optimized, \`apksigner\` verified)
           - **Signing Mode:** \`${SIGNING_MODE}\`
           - **Commit SHA:** ${GITHUB_SHA}
