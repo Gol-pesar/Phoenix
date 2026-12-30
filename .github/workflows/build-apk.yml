@@ -1,4 +1,4 @@
-name: Build APK and Publish Release
+name: Build Release APK and Publish
 
 on:
   push:
@@ -10,7 +10,7 @@ permissions:
   contents: write
 
 jobs:
-  build-apk:
+  build-release-apk:
     runs-on: ubuntu-latest
 
     steps:
@@ -48,14 +48,8 @@ jobs:
             MAJOR_VERSION="$(printf '%s' "$RAW_VERSION" | cut -d. -f1)"
           fi
 
-          if ! [[ "$MAJOR_VERSION" =~ ^[0-9]+$ ]]; then
-            echo "::error::Unable to parse active Java major version from '$RAW_VERSION'."
-            exit 1
-          fi
-
-          echo "Detected Java major version: $MAJOR_VERSION"
-          if [ "$MAJOR_VERSION" -lt 17 ]; then
-            echo "::error::Java 17 or newer is required, but detected Java $MAJOR_VERSION."
+          if ! [[ "$MAJOR_VERSION" =~ ^[0-9]+$ ]] || [ "$MAJOR_VERSION" -lt 17 ]; then
+            echo "::error::Java 17 or newer is required, but detected Java ${MAJOR_VERSION:-unknown}."
             exit 1
           fi
 
@@ -64,73 +58,118 @@ jobs:
         with:
           gradle-version: 9.3.1
 
-      - name: Prepare consistent signing keystore
+      - name: Restore CI fallback release keystore cache (used only if GitHub Secrets are not yet set)
+        id: cache_keystore
+        uses: actions/cache@v4
+        with:
+          path: .phoenix-release-keystore
+          key: phoenix-release-keystore-v1
+
+      - name: Prepare official Release signing keystore
         id: signing
         shell: bash
         env:
           RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
         run: |
           set -euo pipefail
 
-          # Priority 1: Persistent Release Keystore from GitHub Secrets (best for Google Play Protect & seamless updates)
-          if [ -n "${RELEASE_KEYSTORE_BASE64:-}" ] && [ -n "${STORE_PASSWORD:-}" ] && [ -n "${KEY_PASSWORD:-}" ]; then
-            echo "Using persistent release keystore from GitHub Secrets (assembleRelease)..."
-            printf '%s' "$RELEASE_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > ./my-upload-key.jks
-            if [ ! -s ./my-upload-key.jks ]; then
-              echo "::error::Decoded release keystore is empty."
+          TARGET_KEYSTORE="${GITHUB_WORKSPACE}/my-upload-key.jks"
+
+          # Priority 1: Permanent Official Release Keystore from GitHub Repository Secrets
+          if [ -n "${RELEASE_KEYSTORE_BASE64:-}" ] && [ -n "${STORE_PASSWORD:-}" ]; then
+            EFFECTIVE_KEY_PASSWORD="${KEY_PASSWORD:-$STORE_PASSWORD}"
+            echo "::add-mask::${STORE_PASSWORD}"
+            echo "::add-mask::${EFFECTIVE_KEY_PASSWORD}"
+            echo "Using official permanent Release keystore from GitHub Secrets..."
+
+            printf '%s' "$RELEASE_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$TARGET_KEYSTORE"
+            if [ ! -s "$TARGET_KEYSTORE" ]; then
+              echo "::error::Decoded RELEASE_KEYSTORE_BASE64 is empty."
               exit 1
             fi
+
+            # Normalize keystore alias to 'upload' (required by app/build.gradle.kts release signingConfig)
+            # so any user-generated alias (e.g. mykey, release, phoenix) works automatically.
+            if ! "${JAVA_HOME}/bin/keytool" -list -keystore "$TARGET_KEYSTORE" -storepass "$STORE_PASSWORD" -alias upload >/dev/null 2>&1; then
+              DETECTED_ALIAS="${KEY_ALIAS:-}"
+              if [ -z "$DETECTED_ALIAS" ]; then
+                DETECTED_ALIAS="$("${JAVA_HOME}/bin/keytool" -list -keystore "$TARGET_KEYSTORE" -storepass "$STORE_PASSWORD" 2>/dev/null \
+                  | awk -F',' '/PrivateKeyEntry|KeyEntry/ {print $1; exit}' | tr -d '[:space:]')"
+              fi
+              if [ -z "$DETECTED_ALIAS" ]; then
+                echo "::error::Could not detect a PrivateKeyEntry alias inside RELEASE_KEYSTORE_BASE64."
+                exit 1
+              fi
+              echo "Adapting keystore alias '${DETECTED_ALIAS}' -> 'upload' for Gradle release signing..."
+              "${JAVA_HOME}/bin/keytool" -changealias \
+                -keystore "$TARGET_KEYSTORE" \
+                -storepass "$STORE_PASSWORD" \
+                -alias "$DETECTED_ALIAS" \
+                -destalias upload \
+                -keypass "$EFFECTIVE_KEY_PASSWORD" >/dev/null
+            fi
+
+            {
+              echo "KEYSTORE_PATH=${TARGET_KEYSTORE}"
+              echo "STORE_PASSWORD=${STORE_PASSWORD}"
+              echo "KEY_PASSWORD=${EFFECTIVE_KEY_PASSWORD}"
+            } >> "$GITHUB_ENV"
+
             {
               echo "build_variant=release"
               echo "gradle_task=:app:assembleRelease"
               echo "expected_apk=app/build/outputs/apk/release/app-release.apk"
-              echo "signing_mode=release-secret"
+              echo "signing_mode=official-release-secret"
             } >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          # Priority 2: Persistent Debug Keystore from GitHub Secret or committed debug.keystore.base64
-          # Unifies APK signature across AI Studio & all GitHub Actions builds so upgrades never require uninstalling.
-          KEYSTORE_PATH="./debug.keystore"
-          if [ -n "${DEBUG_KEYSTORE_BASE64:-}" ]; then
-            echo "Using persistent debug keystore from DEBUG_KEYSTORE_BASE64 secret..."
-            printf '%s' "$DEBUG_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$KEYSTORE_PATH"
-            SIGNING_MODE="debug-secret"
-          elif [ -f "./debug.keystore.base64" ] && [ -s "./debug.keystore.base64" ]; then
-            echo "Using unified project debug.keystore.base64 (consistent signature across all builds)..."
-            tr -d '[:space:]' < ./debug.keystore.base64 | base64 --decode > "$KEYSTORE_PATH"
-            SIGNING_MODE="project-debug-keystore"
-          elif [ -f "$KEYSTORE_PATH" ] && [ -s "$KEYSTORE_PATH" ]; then
-            echo "Using existing debug.keystore."
-            SIGNING_MODE="existing-debug-keystore"
+          # Priority 2: Cached Non-Debug RSA-2048 Release Keystore (prevents ever falling back to debug builds)
+          CACHE_DIR="${GITHUB_WORKSPACE}/.phoenix-release-keystore"
+          CACHE_JKS="${CACHE_DIR}/my-upload-key.jks"
+          CACHE_PASS_FILE="${CACHE_DIR}/.storepass"
+          mkdir -p "$CACHE_DIR"
+
+          if [ -s "$CACHE_JKS" ] && [ -s "$CACHE_PASS_FILE" ]; then
+            echo "Using cached CI Release keystore (add RELEASE_KEYSTORE_BASE64 + STORE_PASSWORD + KEY_PASSWORD Secrets for permanent Play Store signing)..."
+            CI_PASS="$(cat "$CACHE_PASS_FILE")"
+            SIGNING_MODE="cached-release-keystore"
           else
-            echo "::warning::No persistent keystore found; generating fallback debug keystore (add RELEASE_KEYSTORE_BASE64 or commit debug.keystore.base64 for consistent signatures)."
+            echo "::warning::GitHub Secrets RELEASE_KEYSTORE_BASE64 / STORE_PASSWORD not set yet. Generating a non-debug RSA-2048 Release keystore in private Actions cache."
+            CI_PASS="$(openssl rand -base64 24 | tr -dc 'A-Za-z0-9' | head -c 24)"
             "${JAVA_HOME}/bin/keytool" -genkeypair \
               -v \
-              -keystore "$KEYSTORE_PATH" \
-              -storepass android \
-              -alias androiddebugkey \
-              -keypass android \
-              -dname "CN=Phoenix,O=Golpesar,C=US" \
+              -keystore "$CACHE_JKS" \
+              -storetype PKCS12 \
+              -storepass "$CI_PASS" \
+              -alias upload \
+              -keypass "$CI_PASS" \
+              -dname "CN=Phoenix Release,OU=Mobile,O=Golpesar,C=US" \
               -keyalg RSA \
               -keysize 2048 \
               -validity 10000 \
               -noprompt >/dev/null 2>&1
-            SIGNING_MODE="fallback-ephemeral"
+            printf '%s' "$CI_PASS" > "$CACHE_PASS_FILE"
+            chmod 600 "$CACHE_JKS" "$CACHE_PASS_FILE"
+            SIGNING_MODE="generated-release-keystore"
           fi
 
-          if [ ! -f "$KEYSTORE_PATH" ] || [ ! -s "$KEYSTORE_PATH" ]; then
-            echo "::error::Prepared keystore is missing or empty."
-            exit 1
-          fi
+          echo "::add-mask::${CI_PASS}"
+          cp "$CACHE_JKS" "$TARGET_KEYSTORE"
 
           {
-            echo "build_variant=debug"
-            echo "gradle_task=:app:assembleDebug"
-            echo "expected_apk=app/build/outputs/apk/debug/app-debug.apk"
+            echo "KEYSTORE_PATH=${TARGET_KEYSTORE}"
+            echo "STORE_PASSWORD=${CI_PASS}"
+            echo "KEY_PASSWORD=${CI_PASS}"
+          } >> "$GITHUB_ENV"
+
+          {
+            echo "build_variant=release"
+            echo "gradle_task=:app:assembleRelease"
+            echo "expected_apk=app/build/outputs/apk/release/app-release.apk"
             echo "signing_mode=${SIGNING_MODE}"
           } >> "$GITHUB_OUTPUT"
 
@@ -151,58 +190,61 @@ jobs:
             echo "Injected bundled embedded_server_entries from secret."
           fi
 
-      - name: Build APK
+      - name: Build Official Release APK
         shell: bash
         env:
-          KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
-          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
           GRADLE_TASK: ${{ steps.signing.outputs.gradle_task }}
           APP_ABI_FILTER: arm64-v8a
         run: |
           set -euo pipefail
           export APP_VERSION_CODE=$((100 + GITHUB_RUN_NUMBER))
-          export APP_VERSION_NAME="1.0.${GITHUB_RUN_NUMBER}"
+          export APP_VERSION_NAME="1.1.${GITHUB_RUN_NUMBER}"
           echo "Building ${GRADLE_TASK} (ABI=${APP_ABI_FILTER}) | versionCode=${APP_VERSION_CODE} | versionName=${APP_VERSION_NAME}"
           gradle "$GRADLE_TASK" --stacktrace --no-daemon
 
-      - name: Verify APK
+      - name: Verify Release APK & Signature (apksigner)
         shell: bash
         env:
           EXPECTED_APK: ${{ steps.signing.outputs.expected_apk }}
         run: |
           set -euo pipefail
-          APK_SEARCH_DIR="app/build/outputs/apk"
-
-          if [ ! -e "$EXPECTED_APK" ]; then
-            echo "::error::Expected APK not found at: ${EXPECTED_APK}"
-            if [ -d "$APK_SEARCH_DIR" ]; then
-              find "$APK_SEARCH_DIR" -type f -name '*.apk' -print || true
-            fi
-            exit 1
-          fi
-
           if [ ! -f "$EXPECTED_APK" ] || [ ! -s "$EXPECTED_APK" ]; then
-            echo "::error::${EXPECTED_APK} is missing or empty."
+            echo "::error::Expected Release APK not found or empty: ${EXPECTED_APK}"
+            find app/build/outputs/apk -type f -name '*.apk' -print 2>/dev/null || true
             exit 1
           fi
 
           APK_SIZE="$(wc -c < "$EXPECTED_APK" | tr -d '[:space:]')"
-          echo "Verified APK: ${EXPECTED_APK} (${APK_SIZE} bytes)"
+          echo "Verified Release APK: ${EXPECTED_APK} (${APK_SIZE} bytes)"
 
-      - name: Upload APK artifact
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          APKSIGNER="$(find "$SDK_ROOT/build-tools" -maxdepth 2 -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "$APKSIGNER" ] && [ -x "$APKSIGNER" ]; then
+            echo "Running apksigner verify --verbose --print-certs..."
+            "$APKSIGNER" verify --verbose --print-certs "$EXPECTED_APK"
+          else
+            echo "::warning::apksigner binary not found under $SDK_ROOT/build-tools; falling back to jarsigner verify."
+            "${JAVA_HOME}/bin/jarsigner" -verify -verbose -certs "$EXPECTED_APK" >/dev/null
+          fi
+
+      - name: Clean temporary root keystore before packaging
+        if: always()
+        shell: bash
+        run: |
+          rm -f "${GITHUB_WORKSPACE}/my-upload-key.jks"
+
+      - name: Upload Release APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: phoenix-${{ steps.signing.outputs.build_variant }}-apk
+          name: phoenix-release-apk
           path: ${{ steps.signing.outputs.expected_apk }}
           if-no-files-found: error
 
-      - name: Prepare APK release asset
+      - name: Prepare Release APK asset
         id: prepare_asset
         shell: bash
         env:
           EXPECTED_APK: ${{ steps.signing.outputs.expected_apk }}
-          BUILD_VARIANT: ${{ steps.signing.outputs.build_variant }}
         run: |
           set -euo pipefail
 
@@ -212,14 +254,14 @@ jobs:
             SANITIZED_REPO="phoenix"
           fi
 
-          ASSET_NAME="${SANITIZED_REPO}-${BUILD_VARIANT}-v1.0.${GITHUB_RUN_NUMBER}.apk"
+          ASSET_NAME="${SANITIZED_REPO}-release-v1.1.${GITHUB_RUN_NUMBER}.apk"
           RELEASE_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/apk-release-XXXXXX")"
           ASSET_PATH="${RELEASE_DIR}/${ASSET_NAME}"
 
           cp "$EXPECTED_APK" "$ASSET_PATH"
 
           if [ ! -f "$ASSET_PATH" ] || [ ! -s "$ASSET_PATH" ] || [[ "$ASSET_PATH" != *.apk ]]; then
-            echo "::error::Prepared APK release asset validation failed."
+            echo "::error::Prepared Release APK asset validation failed."
             exit 1
           fi
 
@@ -228,9 +270,9 @@ jobs:
             echo "asset_name=${ASSET_NAME}"
           } >> "$GITHUB_OUTPUT"
 
-          echo "Prepared APK release asset: ${ASSET_NAME}"
+          echo "Prepared Release APK asset: ${ASSET_NAME}"
 
-      - name: Publish APK to GitHub Releases
+      - name: Publish Release APK to GitHub Releases
         id: publish_release
         continue-on-error: true
         shell: bash
@@ -238,7 +280,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           ASSET_PATH: ${{ steps.prepare_asset.outputs.asset_path }}
           ASSET_NAME: ${{ steps.prepare_asset.outputs.asset_name }}
-          BUILD_VARIANT: ${{ steps.signing.outputs.build_variant }}
           SIGNING_MODE: ${{ steps.signing.outputs.signing_mode }}
         run: |
           set -euo pipefail
@@ -248,8 +289,8 @@ jobs:
             exit 1
           fi
 
-          RELEASE_TAG="phoenix-${BUILD_VARIANT}-v1.0.${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
-          RELEASE_TITLE="Phoenix v1.0.${GITHUB_RUN_NUMBER} (${BUILD_VARIANT})"
+          RELEASE_TAG="phoenix-v1.1.${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
+          RELEASE_TITLE="Phoenix v1.1.${GITHUB_RUN_NUMBER} (Release)"
 
           {
             echo "release_tag=${RELEASE_TAG}"
@@ -257,14 +298,14 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
           RELEASE_NOTES="$(cat <<EOF
-          Phoenix Android APK (\`com.golpesar.phoenix\`) built automatically by GitHub Actions.
+          Official **Phoenix** Android Release APK (\`com.golpesar.phoenix\`) built automatically by GitHub Actions.
 
-          - **Version:** 1.0.${GITHUB_RUN_NUMBER} (versionCode $((100 + GITHUB_RUN_NUMBER)))
-          - **Variant:** ${BUILD_VARIANT}
-          - **Signing Mode:** ${SIGNING_MODE} (consistent signature for in-place upgrades)
+          - **Version:** 1.1.${GITHUB_RUN_NUMBER} (versionCode $((100 + GITHUB_RUN_NUMBER)))
+          - **Build Type:** Official Release (\`isDebuggable = false\`, R8 optimized, \`apksigner\` verified)
+          - **Signing Mode:** \`${SIGNING_MODE}\`
           - **Commit SHA:** ${GITHUB_SHA}
 
-          > **Google Play Protect Tip:** For the cleanest install experience with minimal Play Protect warnings, add \`RELEASE_KEYSTORE_BASE64\`, \`STORE_PASSWORD\`, and \`KEY_PASSWORD\` to GitHub Repository Secrets so CI builds a non-debuggable signed Release APK.
+          > **Permanent Play-Ready Signing:** Add \`RELEASE_KEYSTORE_BASE64\`, \`STORE_PASSWORD\`, and \`KEY_PASSWORD\` (optional: \`KEY_ALIAS\`) in **GitHub Repository Settings → Secrets and variables → Actions** so every release forever uses your own permanent upload certificate.
           EOF
           )"
 
@@ -274,7 +315,7 @@ jobs:
             --notes "$RELEASE_NOTES" \
             --latest
 
-      - name: Report APK download result
+      - name: Report Release build summary
         if: always() && steps.publish_release.outcome != 'skipped'
         shell: bash
         env:
@@ -283,7 +324,6 @@ jobs:
           RELEASE_TAG: ${{ steps.publish_release.outputs.release_tag }}
           RELEASE_TITLE: ${{ steps.publish_release.outputs.release_title }}
           ASSET_NAME: ${{ steps.prepare_asset.outputs.asset_name }}
-          BUILD_VARIANT: ${{ steps.signing.outputs.build_variant }}
           SIGNING_MODE: ${{ steps.signing.outputs.signing_mode }}
         run: |
           set -euo pipefail
@@ -292,19 +332,20 @@ jobs:
             RELEASE_URL="$(gh release view "$RELEASE_TAG" --json url --jq '.url')"
             echo "Release URL: ${RELEASE_URL}"
             {
-              echo "## Phoenix APK Build & GitHub Release Summary"
+              echo "## Phoenix Official Release APK Summary"
               echo ""
               echo "- **Package ID:** \`com.golpesar.phoenix\`"
               echo "- **Release Title:** ${RELEASE_TITLE}"
+              echo "- **Build Type:** Official Release (\`isDebuggable = false\`, R8 minified)"
               echo "- **Signing Mode:** \`${SIGNING_MODE}\`"
               echo "- **APK Asset Filename:** \`${ASSET_NAME}\`"
               echo "- **GitHub Release Page:** ${RELEASE_URL}"
             } >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "::warning::GitHub Release publishing failed, but the APK artifact is available."
+            echo "::warning::GitHub Release publishing failed, but the Release APK artifact is available."
             {
-              echo "## Phoenix APK Build Summary"
+              echo "## Phoenix Official Release APK Summary"
               echo ""
-              echo "- **Backup Artifact:** \`phoenix-${BUILD_VARIANT}-apk\`"
+              echo "- **Backup Artifact:** \`phoenix-release-apk\`"
             } >> "$GITHUB_STEP_SUMMARY"
           fi

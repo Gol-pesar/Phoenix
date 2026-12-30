@@ -136,8 +136,8 @@ object PsiphonConfigBuilder {
             root.put("EstablishTunnelTimeoutSeconds", 0)
         }
 
-        // Proxy Ports
-        val socksPort = settings.localSocksPort.takeIf { it in 1024..65535 } ?: 10808
+        // Proxy Ports (default 23080/23081 to avoid colliding with Xray 10808/10809)
+        val socksPort = settings.localSocksPort.takeIf { it in 1024..65535 } ?: 23080
         val httpPort = settings.localHttpPort.takeIf { it in 1024..65535 && it != socksPort } ?: (socksPort + 1)
         root.put("LocalSocksProxyPort", socksPort)
         root.put("LocalHttpProxyPort", httpPort)

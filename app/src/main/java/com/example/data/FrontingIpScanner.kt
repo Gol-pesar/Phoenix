@@ -43,12 +43,21 @@ object FrontingIpScanner {
         val validCidrs = cidrs.mapNotNull { parseCidr(it) }
         if (validCidrs.isEmpty()) return emptyList()
 
-        val perCidrBudget = (maxTargets / validCidrs.size).coerceAtLeast(1)
+        val selectedCidrs = if (validCidrs.size > maxTargets) {
+            val stride = validCidrs.size.toDouble() / maxTargets.toDouble()
+            (0 until maxTargets).map { idx ->
+                validCidrs[(idx * stride).toInt().coerceIn(0, validCidrs.lastIndex)]
+            }
+        } else {
+            validCidrs
+        }
+
+        val perCidrBudget = (maxTargets / selectedCidrs.size).coerceAtLeast(1)
         val result = LinkedHashMap<String, String>()
         val hostOctets = intArrayOf(1, 10)
         var octetFlip = 0
 
-        for ((rawCidr, baseIp, prefix) in validCidrs) {
+        for ((rawCidr, baseIp, prefix) in selectedCidrs) {
             val subnet24Count = if (prefix >= 24) 1L else (1L shl (24 - prefix))
             val takeCount = subnet24Count.coerceAtMost(perCidrBudget.toLong()).toInt().coerceAtLeast(1)
             val step = (subnet24Count / takeCount).coerceAtLeast(1L)

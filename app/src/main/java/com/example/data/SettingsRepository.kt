@@ -41,6 +41,7 @@ class SettingsRepository(private val context: Context) {
         val LAN_PROXY_ENABLED = booleanPreferencesKey("lan_proxy_enabled")
         val LOCAL_SOCKS_PORT = intPreferencesKey("local_socks_port")
         val LOCAL_HTTP_PORT = intPreferencesKey("local_http_port")
+        val PORTS_CUSTOMIZED_V2 = booleanPreferencesKey("ports_customized_v2")
         val UPSTREAM_PROXY_ENABLED = booleanPreferencesKey("upstream_proxy_enabled")
         val UPSTREAM_PROTOCOL = stringPreferencesKey("upstream_protocol")
         val UPSTREAM_HOST = stringPreferencesKey("upstream_host")
@@ -79,8 +80,18 @@ class SettingsRepository(private val context: Context) {
             selectedPackages = prefs[Keys.SELECTED_PACKAGES] ?: emptySet(),
             manualPackages = prefs[Keys.MANUAL_PACKAGES] ?: emptySet(),
             lanProxyEnabled = prefs[Keys.LAN_PROXY_ENABLED] ?: false,
-            localSocksPort = prefs[Keys.LOCAL_SOCKS_PORT] ?: 10808,
-            localHttpPort = prefs[Keys.LOCAL_HTTP_PORT] ?: 10809,
+            localSocksPort = if (prefs[Keys.PORTS_CUSTOMIZED_V2] == true) {
+                prefs[Keys.LOCAL_SOCKS_PORT] ?: 23080
+            } else {
+                val saved = prefs[Keys.LOCAL_SOCKS_PORT]
+                if (saved == null || saved == 10808) 23080 else saved
+            },
+            localHttpPort = if (prefs[Keys.PORTS_CUSTOMIZED_V2] == true) {
+                prefs[Keys.LOCAL_HTTP_PORT] ?: 23081
+            } else {
+                val saved = prefs[Keys.LOCAL_HTTP_PORT]
+                if (saved == null || saved == 10809) 23081 else saved
+            },
             upstreamProxyEnabled = prefs[Keys.UPSTREAM_PROXY_ENABLED] ?: false,
             upstreamProtocol = UpstreamProxyProtocol.fromName(prefs[Keys.UPSTREAM_PROTOCOL] ?: UpstreamProxyProtocol.HTTP.name),
             upstreamHost = prefs[Keys.UPSTREAM_HOST] ?: "",
@@ -172,6 +183,7 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.LAN_PROXY_ENABLED] = enabled
             prefs[Keys.LOCAL_SOCKS_PORT] = socksPort.coerceIn(1024, 65535)
             prefs[Keys.LOCAL_HTTP_PORT] = httpPort.coerceIn(1024, 65535)
+            prefs[Keys.PORTS_CUSTOMIZED_V2] = true
         }
     }
 

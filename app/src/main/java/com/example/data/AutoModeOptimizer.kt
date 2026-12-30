@@ -1,5 +1,6 @@
 package com.example.data
 
+import com.example.model.AkamaiIpRanges
 import com.example.model.FrontingCdnProvider
 import com.example.model.PhoenixSettings
 import com.example.model.ScannedIpResult
@@ -28,16 +29,17 @@ data class AutoModeStrategy(
 
 /**
  * High-concurrency multi-threaded Auto Mode discovery engine designed for beginners.
- * Silently probes multiple CDN providers, clean Anycast IPs, and direct/protocol paths
- * in parallel using a wide thread pool, then synthesizes a ranked fallback chain of
- * optimal Psiphon tunnel configurations.
+ * Prioritizes Akamai clean IPs strictly from the custom Akamai CIDR list first;
+ * falls back seamlessly to other CDNs and native adaptive Psiphon protocols if needed.
  */
 object AutoModeOptimizer {
 
     private const val MAX_CONCURRENT_THREADS = 32
-    private const val PER_CDN_CANDIDATES = 10
+    private const val AKAMAI_CANDIDATES = 32
+    private const val FALLBACK_PER_CDN_CANDIDATES = 8
     private const val PROBE_TIMEOUT_MS = 1_750
-    private const val OVERALL_SWEEP_BUDGET_MS = 4_200L
+    private const val AKAMAI_SWEEP_BUDGET_MS = 2_800L
+    private const val FALLBACK_SWEEP_BUDGET_MS = 3_200L
 
     private data class DirectProbeResult(
         val reachable: Boolean,
@@ -63,9 +65,57 @@ object AutoModeOptimizer {
         val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
         val semaphore = Semaphore(MAX_CONCURRENT_THREADS)
 
-        // Probe matrix: all 5 CDN fronting pools + Fastly Empty SNI + direct connectivity probe
-        val probeMatrix = listOf(
-            Triple(FrontingCdnProvider.AKAMAI, FrontingCdnProvider.AKAMAI.defaultSni, false),
+        // Phase 1 (Top Priority): High-concurrency sweep exclusively across user's Akamai IP ranges
+        val akamaiCidrsShuffled = (AkamaiIpRanges.PRIORITY_CIDRS + AkamaiIpRanges.ALL_CIDRS.shuffled())
+            .distinct()
+        val akamaiSamples = FrontingIpScanner.sampleIpsPer24(
+            cidrs = akamaiCidrsShuffled,
+            maxTargets = AKAMAI_CANDIDATES,
+        )
+        val akamaiConfig = FrontingScanConfig(
+            provider = FrontingCdnProvider.AKAMAI,
+            cidrs = akamaiCidrsShuffled,
+            sniDomain = FrontingCdnProvider.AKAMAI.defaultSni,
+            emptySni = false,
+            meekFrontingHost = "",
+            maxTargets = AKAMAI_CANDIDATES,
+            timeoutMs = PROBE_TIMEOUT_MS,
+            concurrency = MAX_CONCURRENT_THREADS,
+        )
+
+        val akamaiHits = mutableListOf<ScannedIpResult>()
+        withTimeoutOrNull(AKAMAI_SWEEP_BUDGET_MS) {
+            coroutineScope {
+                val results = akamaiSamples.map { (ip, cidr) ->
+                    async(ioPool) {
+                        semaphore.withPermit {
+                            coroutineContext.ensureActive()
+                            FrontingIpScanner.probeFrontingIp(
+                                ip = ip,
+                                cidr = cidr,
+                                config = akamaiConfig,
+                                sslFactory = sslFactory,
+                            )
+                        }
+                    }
+                }.awaitAll().filterNotNull()
+                akamaiHits.addAll(
+                    results.sortedWith(
+                        compareByDescending<ScannedIpResult> { it.isClusterMatch }
+                            .thenBy { it.latencyMs },
+                    ),
+                )
+            }
+        }
+
+        // If Akamai returned clean reachable IPs, prioritize Akamai immediately as Strategy #1!
+        if (akamaiHits.isNotEmpty()) {
+            return buildAkamaiPriorityStrategies(baseSettings, akamaiHits)
+        }
+
+        // Phase 2 (Fallback only if Akamai yielded zero reachable IPs):
+        // Probe remaining CDN providers + direct network health in parallel.
+        val fallbackMatrix = listOf(
             Triple(FrontingCdnProvider.FASTLY, FrontingCdnProvider.FASTLY.defaultSni, false),
             Triple(FrontingCdnProvider.FASTLY, "", true),
             Triple(FrontingCdnProvider.AZURE, FrontingCdnProvider.AZURE.defaultSni, false),
@@ -76,16 +126,16 @@ object AutoModeOptimizer {
         var directProbe = DirectProbeResult(reachable = false, latencyMs = Long.MAX_VALUE)
         val cdnGroups = mutableListOf<CdnProbeGroup>()
 
-        withTimeoutOrNull(OVERALL_SWEEP_BUDGET_MS) {
+        withTimeoutOrNull(FALLBACK_SWEEP_BUDGET_MS) {
             coroutineScope {
                 val directDeferred = async(ioPool) {
                     probeDirectNetworkHealth(sslFactory)
                 }
 
-                val cdnDeferreds = probeMatrix.map { (provider, sni, emptySni) ->
+                val cdnDeferreds = fallbackMatrix.map { (provider, sni, emptySni) ->
                     val samples = FrontingIpScanner.sampleIpsPer24(
                         cidrs = provider.priorityCidrs,
-                        maxTargets = PER_CDN_CANDIDATES,
+                        maxTargets = FALLBACK_PER_CDN_CANDIDATES,
                     )
                     val scanConfig = FrontingScanConfig(
                         provider = provider,
@@ -93,7 +143,7 @@ object AutoModeOptimizer {
                         sniDomain = sni,
                         emptySni = emptySni,
                         meekFrontingHost = "",
-                        maxTargets = PER_CDN_CANDIDATES,
+                        maxTargets = FALLBACK_PER_CDN_CANDIDATES,
                         timeoutMs = PROBE_TIMEOUT_MS,
                         concurrency = MAX_CONCURRENT_THREADS,
                     )
@@ -130,28 +180,87 @@ object AutoModeOptimizer {
             }
         }
 
-        return buildRankedStrategies(
+        return buildFallbackStrategies(
             baseSettings = baseSettings,
             directProbe = directProbe,
             cdnGroups = cdnGroups,
         )
     }
 
-    private fun buildRankedStrategies(
+    private fun buildAkamaiPriorityStrategies(
+        baseSettings: PhoenixSettings,
+        akamaiHits: List<ScannedIpResult>,
+    ): List<AutoModeStrategy> {
+        val clusterHits = akamaiHits.filter { it.isClusterMatch }
+        val rankedPool = if (clusterHits.isNotEmpty()) clusterHits else akamaiHits
+        val topIps = rankedPool.take(4).map { it.ip }
+        val bestMs = rankedPool.first().latencyMs
+        val poolCount = topIps.size.coerceIn(2, 4)
+
+        val akamaiPrimary = AutoModeStrategy(
+            name = "Akamai Priority ${topIps.size}x IP",
+            scoreMs = bestMs,
+            settings = baseSettings.copy(
+                domainFrontingEnabled = true,
+                ipFrontingEnabled = true,
+                multiConnectionEnabled = topIps.size >= 2,
+                multiConnectionCount = poolCount,
+                frontingCdnProvider = FrontingCdnProvider.AKAMAI,
+                frontingSniDomain = FrontingCdnProvider.AKAMAI.defaultSni,
+                frontingEmptySni = false,
+                frontingCleanIp = topIps.joinToString("\n"),
+                tunnelProtocolPreset = TunnelProtocolPreset.FRONTED_MEEK,
+                tlsProfilePreset = TlsProfilePreset.RANDOMIZED,
+                networkLatencyMultiplier = 1.5f,
+                disableTimeouts = false,
+            ),
+        )
+
+        val nativeBackup = AutoModeStrategy(
+            name = "Smart Native Multi-Protocol",
+            scoreMs = bestMs + 300L,
+            settings = baseSettings.copy(
+                domainFrontingEnabled = false,
+                ipFrontingEnabled = false,
+                multiConnectionEnabled = true,
+                multiConnectionCount = 3,
+                tunnelProtocolPreset = TunnelProtocolPreset.AUTO,
+                tlsProfilePreset = TlsProfilePreset.RANDOMIZED,
+                networkLatencyMultiplier = 1.8f,
+                disableTimeouts = false,
+            ),
+        )
+
+        val resilientBackup = AutoModeStrategy(
+            name = "Smart Resilient Adaptive",
+            scoreMs = 2_500L,
+            settings = baseSettings.copy(
+                domainFrontingEnabled = false,
+                ipFrontingEnabled = false,
+                multiConnectionEnabled = false,
+                tunnelProtocolPreset = TunnelProtocolPreset.AUTO,
+                tlsProfilePreset = TlsProfilePreset.RANDOMIZED,
+                networkLatencyMultiplier = 2.5f,
+                disableTimeouts = true,
+            ),
+        )
+
+        return listOf(akamaiPrimary, nativeBackup, resilientBackup)
+    }
+
+    private fun buildFallbackStrategies(
         baseSettings: PhoenixSettings,
         directProbe: DirectProbeResult,
         cdnGroups: List<CdnProbeGroup>,
     ): List<AutoModeStrategy> {
         val strategies = mutableListOf<AutoModeStrategy>()
 
-        // Rank CDN groups by cluster match quality and lowest latency
         val rankedCdns = cdnGroups.sortedWith(
             compareByDescending<CdnProbeGroup> { it.clusterHits.size >= 2 }
                 .thenByDescending { it.clusterHits.isNotEmpty() }
                 .thenBy { it.bestLatencyMs },
         )
 
-        // Native Psiphon Auto (multi-protocol OSSH + QUIC + MEEK + INPROXY) with parallel tunnel pool
         val nativeFastStrategy = AutoModeStrategy(
             name = "Smart Native Multi-Protocol",
             scoreMs = if (directProbe.reachable) directProbe.latencyMs else 1_200L,
@@ -167,7 +276,6 @@ object AutoModeOptimizer {
             ),
         )
 
-        // Build top CDN fronting strategies (using up to 4 fastest discovered clean IPs simultaneously)
         val cdnStrategies = rankedCdns.take(2).mapIndexed { idx, group ->
             val topIps = (if (group.clusterHits.isNotEmpty()) group.clusterHits else group.hits)
                 .take(4)
@@ -193,10 +301,6 @@ object AutoModeOptimizer {
             )
         }
 
-        // Decide primary order:
-        // If a fast direct path exists (< 450ms), prefer Smart Native first (handles OSSH/QUIC/MEEK automatically),
-        // then best CDN Fronting; otherwise if network appears restricted/slow, try the best discovered CDN Fronting
-        // first, then Smart Native, then Resilient Deep-Bypass Fallback.
         if (directProbe.reachable && directProbe.latencyMs < 450L) {
             strategies.add(nativeFastStrategy)
             strategies.addAll(cdnStrategies)
@@ -210,7 +314,6 @@ object AutoModeOptimizer {
             }
         }
 
-        // Final resilient censorship-bypass fallback (high latency tolerance + no premature timeouts + all protocols)
         strategies.add(
             AutoModeStrategy(
                 name = "Smart Resilient Adaptive",
