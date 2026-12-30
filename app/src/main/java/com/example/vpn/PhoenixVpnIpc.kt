@@ -26,6 +26,8 @@ object PhoenixVpnIpc {
     const val EXTRA_FRONTING_SUMMARY = "extra_fronting_summary"
     const val EXTRA_ATTEMPT_ID = "extra_attempt_id"
     const val EXTRA_PSIPHON_IN_PSIPHON = "extra_psiphon_in_psiphon"
+    const val EXTRA_MUX_ENABLED = "extra_mux_enabled"
+    const val EXTRA_MUX_CONCURRENCY = "extra_mux_concurrency"
 
     // Telemetry broadcast extras (:vpn process -> UI process)
     const val EXTRA_STATUS = "extra_status"

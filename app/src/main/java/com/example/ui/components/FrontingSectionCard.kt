@@ -91,6 +91,7 @@ fun FrontingSectionCard(
     onTestIpUploadSpeed: (ip: String) -> Unit,
     onTestAllIpUploads: () -> Unit,
     onImportCleanIpsFile: (uri: Uri) -> Unit,
+    onSaveIpScanConcurrency: (Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val strings = LocalAppStrings.current
@@ -118,6 +119,9 @@ fun FrontingSectionCard(
     var meekHost by remember(settings.frontingMeekHost) { mutableStateOf(settings.frontingMeekHost) }
     var cleanIp by remember(settings.frontingCleanIp) { mutableStateOf(settings.frontingCleanIp) }
     var customCidr by remember(settings.frontingCustomCidr) { mutableStateOf(settings.frontingCustomCidr) }
+    var ipScanConcurrency by remember(settings.ipScanConcurrency) {
+        mutableIntStateOf(settings.ipScanConcurrency.coerceIn(20, 500))
+    }
 
     fun persist(
         dom: Boolean = domainEnabled,
@@ -592,6 +596,83 @@ fun FrontingSectionCard(
                                             )
                                         },
                                     )
+                                }
+                            }
+
+                            // Configurable Concurrent IP Scan (20..500, default 200) + strict 1s timeout
+                            Surface(
+                                shape = MaterialTheme.shapes.medium,
+                                color = cs.surfaceContainerHigh,
+                                border = BorderStroke(1.dp, cs.outline.copy(alpha = 0.3f)),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        Text(
+                                            text = String.format(strings.ipScanConcurrencyLabel, ipScanConcurrency),
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = cs.primary,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        Surface(
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = cs.tertiaryContainer,
+                                        ) {
+                                            Text(
+                                                text = "1s",
+                                                fontFamily = MonoFontFamily,
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = 11.sp,
+                                                color = cs.onTertiaryContainer,
+                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                            )
+                                        }
+                                    }
+
+                                    Slider(
+                                        value = ipScanConcurrency.toFloat(),
+                                        onValueChange = { raw ->
+                                            val snapped = ((raw / 10f).roundToInt() * 10).coerceIn(20, 500)
+                                            ipScanConcurrency = snapped
+                                        },
+                                        onValueChangeFinished = {
+                                            onSaveIpScanConcurrency(ipScanConcurrency)
+                                        },
+                                        valueRange = 20f..500f,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("ip_scan_concurrency_slider"),
+                                    )
+
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        listOf(50, 100, 200, 300, 400, 500).forEach { preset ->
+                                            FilterChip(
+                                                selected = ipScanConcurrency == preset,
+                                                onClick = {
+                                                    ipScanConcurrency = preset
+                                                    onSaveIpScanConcurrency(preset)
+                                                },
+                                                label = {
+                                                    Text(
+                                                        text = preset.toString(),
+                                                        fontFamily = MonoFontFamily,
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                    )
+                                                },
+                                                modifier = Modifier.testTag("scan_concurrency_chip_$preset"),
+                                            )
+                                        }
+                                    }
                                 }
                             }
 

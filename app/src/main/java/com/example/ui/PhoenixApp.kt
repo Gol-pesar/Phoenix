@@ -476,6 +476,7 @@ fun PhoenixApp(
                                     onTestRealDelay = { viewModel.testRealDelay() },
                                     onToggleAutoMode = { enabled -> viewModel.setAutoModeEnabled(enabled) },
                                     onTogglePsiphonInPsiphon = { enabled -> viewModel.setPsiphonInPsiphonEnabled(enabled) },
+                                    onToggleMux = { enabled -> viewModel.updateMuxSettings(enabled, settings.muxConcurrency) },
                                     onSelectRegion = { code -> viewModel.setEgressRegion(code) },
                                     onOpenSettingsTab = { navigateToTab(ROUTE_SETTINGS) },
                                     onOpenAppsTab = { navigateToTab(ROUTE_APPS) },
@@ -531,8 +532,14 @@ fun PhoenixApp(
                                             }
                                         }
                                     },
+                                    onSaveIpScanConcurrency = { count ->
+                                        viewModel.setIpScanConcurrency(count)
+                                    },
                                     onSaveTunnelTuning = { proto, tls, latency, disableTimeouts ->
                                         viewModel.updateTunnelTuning(proto, tls, latency, disableTimeouts)
+                                    },
+                                    onSaveMux = { enabled, concurrency ->
+                                        viewModel.updateMuxSettings(enabled, concurrency)
                                     },
                                     onSaveCustomCoreConfig = { json, entries ->
                                         viewModel.updateCustomCoreConfig(json, entries)

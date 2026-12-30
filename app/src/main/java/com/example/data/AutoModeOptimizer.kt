@@ -68,14 +68,13 @@ data class DeviceCapabilityProfile(
  */
 object AutoModeOptimizer {
 
-    private const val AKAMAI_PSIPHON_TEST_HOST = "apams-engual-sprine.psiphon3.com"
     private const val FALLBACK_PER_CDN_CANDIDATES = 48
-    private const val PROBE_TIMEOUT_MS = 650
-    private const val AKAMAI_SWEEP_BUDGET_MS = 1_450L
-    private const val AKAMAI_EARLY_EXIT_MIN_MS = 400L
-    private const val AKAMAI_SNI_FALLBACK_AT_MS = 620L
-    private const val FALLBACK_SWEEP_BUDGET_MS = 1_100L
-    private const val CACHE_VERIFY_TIMEOUT_MS = 480
+    private const val PROBE_TIMEOUT_MS = 1_000
+    private const val AKAMAI_SWEEP_BUDGET_MS = 1_150L
+    private const val AKAMAI_EARLY_EXIT_MIN_MS = 320L
+    private const val AKAMAI_SNI_FALLBACK_AT_MS = 580L
+    private const val FALLBACK_SWEEP_BUDGET_MS = 1_150L
+    private const val CACHE_VERIFY_TIMEOUT_MS = 1_000
     private const val PRESCAN_FRESH_TTL_MS = 90_000L
 
     private data class DirectProbeResult(
@@ -145,7 +144,7 @@ object AutoModeOptimizer {
             val current = freshScoutDispatcherRef
             if (current != null && freshScoutThreadCount >= threads) return current
             val seq = AtomicInteger(0)
-            val size = threads.coerceIn(192, 448)
+            val size = threads.coerceIn(20, 500)
             val exec = ThreadPoolExecutor(
                 size,
                 size,
@@ -170,10 +169,11 @@ object AutoModeOptimizer {
     /**
      * Pre-warms scanner thread pools at app startup so tapping Connect has 0 ms thread startup delay.
      */
-    fun prewarmPools(context: Context) {
+    fun prewarmPools(context: Context, requestedThreads: Int = 200) {
         val profile = detectDeviceProfile(context)
+        val effective = requestedThreads.coerceIn(20, 500).coerceAtMost(profile.probeThreads.coerceAtLeast(200))
         getCacheVerifyDispatcher()
-        getFreshScoutDispatcher(profile.probeThreads)
+        getFreshScoutDispatcher(effective)
     }
 
     fun getFreshPrescanResult(maxAgeMs: Long = PRESCAN_FRESH_TTL_MS): AutoDiscoveryResult? {
@@ -194,7 +194,7 @@ object AutoModeOptimizer {
             }
         }.getOrNull() ?: 4_096
         // Reserve generous FDs for ART, Binder, Compose, Tun2Socks, and Psiphon Go tunnels
-        return (softLimit - 512).coerceIn(192, 448)
+        return (softLimit - 512).coerceIn(200, 500)
     }
 
     fun detectDeviceProfile(context: Context): DeviceCapabilityProfile {
@@ -248,39 +248,41 @@ object AutoModeOptimizer {
 
     /**
      * Dedicated Pool A ("phoenix-cache-verify-*"): verifies all cached clean IPs simultaneously
-     * in <= 480 ms on a pre-warmed isolated pool and returns live IPs sorted by exact ping (ms).
+     * (1s max timeout) and early-exits in ~180–350 ms as soon as enough low-ping IPs respond!
      */
     suspend fun probeCachedIpsFast(
         ips: List<String>,
         provider: FrontingCdnProvider,
         sniDomain: String,
         emptySni: Boolean,
+        context: Context? = null,
     ): List<ScannedIpResult> {
         val distinctIps = ips.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(32)
         if (distinctIps.isEmpty()) return emptyList()
 
         val dispatcher = getCacheVerifyDispatcher()
         val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
+        val directNetwork = context?.let { NetworkUtils.findDirectPhysicalNetwork(it) }
         val effectiveSni = sniDomain.ifBlank { provider.defaultSni }
         val config = FrontingScanConfig(
             provider = provider,
             cidrs = emptyList(),
             sniDomain = effectiveSni,
             emptySni = emptySni,
-            meekFrontingHost = if (provider == FrontingCdnProvider.AKAMAI && effectiveSni.contains("akamai", ignoreCase = true)) {
-                AKAMAI_PSIPHON_TEST_HOST
-            } else {
-                ""
-            },
+            meekFrontingHost = "",
             maxTargets = distinctIps.size,
             timeoutMs = CACHE_VERIFY_TIMEOUT_MS,
             concurrency = distinctIps.size.coerceAtMost(64),
+            directNetwork = directNetwork,
         )
         val liveHits = ConcurrentLinkedQueue<ScannedIpResult>()
+        val completed = AtomicInteger(0)
+        val startMs = System.currentTimeMillis()
+        val fastTarget = distinctIps.size.coerceAtMost(6)
 
-        withTimeoutOrNull(CACHE_VERIFY_TIMEOUT_MS + 140L) {
+        withTimeoutOrNull(CACHE_VERIFY_TIMEOUT_MS.toLong() + 80L) {
             coroutineScope {
-                distinctIps.forEach { ip ->
+                val jobs = distinctIps.map { ip ->
                     launch(dispatcher) {
                         coroutineContext.ensureActive()
                         val hit = FrontingIpScanner.probeFrontingIp(
@@ -292,8 +294,22 @@ object AutoModeOptimizer {
                         if (hit != null) {
                             liveHits.add(hit)
                         }
+                        completed.incrementAndGet()
                     }
                 }
+                val watcher = launch {
+                    while (completed.get() < distinctIps.size) {
+                        delay(30L)
+                        val found = liveHits.size
+                        val elapsed = System.currentTimeMillis() - startMs
+                        if (found >= fastTarget || (elapsed >= 350L && found >= 2)) {
+                            jobs.forEach { it.cancel() }
+                            break
+                        }
+                    }
+                }
+                jobs.forEach { it.join() }
+                watcher.cancel()
             }
         }
 
@@ -316,29 +332,32 @@ object AutoModeOptimizer {
         onScanProgress: ((scanned: Int, total: Int, cleanFound: Int, threads: Int, bestLatencyMs: Long, liveHits: List<ScannedIpResult>) -> Unit)? = null,
     ): AutoDiscoveryResult {
         val profile = detectDeviceProfile(context)
+        val effectiveThreads = baseSettings.ipScanConcurrency.coerceIn(20, 500)
         val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
-        val probeDispatcher = getFreshScoutDispatcher(profile.probeThreads)
+        val directNetwork = NetworkUtils.findDirectPhysicalNetwork(context)
+        val probeDispatcher = getFreshScoutDispatcher(effectiveThreads)
 
-        // Phase 1 (Exclusive Top Priority): Burst across user's 266 Akamai ranges with real Akamai SNI
+        // Phase 1 (Exclusive Top Priority): Single-wave 1-second burst across user's 266 Akamai ranges
         val akamaiCidrsShuffled = (AkamaiIpRanges.PRIORITY_CIDRS.shuffled() + AkamaiIpRanges.ALL_CIDRS.shuffled())
             .distinct()
         val akamaiSamples = FrontingIpScanner.sampleIpsPer24(
             cidrs = akamaiCidrsShuffled,
-            maxTargets = profile.akamaiSampleCount,
+            maxTargets = effectiveThreads,
         )
         val totalTargets = akamaiSamples.size
         val primaryAkamaiConfig = FrontingScanConfig(
             provider = FrontingCdnProvider.AKAMAI,
             cidrs = akamaiCidrsShuffled,
-            sniDomain = FrontingCdnProvider.AKAMAI.defaultSni, // a248.e.akamai.net
+            sniDomain = FrontingCdnProvider.AKAMAI.defaultSni, // www.apple.com
             emptySni = false,
-            meekFrontingHost = AKAMAI_PSIPHON_TEST_HOST,
+            meekFrontingHost = "",
             maxTargets = totalTargets,
             timeoutMs = PROBE_TIMEOUT_MS,
-            concurrency = profile.probeThreads,
+            concurrency = effectiveThreads,
+            directNetwork = directNetwork,
         )
         val altSniAkamaiConfig = primaryAkamaiConfig.copy(
-            sniDomain = "www.apple.com",
+            sniDomain = "www.adobe.com",
             meekFrontingHost = "",
         )
 
@@ -347,9 +366,9 @@ object AutoModeOptimizer {
         val bestLatencyAtomic = AtomicLong(Long.MAX_VALUE)
         val altBurstTriggered = AtomicBoolean(false)
         val sweepStartMs = System.currentTimeMillis()
-        val earlyExitTarget = (profile.maxCleanIpsInPool).coerceIn(18, 28)
+        val earlyExitTarget = 10.coerceAtMost(totalTargets.coerceAtLeast(1))
 
-        onScanProgress?.invoke(0, totalTargets, 0, profile.probeThreads, 0L, emptyList())
+        onScanProgress?.invoke(0, totalTargets, 0, effectiveThreads, 0L, emptyList())
 
         withTimeoutOrNull(AKAMAI_SWEEP_BUDGET_MS) {
             coroutineScope {
@@ -370,10 +389,10 @@ object AutoModeOptimizer {
                     }
                 }
 
-                // Live progress reporter + fast early-exit + automatic SNI fallback if ISP blocks a248.e.akamai.net
+                // Live progress reporter + fast early-exit (320ms+) + automatic SNI fallback if 0 hits by 580ms
                 val watcher = launch {
                     while (completedAkamaiProbes.get() < totalTargets) {
-                        delay(50L)
+                        delay(35L)
                         val done = completedAkamaiProbes.get()
                         val found = liveAkamaiHits.size
                         val best = bestLatencyAtomic.get().let { if (it == Long.MAX_VALUE) 0L else it }
@@ -382,7 +401,7 @@ object AutoModeOptimizer {
                         } else {
                             emptyList()
                         }
-                        onScanProgress?.invoke(done, totalTargets, found, profile.probeThreads, best, snapshot)
+                        onScanProgress?.invoke(done, totalTargets, found, effectiveThreads, best, snapshot)
 
                         val elapsed = System.currentTimeMillis() - sweepStartMs
                         if (elapsed >= AKAMAI_EARLY_EXIT_MIN_MS && found >= earlyExitTarget) {
@@ -390,9 +409,8 @@ object AutoModeOptimizer {
                             break
                         }
 
-                        // If ISP blocks a248.e.akamai.net SNI and 0 hits arrived by 620ms, launch fast alt-SNI wave!
                         if (elapsed >= AKAMAI_SNI_FALLBACK_AT_MS && found == 0 && altBurstTriggered.compareAndSet(false, true)) {
-                            akamaiSamples.take(96).forEach { (ip, cidr) ->
+                            akamaiSamples.take(effectiveThreads.coerceAtMost(96)).forEach { (ip, cidr) ->
                                 launch(probeDispatcher) {
                                     coroutineContext.ensureActive()
                                     val altHit = FrontingIpScanner.probeFrontingIp(
@@ -423,7 +441,7 @@ object AutoModeOptimizer {
             )
         val finalBestMs = akamaiHits.firstOrNull()?.latencyMs ?: 0L
         val finalScanned = completedAkamaiProbes.get().coerceAtMost(totalTargets)
-        onScanProgress?.invoke(finalScanned, totalTargets, akamaiHits.size, profile.probeThreads, finalBestMs, akamaiHits)
+        onScanProgress?.invoke(finalScanned, totalTargets, akamaiHits.size, effectiveThreads, finalBestMs, akamaiHits)
 
         if (akamaiHits.isNotEmpty()) {
             val result = AutoDiscoveryResult(
@@ -472,7 +490,8 @@ object AutoModeOptimizer {
                         meekFrontingHost = "",
                         maxTargets = FALLBACK_PER_CDN_CANDIDATES,
                         timeoutMs = PROBE_TIMEOUT_MS,
-                        concurrency = profile.probeThreads,
+                        concurrency = effectiveThreads,
+                        directNetwork = directNetwork,
                     )
                     val queue = groupHitQueues.getValue(idx)
                     samples.forEach { (ip, cidr) ->
@@ -571,13 +590,9 @@ object AutoModeOptimizer {
         val bestMs = rankedPool.first().latencyMs
         val tunnelPoolCount = selectedIps.size.coerceIn(2, profile.maxParallelTunnels)
 
-        // Strategy 1 (WORLD-RECORD TURBO RACE):
-        // - Both Domain Fronting (native Akamai tenant SNI — zero 421!) & IP Fronting (clean Akamai IPs,
-        //   meekFrontingAddressesRegex cleared) are ACTIVE and placed FIRST in server_entries!
-        // - TunnelProtocolPreset.AUTO lets Psiphon race clean-IP FRONTED-MEEK-OSSH & FRONTED-MEEK-HTTP-OSSH
-        //   simultaneously against TLS-OSSH, UNFRONTED-MEEK, OSSH & INPROXY-WEBRTC across ALL 405 servers!
-        val akamaiTurboRace = AutoModeStrategy(
-            name = "Akamai Turbo Race ${tunnelPoolCount}x (${selectedIps.size} IPs)",
+        // Strategy 1 (Primary Akamai Dual-Front — TCP-first FRONTED-MEEK over verified low-ping Akamai IPs):
+        val akamaiPrimary = AutoModeStrategy(
+            name = "Akamai Dual-Front ${tunnelPoolCount}x (${selectedIps.size} IPs)",
             scoreMs = bestMs,
             discoveredCleanIps = selectedIps.size,
             settings = baseSettings.copy(
@@ -586,46 +601,46 @@ object AutoModeOptimizer {
                 multiConnectionEnabled = true,
                 multiConnectionCount = tunnelPoolCount,
                 frontingCdnProvider = FrontingCdnProvider.AKAMAI,
-                frontingSniDomain = FrontingCdnProvider.AKAMAI.defaultSni, // a248.e.akamai.net -> native Akamai SNI
+                frontingSniDomain = FrontingCdnProvider.AKAMAI.defaultSni, // www.apple.com
                 frontingEmptySni = false,
                 frontingCleanIp = selectedIps.joinToString("\n"),
-                tunnelProtocolPreset = TunnelProtocolPreset.AUTO,
+                tunnelProtocolPreset = TunnelProtocolPreset.FRONTED_MEEK,
                 tlsProfilePreset = TlsProfilePreset.RANDOMIZED,
                 networkLatencyMultiplier = 1.0f,
                 disableTimeouts = false,
             ),
         )
 
-        // Strategy 2 (PURE AKAMAI FRONTED):
-        // If direct/other protocols are heavily censored and slowed Strategy 1, dedicate 100% of Go workers
-        // exclusively to TCP-first FRONTED-MEEK-OSSH + FRONTED-MEEK-HTTP-OSSH over our clean Akamai IPs!
-        val akamaiPureFronted = AutoModeStrategy(
-            name = "Akamai Pure Fronted ${tunnelPoolCount}x (${selectedIps.size} IPs)",
-            scoreMs = bestMs + 40L,
+        val altSniPresets = FrontingCdnProvider.AKAMAI.sniPresets
+            .filter { it != FrontingCdnProvider.AKAMAI.defaultSni }
+        val altSni1 = altSniPresets.getOrNull(0) ?: "www.adobe.com"
+        val altSni2 = altSniPresets.getOrNull(1) ?: "www.microsoft.com"
+
+        // Strategy 2 (Alt Akamai SNI — www.adobe.com):
+        val akamaiAltSni1 = AutoModeStrategy(
+            name = "Akamai Dual-Front ($altSni1) ${tunnelPoolCount}x",
+            scoreMs = bestMs + 50L,
             discoveredCleanIps = selectedIps.size,
-            settings = akamaiTurboRace.settings.copy(
-                tunnelProtocolPreset = TunnelProtocolPreset.FRONTED_MEEK,
-                networkLatencyMultiplier = 1.0f,
-                disableTimeouts = false,
+            settings = akamaiPrimary.settings.copy(
+                frontingSniDomain = altSni1,
+                networkLatencyMultiplier = 1.1f,
             ),
         )
 
-        // Strategy 3 (EMPTY-SNI + FULL ADAPTIVE):
-        // Bypasses strict Akamai SNI DPI via domainless fronting + full protocol fallback (never disables timeouts).
-        val akamaiEmptySniAdaptive = AutoModeStrategy(
-            name = "Akamai Domainless Adaptive ${tunnelPoolCount}x",
+        // Strategy 3 (Alt SNI + Adaptive All-Protocol Fallback):
+        val akamaiAltSni2 = AutoModeStrategy(
+            name = "Akamai Adaptive ($altSni2) ${tunnelPoolCount}x",
             scoreMs = bestMs + 100L,
             discoveredCleanIps = selectedIps.size,
-            settings = akamaiTurboRace.settings.copy(
-                frontingSniDomain = "",
-                frontingEmptySni = true,
+            settings = akamaiPrimary.settings.copy(
+                frontingSniDomain = altSni2,
                 tunnelProtocolPreset = TunnelProtocolPreset.AUTO,
-                networkLatencyMultiplier = 1.2f,
+                networkLatencyMultiplier = 1.3f,
                 disableTimeouts = false,
             ),
         )
 
-        return listOf(akamaiTurboRace, akamaiPureFronted, akamaiEmptySniAdaptive)
+        return listOf(akamaiPrimary, akamaiAltSni1, akamaiAltSni2)
     }
 
     private fun buildFallbackStrategies(

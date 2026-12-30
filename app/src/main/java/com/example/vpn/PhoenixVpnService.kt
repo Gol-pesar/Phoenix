@@ -67,6 +67,8 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
         val egressRegion: String = "",
         val upstreamEnabled: Boolean = false,
         val psiphonInPsiphon: Boolean = false,
+        val muxEnabled: Boolean = true,
+        val muxConcurrency: Int = 8,
         val frontingSummary: String = "Fronting=OFF",
         val attemptId: Long = 0L,
     )
@@ -290,6 +292,8 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
             egressRegion = intent.getStringExtra(PhoenixVpnIpc.EXTRA_EGRESS_REGION).orEmpty(),
             upstreamEnabled = intent.getBooleanExtra(PhoenixVpnIpc.EXTRA_UPSTREAM_ENABLED, false),
             psiphonInPsiphon = intent.getBooleanExtra(PhoenixVpnIpc.EXTRA_PSIPHON_IN_PSIPHON, false),
+            muxEnabled = intent.getBooleanExtra(PhoenixVpnIpc.EXTRA_MUX_ENABLED, true),
+            muxConcurrency = intent.getIntExtra(PhoenixVpnIpc.EXTRA_MUX_CONCURRENCY, 8).coerceIn(2, 32),
             frontingSummary = intent.getStringExtra(PhoenixVpnIpc.EXTRA_FRONTING_SUMMARY) ?: "Fronting=OFF",
             attemptId = PhoenixVpnIpc.readAttemptId(intent),
         )
@@ -386,6 +390,8 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
             localHttpPort = params.httpPort,
             lanProxyEnabled = params.lanProxyEnabled,
             egressRegion = params.egressRegion,
+            muxEnabled = params.muxEnabled,
+            muxConcurrency = params.muxConcurrency,
         )
         val hop2ConfigPath = PsiphonConfigBuilder.writeHop2ConfigFile(applicationContext, hop2ConfigJson)
         val hop2EntriesPath = params.hop2EntriesFilePath.ifBlank { params.serverEntriesFilePath }
@@ -472,7 +478,7 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
         when (params.perAppMode) {
             PerAppMode.ALL_APPS -> {
                 runCatching { builder.addDisallowedApplication(selfPkg) }
-                emitLog(LogLevel.INFO, "Per-App Routing: ALL_APPS (self excluded)")
+                emitLog(LogLevel.INFO, "Per-App Routing: ALL_APPS • Self-bypass active ($selfPkg excluded)")
             }
             PerAppMode.BYPASS_SELECTED -> {
                 val bypassList = params.selectedPackages + selfPkg
@@ -482,13 +488,13 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
                         applied++
                     }
                 }
-                emitLog(LogLevel.INFO, "Per-App Routing: BYPASS_SELECTED ($applied apps bypassed)")
+                emitLog(LogLevel.INFO, "Per-App Routing: BYPASS_SELECTED ($applied apps bypassed • Self-bypass active: $selfPkg)")
             }
             PerAppMode.PROXY_SELECTED -> {
                 val allowedList = params.selectedPackages.filter { it != selfPkg }
                 if (allowedList.isEmpty()) {
                     runCatching { builder.addDisallowedApplication(selfPkg) }
-                    emitLog(LogLevel.WARN, "Per-App Routing: PROXY_SELECTED empty, falling back to ALL_APPS")
+                    emitLog(LogLevel.WARN, "Per-App Routing: PROXY_SELECTED empty, falling back to ALL_APPS • Self-bypass active ($selfPkg excluded)")
                 } else {
                     var applied = 0
                     allowedList.forEach { pkg ->
@@ -496,16 +502,22 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
                             applied++
                         }
                     }
-                    emitLog(LogLevel.INFO, "Per-App Routing: PROXY_SELECTED ($applied apps proxied)")
+                    if (applied == 0) {
+                        runCatching { builder.addDisallowedApplication(selfPkg) }
+                        emitLog(LogLevel.WARN, "Per-App Routing: no selected packages installed, falling back to ALL_APPS • Self-bypass active ($selfPkg excluded)")
+                    } else {
+                        emitLog(LogLevel.INFO, "Per-App Routing: PROXY_SELECTED ($applied apps proxied • Self-bypass active: $selfPkg excluded)")
+                    }
                 }
             }
         }
 
+        val muxTag = if (params.muxEnabled) "MUX=${params.muxConcurrency}x" else "MUX=OFF"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && httpProxyPort > 0) {
             builder.setHttpProxy(ProxyInfo.buildDirectProxy("127.0.0.1", httpProxyPort))
-            emitLog(LogLevel.TUNNEL, "VPN active: Full Tun2Socks (:$socksProxyPort) + Direct HTTP Proxy (:$httpProxyPort)")
+            emitLog(LogLevel.TUNNEL, "VPN active: Full Tun2Socks (:$socksProxyPort, $muxTag) + Direct HTTP Proxy (:$httpProxyPort)")
         } else {
-            emitLog(LogLevel.TUNNEL, "VPN active: Full Tun2Socks -> 127.0.0.1:$socksProxyPort")
+            emitLog(LogLevel.TUNNEL, "VPN active: Full Tun2Socks -> 127.0.0.1:$socksProxyPort ($muxTag)")
         }
 
         val established = builder.establish()
@@ -517,6 +529,8 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
             vpnInterface = established,
             socksHost = "127.0.0.1",
             socksPort = socksProxyPort,
+            muxEnabled = params.muxEnabled,
+            muxConcurrency = params.muxConcurrency,
             onLog = { level, message -> emitLog(level, message) },
         ).also { it.start() }
     }
@@ -698,7 +712,8 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
     }
 
     override fun bindToDevice(fileDescriptor: Long) {
-        if (vpnInterface != null && !protect(fileDescriptor.toInt())) {
+        val protectedOk = protect(fileDescriptor.toInt())
+        if (vpnInterface != null && !protectedOk) {
             throw PsiphonTunnel.Exception("VpnService.protect($fileDescriptor) failed")
         }
     }

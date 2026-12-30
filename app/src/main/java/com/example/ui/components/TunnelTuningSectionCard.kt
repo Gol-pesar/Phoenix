@@ -1,5 +1,6 @@
 package com.example.ui.components
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -9,6 +10,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -20,13 +22,16 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.example.i18n.LocalAppStrings
 import com.example.model.PhoenixSettings
 import com.example.model.TlsProfilePreset
@@ -45,6 +50,7 @@ fun TunnelTuningSectionCard(
         latencyMultiplier: Float,
         disableTimeouts: Boolean,
     ) -> Unit,
+    onSaveMux: (enabled: Boolean, concurrency: Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val strings = LocalAppStrings.current
@@ -54,8 +60,11 @@ fun TunnelTuningSectionCard(
     var selectedTls by remember(settings.tlsProfilePreset) { mutableStateOf(settings.tlsProfilePreset) }
     var latencyMultiplier by remember(settings.networkLatencyMultiplier) { mutableFloatStateOf(settings.networkLatencyMultiplier) }
     var disableTimeouts by remember(settings.disableTimeouts) { mutableStateOf(settings.disableTimeouts) }
+    var muxEnabled by remember(settings.muxEnabled) { mutableStateOf(settings.muxEnabled) }
+    var muxConcurrency by remember(settings.muxConcurrency) { mutableIntStateOf(settings.muxConcurrency.coerceIn(2, 32)) }
 
-    val isCustomized = selectedProtocol != TunnelProtocolPreset.AUTO ||
+    val isCustomized = muxEnabled ||
+        selectedProtocol != TunnelProtocolPreset.AUTO ||
         selectedTls != TlsProfilePreset.AUTO ||
         latencyMultiplier > 1.05f ||
         disableTimeouts
@@ -97,6 +106,117 @@ fun TunnelTuningSectionCard(
                     )
                 }
             }
+
+            // MUX (Multiplexing) Control Block
+            Surface(
+                shape = MaterialTheme.shapes.medium,
+                color = if (muxEnabled) cs.tertiaryContainer.copy(alpha = 0.35f) else cs.surfaceContainerHigh,
+                border = BorderStroke(
+                    1.dp,
+                    if (muxEnabled) cs.tertiary.copy(alpha = 0.45f) else cs.outline.copy(alpha = 0.3f),
+                ),
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = strings.muxTitle,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = cs.onSurface,
+                                )
+                                if (muxEnabled) {
+                                    Surface(
+                                        shape = RoundedCornerShape(50),
+                                        color = cs.tertiary.copy(alpha = 0.18f),
+                                    ) {
+                                        Text(
+                                            text = "${strings.muxBadge} ${muxConcurrency}x",
+                                            fontFamily = MonoFontFamily,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 10.sp,
+                                            color = cs.tertiary,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                        )
+                                    }
+                                }
+                            }
+                            Text(
+                                text = if (muxEnabled) strings.muxSubtitleOn else strings.muxSubtitleOff,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = cs.onSurfaceVariant,
+                            )
+                        }
+                        Switch(
+                            checked = muxEnabled,
+                            onCheckedChange = { checked ->
+                                muxEnabled = checked
+                                onSaveMux(checked, muxConcurrency)
+                            },
+                            modifier = Modifier.testTag("protocol_mux_switch"),
+                        )
+                    }
+
+                    AnimatedVisibility(visible = muxEnabled) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = String.format(strings.muxConcurrencyLabel, muxConcurrency),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = cs.tertiary,
+                            )
+                            Slider(
+                                value = muxConcurrency.toFloat(),
+                                onValueChange = { raw ->
+                                    muxConcurrency = raw.roundToInt().coerceIn(2, 32)
+                                },
+                                onValueChangeFinished = {
+                                    onSaveMux(muxEnabled, muxConcurrency)
+                                },
+                                valueRange = 2f..32f,
+                                steps = 14,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("mux_concurrency_slider"),
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                listOf(4, 8, 12, 16, 24, 32).forEach { preset ->
+                                    FilterChip(
+                                        selected = muxConcurrency == preset,
+                                        onClick = {
+                                            muxConcurrency = preset
+                                            onSaveMux(muxEnabled, preset)
+                                        },
+                                        label = {
+                                            Text(
+                                                text = "${preset}x",
+                                                fontFamily = MonoFontFamily,
+                                                style = MaterialTheme.typography.labelMedium,
+                                            )
+                                        },
+                                        modifier = Modifier.testTag("mux_concurrency_chip_$preset"),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            HorizontalDivider(color = cs.outline.copy(alpha = 0.35f))
 
             // LimitTunnelProtocols chips
             Text(

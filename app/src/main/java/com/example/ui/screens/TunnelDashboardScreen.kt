@@ -102,6 +102,7 @@ fun TunnelDashboardScreen(
     onTestRealDelay: () -> Unit,
     onToggleAutoMode: (Boolean) -> Unit,
     onTogglePsiphonInPsiphon: (Boolean) -> Unit,
+    onToggleMux: (Boolean) -> Unit,
     onSelectRegion: (String) -> Unit,
     onOpenSettingsTab: () -> Unit,
     onOpenAppsTab: () -> Unit,
@@ -652,6 +653,100 @@ fun TunnelDashboardScreen(
                         checked = settings.psiphonInPsiphonEnabled,
                         onCheckedChange = onTogglePsiphonInPsiphon,
                         modifier = Modifier.testTag("psiphon_in_psiphon_switch"),
+                    )
+                }
+            }
+
+            // MUX (Multiplexing) Quick Toggle Card — right beneath Psiphon in Psiphon
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("mux_card")
+                    .clip(MaterialTheme.shapes.large)
+                    .clickable { onToggleMux(!settings.muxEnabled) },
+                shape = MaterialTheme.shapes.large,
+                color = if (settings.muxEnabled) cs.secondaryContainer.copy(alpha = 0.42f) else cs.surfaceContainer,
+                border = BorderStroke(
+                    1.dp,
+                    if (settings.muxEnabled) cs.secondary.copy(alpha = 0.58f) else cs.outline.copy(alpha = 0.4f),
+                ),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 13.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(RoundedCornerShape(13.dp))
+                            .background(
+                                if (settings.muxEnabled) {
+                                    Brush.linearGradient(
+                                        colors = listOf(
+                                            cs.secondary.copy(alpha = 0.28f),
+                                            cs.tertiary.copy(alpha = 0.22f),
+                                        ),
+                                    )
+                                } else {
+                                    Brush.linearGradient(
+                                        colors = listOf(cs.surfaceContainerHigh, cs.surfaceContainerHigh),
+                                    )
+                                },
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = PhoenixIcons.Hub,
+                            contentDescription = strings.muxTitle,
+                            tint = if (settings.muxEnabled) cs.secondary else cs.onSurfaceVariant,
+                            modifier = Modifier.size(23.dp),
+                        )
+                    }
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = strings.muxTitle,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = cs.onSurface,
+                            )
+                            if (settings.muxEnabled) {
+                                Surface(
+                                    shape = RoundedCornerShape(50),
+                                    color = cs.secondary.copy(alpha = 0.18f),
+                                ) {
+                                    Text(
+                                        text = "${strings.muxBadge} ${settings.muxConcurrency}x",
+                                        fontFamily = MonoFontFamily,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 10.sp,
+                                        color = cs.secondary,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                                    )
+                                }
+                            }
+                        }
+                        Text(
+                            text = if (settings.muxEnabled) strings.muxSubtitleOn else strings.muxSubtitleOff,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = cs.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Switch(
+                        checked = settings.muxEnabled,
+                        onCheckedChange = onToggleMux,
+                        modifier = Modifier.testTag("mux_switch"),
                     )
                 }
             }

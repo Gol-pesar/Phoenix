@@ -149,12 +149,14 @@ fun ProxySettingsScreen(
     onTestIpUploadSpeed: (ip: String) -> Unit,
     onTestAllIpUploads: () -> Unit,
     onImportCleanIpsFile: (uri: Uri) -> Unit,
+    onSaveIpScanConcurrency: (Int) -> Unit,
     onSaveTunnelTuning: (
         protocolPreset: TunnelProtocolPreset,
         tlsProfile: TlsProfilePreset,
         latencyMultiplier: Float,
         disableTimeouts: Boolean,
     ) -> Unit,
+    onSaveMux: (enabled: Boolean, concurrency: Int) -> Unit,
     onSaveCustomCoreConfig: (configJson: String, serverEntries: String) -> Unit,
     onImportCoreFile: (uri: Uri, isServerEntriesFile: Boolean) -> Unit,
     onImportConfigUrl: (url: String, onDone: (Boolean) -> Unit) -> Unit,
@@ -287,6 +289,7 @@ fun ProxySettingsScreen(
                             onTestIpUploadSpeed = onTestIpUploadSpeed,
                             onTestAllIpUploads = onTestAllIpUploads,
                             onImportCleanIpsFile = onImportCleanIpsFile,
+                            onSaveIpScanConcurrency = onSaveIpScanConcurrency,
                         )
                     }
 
@@ -294,6 +297,7 @@ fun ProxySettingsScreen(
                         TunnelTuningSectionCard(
                             settings = settings,
                             onSaveTunnelTuning = onSaveTunnelTuning,
+                            onSaveMux = onSaveMux,
                         )
                     }
 

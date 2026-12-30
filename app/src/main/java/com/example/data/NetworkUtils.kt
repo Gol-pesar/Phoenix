@@ -1,5 +1,9 @@
 package com.example.data
 
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
@@ -46,6 +50,34 @@ object NetworkUtils {
         } catch (_: Exception) {
             "127.0.0.1"
         }
+    }
+
+    /**
+     * Returns an active non-VPN physical network (Wi-Fi / Cellular / Ethernet) ONLY if the
+     * process's default active network currently reports TRANSPORT_VPN. When self-bypass via
+     * VpnService.Builder.addDisallowedApplication is already active, activeNetwork is non-VPN
+     * and this returns null (no binding override needed). Acts as a second-layer self-bypass
+     * safety net on strict OEM ROMs.
+     */
+    fun findDirectPhysicalNetwork(context: Context): Network? {
+        return runCatching {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return null
+            val active = cm.activeNetwork
+            val activeCaps = active?.let { cm.getNetworkCapabilities(it) }
+            if (activeCaps != null && !activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                return null
+            }
+            @Suppress("DEPRECATION")
+            val networks = cm.allNetworks
+            networks.firstOrNull { net ->
+                val caps = cm.getNetworkCapabilities(net) ?: return@firstOrNull false
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                    !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+                    (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))
+            }
+        }.getOrNull()
     }
 
     suspend fun testProxyReachability(host: String, port: Int, timeoutMs: Int = 3500): ProxyTestResult =

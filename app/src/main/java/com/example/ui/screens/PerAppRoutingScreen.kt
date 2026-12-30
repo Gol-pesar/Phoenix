@@ -22,6 +22,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Search
 import com.example.ui.theme.PhoenixIcons
@@ -170,6 +171,43 @@ fun PerAppRoutingScreen(
                     color = cs.onSurface,
                     modifier = Modifier.padding(12.dp),
                 )
+            }
+
+            // Automatic Self-Bypass Guarantee Indicator
+            val selfPackageName = LocalContext.current.packageName
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("self_bypass_banner"),
+                shape = MaterialTheme.shapes.medium,
+                color = cs.tertiaryContainer.copy(alpha = 0.4f),
+                border = BorderStroke(1.dp, cs.tertiary.copy(alpha = 0.45f)),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(9.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.CheckCircle,
+                        contentDescription = null,
+                        tint = cs.tertiary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = strings.selfBypassBadge,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = cs.onSurface,
+                        )
+                        Text(
+                            text = selfPackageName,
+                            fontFamily = MonoFontFamily,
+                            fontSize = 11.sp,
+                            color = cs.tertiary,
+                        )
+                    }
+                }
             }
 
             // Search Field

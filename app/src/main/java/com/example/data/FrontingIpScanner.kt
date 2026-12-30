@@ -1,5 +1,6 @@
 package com.example.data
 
+import android.net.Network
 import com.example.model.FrontingCdnProvider
 import com.example.model.IpScanProgress
 import com.example.model.ScannedIpResult
@@ -27,9 +28,10 @@ data class FrontingScanConfig(
     val sniDomain: String,
     val emptySni: Boolean,
     val meekFrontingHost: String,
-    val maxTargets: Int = 96,
-    val timeoutMs: Int = 1800,
-    val concurrency: Int = 128,
+    val maxTargets: Int = 200,
+    val timeoutMs: Int = 1000,
+    val concurrency: Int = 200,
+    val directNetwork: Network? = null,
 )
 
 object FrontingIpScanner {
@@ -189,20 +191,25 @@ object FrontingIpScanner {
         config: FrontingScanConfig,
         sslFactory: SSLSocketFactory,
     ): ScannedIpResult? {
+        val totalBudgetMs = config.timeoutMs.coerceAtLeast(300)
         val startMs = System.currentTimeMillis()
+        val deadlineMs = startMs + totalBudgetMs
         var tcpSocket: Socket? = null
         var sslSocket: SSLSocket? = null
-        val tcpTimeoutMs = config.timeoutMs.coerceIn(350, 650)
-        val ioTimeoutMs = config.timeoutMs.coerceIn(450, 1_100)
         return try {
             tcpSocket = Socket()
+            config.directNetwork?.let { net -> runCatching { net.bindSocket(tcpSocket) } }
             tcpSocket.tcpNoDelay = true
-            tcpSocket.connect(InetSocketAddress(ip, 443), tcpTimeoutMs)
-            tcpSocket.soTimeout = ioTimeoutMs
+            val connectBudget = (deadlineMs - System.currentTimeMillis()).toInt().coerceAtLeast(200)
+            tcpSocket.connect(InetSocketAddress(ip, 443), connectBudget)
+
+            val tlsBudget = (deadlineMs - System.currentTimeMillis()).toInt()
+            if (tlsBudget < 80) return null
+            tcpSocket.soTimeout = tlsBudget
 
             val sniHost = if (config.emptySni) "" else config.sniDomain.trim().ifBlank { config.provider.defaultSni }
             sslSocket = sslFactory.createSocket(tcpSocket, sniHost.ifBlank { ip }, 443, true) as SSLSocket
-            sslSocket.soTimeout = ioTimeoutMs
+            sslSocket.soTimeout = tlsBudget
 
             val params = sslSocket.sslParameters
             params.serverNames = if (sniHost.isNotBlank()) {
@@ -212,6 +219,10 @@ object FrontingIpScanner {
             }
             sslSocket.sslParameters = params
             sslSocket.startHandshake()
+
+            val httpBudget = (deadlineMs - System.currentTimeMillis()).toInt()
+            if (httpBudget < 60) return null
+            sslSocket.soTimeout = httpBudget
 
             val hostHeader = config.meekFrontingHost.trim().ifBlank { sniHost.ifBlank { config.provider.defaultSni } }
             val request = buildString {
@@ -223,16 +234,15 @@ object FrontingIpScanner {
             sslSocket.outputStream.write(request.toByteArray(Charsets.US_ASCII))
             sslSocket.outputStream.flush()
 
-            val reader = BufferedReader(InputStreamReader(sslSocket.inputStream, Charsets.ISO_8859_1), 1024)
+            val reader = BufferedReader(InputStreamReader(sslSocket.inputStream, Charsets.ISO_8859_1), 2048)
             val statusLine = reader.readLine() ?: return null
             val latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
 
             val statusCode = parseHttpStatus(statusLine) ?: return null
             var serverHeader = ""
-            var isAkamaiInvalidUrl = statusLine.contains("Invalid URL", ignoreCase = true) ||
-                statusCode == 421
+            var isAkamaiInvalidUrl = statusLine.contains("Invalid URL", ignoreCase = true)
             var linesRead = 0
-            while (linesRead < 12) {
+            while (linesRead < 16) {
                 val headerLine = reader.readLine() ?: break
                 if (headerLine.isEmpty()) break
                 if (headerLine.startsWith("Server:", ignoreCase = true)) {
@@ -244,14 +254,9 @@ object FrontingIpScanner {
                 linesRead++
             }
 
-            // Reject Akamai 421 Misdirected Request (SNI/Host mismatch) immediately
-            if (config.provider == FrontingCdnProvider.AKAMAI && statusCode == 421) {
-                return null
-            }
-
             val isClusterMatch = when (config.provider) {
                 FrontingCdnProvider.AKAMAI -> {
-                    (statusCode in setOf(200, 301, 302, 403, 404, 405, 502, 503) && !isAkamaiInvalidUrl) ||
+                    (statusCode in setOf(200, 301, 302, 403, 404) && !isAkamaiInvalidUrl) ||
                         serverHeader.contains("Akamai", ignoreCase = true)
                 }
                 FrontingCdnProvider.FASTLY -> {
@@ -291,9 +296,10 @@ object FrontingIpScanner {
     }
 
     /**
-     * Measures real TLS port-443 upload throughput (KB/s) to a discovered clean CDN IP
-     * by streaming an HTTP/1.1 POST payload in chunks and waiting for the edge HTTP response
-     * so TCP send buffers actually drain across the network.
+     * Measures real TLS port-443 upload throughput (KB/s) to a discovered clean CDN IP.
+     * Streams a 64 KB HTTP/1.1 POST body in 8 KB chunks over TLS and tolerates early CDN WAF
+     * responses (e.g. Akamai 405/403 closing after ingesting part of the payload), falling back
+     * to a keep-alive multi-request TLS upload burst if POST is rejected immediately.
      */
     fun measureIpUploadSpeed(
         ip: String,
@@ -301,17 +307,55 @@ object FrontingIpScanner {
         sniDomain: String,
         emptySni: Boolean,
         meekFrontingHost: String,
-        payloadBytes: Int = 262_144, // 256 KB upload burst
+        payloadBytes: Int = 65_536, // 64 KB CDN-friendly upload burst
         timeoutMs: Int = 6500,
+        directNetwork: Network? = null,
+    ): Result<Long> {
+        val postAttempt = runPostUploadBurst(
+            ip = ip,
+            provider = provider,
+            sniDomain = sniDomain,
+            emptySni = emptySni,
+            meekFrontingHost = meekFrontingHost,
+            payloadBytes = payloadBytes,
+            timeoutMs = timeoutMs,
+            directNetwork = directNetwork,
+        )
+        if (postAttempt.isSuccess) return postAttempt
+
+        // Fallback for strict WAF edges that immediately reject POST / before ingesting body:
+        // stream 6 keep-alive TLS HEAD requests carrying ~4 KB padding headers (~24 KB total)
+        // and require real HTTP status lines back from the edge.
+        return runKeepAliveHeadUploadBurst(
+            ip = ip,
+            provider = provider,
+            sniDomain = sniDomain,
+            emptySni = emptySni,
+            meekFrontingHost = meekFrontingHost,
+            timeoutMs = timeoutMs,
+            directNetwork = directNetwork,
+        )
+    }
+
+    private fun runPostUploadBurst(
+        ip: String,
+        provider: FrontingCdnProvider,
+        sniDomain: String,
+        emptySni: Boolean,
+        meekFrontingHost: String,
+        payloadBytes: Int,
+        timeoutMs: Int,
+        directNetwork: Network?,
     ): Result<Long> {
         var tcpSocket: Socket? = null
         var sslSocket: SSLSocket? = null
         return try {
             val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
             tcpSocket = Socket()
+            directNetwork?.let { net -> runCatching { net.bindSocket(tcpSocket) } }
             tcpSocket.connect(InetSocketAddress(ip, 443), timeoutMs)
             tcpSocket.soTimeout = timeoutMs
-            tcpSocket.sendBufferSize = 32_768
+            tcpSocket.sendBufferSize = 16_384
             tcpSocket.tcpNoDelay = true
 
             val sniHost = if (emptySni) "" else sniDomain.trim().ifBlank { provider.defaultSni }
@@ -333,24 +377,125 @@ object FrontingIpScanner {
                 append("Connection: close\r\n\r\n")
             }.toByteArray(Charsets.US_ASCII)
 
-            val chunk = ByteArray(16_384) { 0x50 } // 16 KB chunks
+            val chunk = ByteArray(8_192) { 0x50 } // 8 KB chunks
             val out = sslSocket.outputStream
 
             val startNs = System.nanoTime()
             out.write(headerBytes)
             var remaining = payloadBytes
             var totalWritten = headerBytes.size.toLong()
+            var earlyClose = false
             while (remaining > 0) {
                 val toWrite = minOf(chunk.size, remaining)
-                out.write(chunk, 0, toWrite)
-                remaining -= toWrite
-                totalWritten += toWrite
+                try {
+                    out.write(chunk, 0, toWrite)
+                    out.flush()
+                    remaining -= toWrite
+                    totalWritten += toWrite
+                } catch (_: Exception) {
+                    // CDN edge may reply 405/403 and close socket mid-upload after receiving initial chunks
+                    earlyClose = true
+                    break
+                }
             }
-            out.flush()
 
-            // Read first response line to ensure bytes reached the edge server
-            val reader = BufferedReader(InputStreamReader(sslSocket.inputStream, Charsets.ISO_8859_1))
-            reader.readLine()
+            // Read first HTTP status line when available to verify end-to-end edge delivery
+            val statusLine = runCatching {
+                val reader = BufferedReader(InputStreamReader(sslSocket.inputStream, Charsets.ISO_8859_1), 1024)
+                reader.readLine()
+            }.getOrNull()
+
+            if (earlyClose && statusLine.isNullOrBlank() && totalWritten < 16_384L) {
+                return Result.failure(IllegalStateException("POST rejected early by edge"))
+            }
+            if (!earlyClose && statusLine.isNullOrBlank()) {
+                return Result.failure(IllegalStateException("No HTTP response from edge"))
+            }
+
+            val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(15L)
+            val speedKbps = ((totalWritten * 1000L) / (elapsedMs * 1024L)).coerceAtLeast(1L)
+            Result.success(speedKbps)
+        } catch (e: Exception) {
+            Result.failure(e)
+        } finally {
+            runCatching { sslSocket?.close() }
+            runCatching { tcpSocket?.close() }
+        }
+    }
+
+    private fun runKeepAliveHeadUploadBurst(
+        ip: String,
+        provider: FrontingCdnProvider,
+        sniDomain: String,
+        emptySni: Boolean,
+        meekFrontingHost: String,
+        timeoutMs: Int,
+        directNetwork: Network?,
+    ): Result<Long> {
+        var tcpSocket: Socket? = null
+        var sslSocket: SSLSocket? = null
+        return try {
+            val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
+            tcpSocket = Socket()
+            directNetwork?.let { net -> runCatching { net.bindSocket(tcpSocket) } }
+            tcpSocket.connect(InetSocketAddress(ip, 443), timeoutMs)
+            tcpSocket.soTimeout = timeoutMs
+            tcpSocket.tcpNoDelay = true
+
+            val sniHost = if (emptySni) "" else sniDomain.trim().ifBlank { provider.defaultSni }
+            sslSocket = sslFactory.createSocket(tcpSocket, sniHost.ifBlank { ip }, 443, true) as SSLSocket
+            sslSocket.soTimeout = timeoutMs
+
+            val params = sslSocket.sslParameters
+            params.serverNames = if (sniHost.isNotBlank()) listOf(SNIHostName(sniHost)) else emptyList()
+            sslSocket.sslParameters = params
+            sslSocket.startHandshake()
+
+            val hostHeader = meekFrontingHost.trim().ifBlank { sniHost.ifBlank { provider.defaultSni } }
+            val padValue = "a".repeat(900)
+            val singleRequest = buildString {
+                append("HEAD / HTTP/1.1\r\n")
+                append("Host: ").append(hostHeader).append("\r\n")
+                append("User-Agent: Mozilla/5.0\r\n")
+                append("X-P1: ").append(padValue).append("\r\n")
+                append("X-P2: ").append(padValue).append("\r\n")
+                append("X-P3: ").append(padValue).append("\r\n")
+                append("X-P4: ").append(padValue).append("\r\n")
+                append("Connection: keep-alive\r\n\r\n")
+            }.toByteArray(Charsets.US_ASCII)
+
+            val out = sslSocket.outputStream
+            val reader = BufferedReader(InputStreamReader(sslSocket.inputStream, Charsets.ISO_8859_1), 2048)
+
+            val rounds = 6
+            var totalWritten = 0L
+            var validResponses = 0
+            val startNs = System.nanoTime()
+
+            for (round in 0 until rounds) {
+                try {
+                    out.write(singleRequest)
+                    out.flush()
+                    totalWritten += singleRequest.size.toLong()
+                    val status = reader.readLine() ?: break
+                    if (status.startsWith("HTTP/")) {
+                        validResponses++
+                    }
+                    // Drain response headers to keep socket aligned for next keep-alive round
+                    var hdrCount = 0
+                    while (hdrCount < 32) {
+                        val line = reader.readLine() ?: break
+                        if (line.isEmpty()) break
+                        hdrCount++
+                    }
+                } catch (_: Exception) {
+                    break
+                }
+            }
+
+            if (validResponses == 0 || totalWritten == 0L) {
+                return Result.failure(IllegalStateException("Edge closed upload test"))
+            }
             val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(15L)
             val speedKbps = ((totalWritten * 1000L) / (elapsedMs * 1024L)).coerceAtLeast(1L)
             Result.success(speedKbps)

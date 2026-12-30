@@ -159,8 +159,8 @@ enum class FrontingCdnProvider(
 ) {
     AKAMAI(
         label = "Akamai",
-        defaultSni = "a248.e.akamai.net",
-        sniPresets = listOf("a248.e.akamai.net", "www.apple.com", "www.adobe.com", "www.microsoft.com"),
+        defaultSni = "www.apple.com",
+        sniPresets = listOf("www.apple.com", "www.adobe.com", "www.microsoft.com"),
         priorityCidrs = AkamaiIpRanges.PRIORITY_CIDRS,
         allCidrs = AkamaiIpRanges.ALL_CIDRS,
     ),
@@ -342,6 +342,9 @@ data class PhoenixSettings(
     val ipFrontingEnabled: Boolean = true,
     val multiConnectionEnabled: Boolean = true,
     val multiConnectionCount: Int = 12,
+    val muxEnabled: Boolean = true,
+    val muxConcurrency: Int = 8,
+    val ipScanConcurrency: Int = 200,
     val frontingCdnProvider: FrontingCdnProvider = FrontingCdnProvider.AKAMAI,
     val frontingSniDomain: String = "www.apple.com",
     val frontingEmptySni: Boolean = false,

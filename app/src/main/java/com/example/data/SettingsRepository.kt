@@ -55,6 +55,9 @@ class SettingsRepository(private val context: Context) {
         val IP_FRONTING_ENABLED = booleanPreferencesKey("ip_fronting_enabled")
         val MULTI_CONNECTION_ENABLED = booleanPreferencesKey("multi_connection_enabled")
         val MULTI_CONNECTION_COUNT = intPreferencesKey("multi_connection_count")
+        val MUX_ENABLED = booleanPreferencesKey("mux_enabled")
+        val MUX_CONCURRENCY = intPreferencesKey("mux_concurrency")
+        val IP_SCAN_CONCURRENCY = intPreferencesKey("ip_scan_concurrency")
         val FRONTING_CDN_PROVIDER = stringPreferencesKey("fronting_cdn_provider")
         val FRONTING_SNI_DOMAIN = stringPreferencesKey("fronting_sni_domain")
         val FRONTING_EMPTY_SNI = booleanPreferencesKey("fronting_empty_sni")
@@ -112,8 +115,17 @@ class SettingsRepository(private val context: Context) {
             ipFrontingEnabled = if (autoMode) true else (prefs[Keys.IP_FRONTING_ENABLED] ?: false),
             multiConnectionEnabled = if (autoMode) true else (prefs[Keys.MULTI_CONNECTION_ENABLED] ?: false),
             multiConnectionCount = (prefs[Keys.MULTI_CONNECTION_COUNT] ?: cachedStrategy?.multiConnectionCount ?: 12).coerceIn(2, 24),
+            muxEnabled = prefs[Keys.MUX_ENABLED] ?: true,
+            muxConcurrency = (prefs[Keys.MUX_CONCURRENCY] ?: 8).coerceIn(2, 32),
+            ipScanConcurrency = (prefs[Keys.IP_SCAN_CONCURRENCY] ?: 200).coerceIn(20, 500),
             frontingCdnProvider = cdn,
-            frontingSniDomain = prefs[Keys.FRONTING_SNI_DOMAIN] ?: cdn.defaultSni,
+            frontingSniDomain = (prefs[Keys.FRONTING_SNI_DOMAIN] ?: cdn.defaultSni).let { savedSni ->
+                if (cdn == FrontingCdnProvider.AKAMAI && savedSni.equals("a248.e.akamai.net", ignoreCase = true)) {
+                    cdn.defaultSni
+                } else {
+                    savedSni
+                }
+            },
             frontingEmptySni = prefs[Keys.FRONTING_EMPTY_SNI] ?: false,
             frontingMeekHost = prefs[Keys.FRONTING_MEEK_HOST] ?: "",
             frontingCleanIp = prefs[Keys.FRONTING_CLEAN_IP] ?: cachedStrategy?.frontingCleanIp ?: "",
@@ -316,6 +328,19 @@ class SettingsRepository(private val context: Context) {
         context.phoenixDataStore.edit { prefs ->
             prefs[Keys.MULTI_CONNECTION_ENABLED] = enabled
             prefs[Keys.MULTI_CONNECTION_COUNT] = count.coerceIn(2, 24)
+        }
+    }
+
+    suspend fun updateMuxSettings(enabled: Boolean, concurrency: Int) {
+        context.phoenixDataStore.edit { prefs ->
+            prefs[Keys.MUX_ENABLED] = enabled
+            prefs[Keys.MUX_CONCURRENCY] = concurrency.coerceIn(2, 32)
+        }
+    }
+
+    suspend fun setIpScanConcurrency(concurrency: Int) {
+        context.phoenixDataStore.edit { prefs ->
+            prefs[Keys.IP_SCAN_CONCURRENCY] = concurrency.coerceIn(20, 500)
         }
     }
 

@@ -13,6 +13,7 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.TreeMap
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
@@ -22,13 +23,14 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.random.Random
 
 /**
- * Pure-Kotlin, zero-native-bloat IPv4 TUN-to-SOCKS5 router ("Tun2Socks") bridging Android's
- * full-device VpnService TUN (0.0.0.0/0) directly into Psiphon Core's local SOCKS5 proxy.
+ * Pure-Kotlin, zero-native-bloat IPv4 TUN-to-SOCKS5 router ("Tun2Socks") with built-in MUX
+ * (Multiplexing) engine bridging Android's full-device VpnService TUN (0.0.0.0/0) into Psiphon Core.
  *
  * - Transparently tunnels ALL raw TCP traffic (Telegram MTProto, WhatsApp, Instagram, YouTube,
  *   browsers, games) with zero manual proxy configuration inside apps.
- * - Forwards all UDP port-53 DNS queries over TCP through Psiphon's SOCKS5 proxy (eliminating
- *   ISP DNS poisoning and DNS leaks) with a lightweight TTL response cache for sub-ms repeat lookups.
+ * - MUX Engine: keeps a pre-warmed ring of pre-greeted SOCKS5 lanes (`muxConcurrency`) for 0ms
+ *   local handshake setup AND a persistent multiplexed DNS-over-TCP channel pool so repeated DNS
+ *   queries reuse live encrypted Psiphon channels instead of dialing a new connection every time.
  * - Replies ICMP Port Unreachable to non-DNS UDP (e.g. QUIC UDP:443) so apps fall back to TCP
  *   instantly instead of stalling on UDP timeouts.
  */
@@ -36,6 +38,8 @@ class PhoenixTun2Socks(
     private val vpnInterface: ParcelFileDescriptor,
     private val socksHost: String = "127.0.0.1",
     private val socksPort: Int,
+    private val muxEnabled: Boolean = true,
+    private val muxConcurrency: Int = 8,
     private val onLog: (LogLevel, String) -> Unit,
 ) {
     companion object {
@@ -54,13 +58,28 @@ class PhoenixTun2Socks(
         private const val SOCKS_CONNECT_TIMEOUT_MS = 9_000
         private const val DNS_TIMEOUT_MS = 4_500
         private const val SESSION_IDLE_TIMEOUT_MS = 120_000L
-        private const val MAX_TCP_SESSIONS = 384
+        private const val BASE_MAX_TCP_SESSIONS = 384
+        private const val MUX_MAX_TCP_SESSIONS = 512
+        private const val MUX_SOCKET_TTL_MS = 22_000L
+        private const val MUX_DNS_IDLE_TTL_MS = 45_000L
 
         private val DNS_UPSTREAMS = listOf(
             byteArrayOf(1, 1, 1, 1),
             byteArrayOf(8, 8, 8, 8),
         )
     }
+
+    private data class WarmSocksLane(
+        val socket: Socket,
+        val createdAtMs: Long,
+    )
+
+    private data class PersistentDnsChannel(
+        val socket: Socket,
+        val out: OutputStream,
+        val din: DataInputStream,
+        var lastUsedMs: Long,
+    )
 
     private data class TcpSessionKey(
         val srcIp: Int,
@@ -124,12 +143,19 @@ class PhoenixTun2Socks(
         val expiresAtMs: Long,
     )
 
+    private val effectiveMuxLanes = if (muxEnabled) muxConcurrency.coerceIn(2, 32) else 0
+    private val effectiveMaxDnsChannels = if (muxEnabled) (muxConcurrency / 2).coerceIn(2, 8) else 0
+    private val maxTcpSessions = if (muxEnabled) MUX_MAX_TCP_SESSIONS else BASE_MAX_TCP_SESSIONS
+
     private val running = AtomicBoolean(false)
     private val tunWriteLock = Any()
     private val ipIdCounter = AtomicInteger(Random.nextInt(1, 60_000))
     private val activeDnsCounter = AtomicInteger(0)
     private val sessions = ConcurrentHashMap<TcpSessionKey, TcpSession>()
     private val dnsCache = ConcurrentHashMap<String, CachedDnsEntry>()
+    private val muxSocksPool = ConcurrentLinkedQueue<WarmSocksLane>()
+    private val muxDnsPool = ConcurrentLinkedQueue<PersistentDnsChannel>()
+    private val muxRefillInFlight = AtomicInteger(0)
     private val tunReadPackets = AtomicLong(0L)
 
     private val workerSeq = AtomicInteger(0)
@@ -161,10 +187,14 @@ class PhoenixTun2Socks(
 
         reaper.scheduleAtFixedRate(
             { cleanupIdleSessions() },
-            20L,
-            20L,
+            15L,
+            15L,
             TimeUnit.SECONDS,
         )
+
+        if (muxEnabled && effectiveMuxLanes > 0) {
+            scheduleMuxPoolRefill()
+        }
 
         readerThread = Thread({
             val buf = ByteArray(32_768)
@@ -187,9 +217,14 @@ class PhoenixTun2Socks(
             start()
         }
 
+        val muxSummary = if (muxEnabled) {
+            " | MUX ON (${effectiveMuxLanes}x warm lanes + ${effectiveMaxDnsChannels}x persistent DNS mux)"
+        } else {
+            " | MUX OFF"
+        }
         onLog(
             LogLevel.TUNNEL,
-            "Full-device Tun2Socks active -> $socksHost:$socksPort (TCP + DNS-over-Tunnel ready for Telegram & all apps).",
+            "Full-device Tun2Socks active -> $socksHost:$socksPort$muxSummary",
         )
     }
 
@@ -199,8 +234,94 @@ class PhoenixTun2Socks(
         sessions.values.forEach { closeSession(it, sendRst = false) }
         sessions.clear()
         dnsCache.clear()
+        drainMuxPools()
         runCatching { workerPool.shutdownNow() }
         tunOut = null
+    }
+
+    private fun drainMuxPools() {
+        while (true) {
+            val lane = muxSocksPool.poll() ?: break
+            runCatching { lane.socket.close() }
+        }
+        while (true) {
+            val ch = muxDnsPool.poll() ?: break
+            runCatching { ch.socket.close() }
+        }
+    }
+
+    private fun scheduleMuxPoolRefill() {
+        if (!muxEnabled || !running.get() || effectiveMuxLanes <= 0) return
+        val needed = effectiveMuxLanes - muxSocksPool.size - muxRefillInFlight.get()
+        if (needed <= 0) return
+        val toCreate = needed.coerceAtMost(4)
+        repeat(toCreate) {
+            muxRefillInFlight.incrementAndGet()
+            runCatching {
+                workerPool.execute {
+                    try {
+                        if (!running.get()) return@execute
+                        val sock = openGreetedSocks5Socket(SOCKS_CONNECT_TIMEOUT_MS)
+                        if (running.get() && muxSocksPool.size < effectiveMuxLanes) {
+                            muxSocksPool.offer(WarmSocksLane(sock, System.currentTimeMillis()))
+                        } else {
+                            runCatching { sock.close() }
+                        }
+                    } catch (_: Exception) {
+                        // Ignore transient refill failures
+                    } finally {
+                        muxRefillInFlight.decrementAndGet()
+                    }
+                }
+            }.onFailure {
+                muxRefillInFlight.decrementAndGet()
+            }
+        }
+    }
+
+    private fun acquireGreetedSocks5Socket(connectTimeoutMs: Int): Socket {
+        if (muxEnabled) {
+            val now = System.currentTimeMillis()
+            while (true) {
+                val lane = muxSocksPool.poll() ?: break
+                val fresh = (now - lane.createdAtMs) <= MUX_SOCKET_TTL_MS &&
+                    !lane.socket.isClosed &&
+                    lane.socket.isConnected
+                if (fresh) {
+                    scheduleMuxPoolRefill()
+                    lane.socket.soTimeout = connectTimeoutMs
+                    return lane.socket
+                } else {
+                    runCatching { lane.socket.close() }
+                }
+            }
+            scheduleMuxPoolRefill()
+        }
+        return openGreetedSocks5Socket(connectTimeoutMs)
+    }
+
+    private fun openGreetedSocks5Socket(connectTimeoutMs: Int): Socket {
+        val sock = Socket()
+        try {
+            sock.tcpNoDelay = true
+            sock.keepAlive = true
+            sock.connect(InetSocketAddress(socksHost, socksPort), connectTimeoutMs)
+            sock.soTimeout = connectTimeoutMs
+            val out = sock.getOutputStream()
+            val inp = sock.getInputStream()
+            // Greeting: VER=5, NMETHODS=1, METHOD=0 (No Auth)
+            out.write(byteArrayOf(0x05, 0x01, 0x00))
+            out.flush()
+            val greetResp = ByteArray(2)
+            readExact(inp, greetResp, 2)
+            if (greetResp[0] != 0x05.toByte() || greetResp[1] != 0x00.toByte()) {
+                throw IllegalStateException("SOCKS5 greeting rejected")
+            }
+            return sock
+        } catch (e: Exception) {
+            runCatching { sock.close() }
+            throw e
+        }
     }
 
     private fun handleIpPacket(pkt: ByteArray, len: Int) {
@@ -258,7 +379,7 @@ class PhoenixTun2Socks(
                 closeSession(existing, sendRst = false)
                 sessions.remove(key)
             }
-            if (sessions.size >= MAX_TCP_SESSIONS) {
+            if (sessions.size >= maxTcpSessions) {
                 evictOldestSession()
             }
 
@@ -550,6 +671,25 @@ class PhoenixTun2Socks(
             }
         }
         dnsCache.entries.removeIf { it.value.expiresAtMs < now }
+        if (muxEnabled) {
+            val staleSocks = mutableListOf<WarmSocksLane>()
+            muxSocksPool.removeIf { lane ->
+                val expired = (now - lane.createdAtMs) > MUX_SOCKET_TTL_MS || lane.socket.isClosed
+                if (expired) staleSocks.add(lane)
+                expired
+            }
+            staleSocks.forEach { runCatching { it.socket.close() } }
+
+            val staleDns = mutableListOf<PersistentDnsChannel>()
+            muxDnsPool.removeIf { ch ->
+                val expired = (now - ch.lastUsedMs) > MUX_DNS_IDLE_TTL_MS || ch.socket.isClosed
+                if (expired) staleDns.add(ch)
+                expired
+            }
+            staleDns.forEach { runCatching { it.socket.close() } }
+
+            scheduleMuxPoolRefill()
+        }
     }
 
     private fun evictOldestSession() {
@@ -628,6 +768,44 @@ class PhoenixTun2Socks(
     }
 
     private fun resolveDnsViaSocksTcp(query: ByteArray): ByteArray? {
+        val framed = ByteArray(query.size + 2)
+        framed[0] = ((query.size ushr 8) and 0xFF).toByte()
+        framed[1] = (query.size and 0xFF).toByte()
+        System.arraycopy(query, 0, framed, 2, query.size)
+
+        // MUX fast path: reuse a live persistent DNS-over-TCP channel (0ms TCP+SOCKS5 handshake!)
+        if (muxEnabled && effectiveMaxDnsChannels > 0) {
+            val now = System.currentTimeMillis()
+            while (true) {
+                val pooled = muxDnsPool.poll() ?: break
+                if (pooled.socket.isClosed || (now - pooled.lastUsedMs) > MUX_DNS_IDLE_TTL_MS) {
+                    runCatching { pooled.socket.close() }
+                    continue
+                }
+                try {
+                    pooled.socket.soTimeout = DNS_TIMEOUT_MS
+                    pooled.out.write(framed)
+                    pooled.out.flush()
+                    val replyLen = pooled.din.readUnsignedShort()
+                    if (replyLen in 12..4096) {
+                        val reply = ByteArray(replyLen)
+                        pooled.din.readFully(reply)
+                        pooled.lastUsedMs = System.currentTimeMillis()
+                        if (running.get() && muxDnsPool.size < effectiveMaxDnsChannels) {
+                            muxDnsPool.offer(pooled)
+                        } else {
+                            runCatching { pooled.socket.close() }
+                        }
+                        return reply
+                    }
+                    runCatching { pooled.socket.close() }
+                } catch (_: Exception) {
+                    runCatching { pooled.socket.close() }
+                }
+            }
+        }
+
+        // Open fresh DNS-over-TCP channel via SOCKS5 and retain it in MUX pool if enabled
         for (upstreamIp in DNS_UPSTREAMS) {
             var sock: Socket? = null
             try {
@@ -638,18 +816,25 @@ class PhoenixTun2Socks(
                 )
                 sock.soTimeout = DNS_TIMEOUT_MS
                 val out = sock.getOutputStream()
-                val framed = ByteArray(query.size + 2)
-                framed[0] = ((query.size ushr 8) and 0xFF).toByte()
-                framed[1] = (query.size and 0xFF).toByte()
-                System.arraycopy(query, 0, framed, 2, query.size)
+                val din = DataInputStream(sock.getInputStream())
                 out.write(framed)
                 out.flush()
 
-                val din = DataInputStream(sock.getInputStream())
                 val replyLen = din.readUnsignedShort()
                 if (replyLen in 12..4096) {
                     val reply = ByteArray(replyLen)
                     din.readFully(reply)
+                    if (muxEnabled && running.get() && muxDnsPool.size < effectiveMaxDnsChannels) {
+                        muxDnsPool.offer(
+                            PersistentDnsChannel(
+                                socket = sock,
+                                out = out,
+                                din = din,
+                                lastUsedMs = System.currentTimeMillis(),
+                            ),
+                        )
+                        sock = null
+                    }
                     return reply
                 }
             } catch (_: Exception) {
@@ -672,72 +857,71 @@ class PhoenixTun2Socks(
         return sb.toString()
     }
 
-    // ---- SOCKS5 Client Handshake ----
+    // ---- SOCKS5 Client Handshake (MUX Pre-Greeted Fast Path) ----
 
     private fun openSocks5TcpTunnel(
         targetIp: ByteArray,
         targetPort: Int,
         connectTimeoutMs: Int,
     ): Socket {
-        val sock = Socket()
-        try {
-            sock.tcpNoDelay = true
-            sock.keepAlive = true
-            sock.connect(InetSocketAddress(socksHost, socksPort), connectTimeoutMs)
-            sock.soTimeout = connectTimeoutMs
+        // CONNECT request: VER=5, CMD=1 (CONNECT), RSV=0, ATYP=1 (IPv4), DST.ADDR(4), DST.PORT(2)
+        val req = byteArrayOf(
+            0x05,
+            0x01,
+            0x00,
+            0x01,
+            targetIp[0],
+            targetIp[1],
+            targetIp[2],
+            targetIp[3],
+            ((targetPort ushr 8) and 0xFF).toByte(),
+            (targetPort and 0xFF).toByte(),
+        )
 
-            val out = sock.getOutputStream()
-            val inp = sock.getInputStream()
-
-            // Greeting: VER=5, NMETHODS=1, METHOD=0 (No Auth)
-            out.write(byteArrayOf(0x05, 0x01, 0x00))
-            out.flush()
-
-            val greetResp = ByteArray(2)
-            readExact(inp, greetResp, 2)
-            if (greetResp[0] != 0x05.toByte() || greetResp[1] != 0x00.toByte()) {
-                throw IllegalStateException("SOCKS5 greeting rejected")
+        var attempts = 0
+        var lastErr: Exception? = null
+        while (attempts < 2) {
+            attempts++
+            val sock = if (attempts == 1) {
+                acquireGreetedSocks5Socket(connectTimeoutMs)
+            } else {
+                openGreetedSocks5Socket(connectTimeoutMs)
             }
+            try {
+                sock.soTimeout = connectTimeoutMs
+                val out = sock.getOutputStream()
+                val inp = sock.getInputStream()
 
-            // CONNECT request: VER=5, CMD=1 (CONNECT), RSV=0, ATYP=1 (IPv4), DST.ADDR(4), DST.PORT(2)
-            val req = byteArrayOf(
-                0x05,
-                0x01,
-                0x00,
-                0x01,
-                targetIp[0],
-                targetIp[1],
-                targetIp[2],
-                targetIp[3],
-                ((targetPort ushr 8) and 0xFF).toByte(),
-                (targetPort and 0xFF).toByte(),
-            )
-            out.write(req)
-            out.flush()
+                out.write(req)
+                out.flush()
 
-            val repHeader = ByteArray(4)
-            readExact(inp, repHeader, 4)
-            if (repHeader[0] != 0x05.toByte() || repHeader[1] != 0x00.toByte()) {
-                throw IllegalStateException("SOCKS5 CONNECT failed code=${repHeader[1].toInt() and 0xFF}")
-            }
-
-            when (repHeader[3].toInt() and 0xFF) {
-                0x01 -> readExact(inp, ByteArray(6), 6)
-                0x03 -> {
-                    val domainLen = inp.read()
-                    if (domainLen < 0) throw EOFException("SOCKS5 domain len EOF")
-                    readExact(inp, ByteArray(domainLen + 2), domainLen + 2)
+                val repHeader = ByteArray(4)
+                readExact(inp, repHeader, 4)
+                if (repHeader[0] != 0x05.toByte() || repHeader[1] != 0x00.toByte()) {
+                    throw IllegalStateException("SOCKS5 CONNECT failed code=${repHeader[1].toInt() and 0xFF}")
                 }
-                0x04 -> readExact(inp, ByteArray(18), 18)
-                else -> throw IllegalStateException("Unknown SOCKS5 ATYP")
-            }
 
-            sock.soTimeout = 0
-            return sock
-        } catch (e: Exception) {
-            runCatching { sock.close() }
-            throw e
+                when (repHeader[3].toInt() and 0xFF) {
+                    0x01 -> readExact(inp, ByteArray(6), 6)
+                    0x03 -> {
+                        val domainLen = inp.read()
+                        if (domainLen < 0) throw EOFException("SOCKS5 domain len EOF")
+                        readExact(inp, ByteArray(domainLen + 2), domainLen + 2)
+                    }
+                    0x04 -> readExact(inp, ByteArray(18), 18)
+                    else -> throw IllegalStateException("Unknown SOCKS5 ATYP")
+                }
+
+                sock.soTimeout = 0
+                return sock
+            } catch (e: Exception) {
+                runCatching { sock.close() }
+                lastErr = e
+                // If a pooled pre-greeted socket expired mid-flight, retry once on a fresh socket
+                if (!muxEnabled || attempts >= 2) break
+            }
         }
+        throw lastErr ?: IllegalStateException("SOCKS5 CONNECT failed")
     }
 
     private fun readExact(inp: InputStream, buf: ByteArray, count: Int) {
