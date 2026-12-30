@@ -82,6 +82,7 @@ import com.example.model.PhoenixSettings
 import com.example.model.RealDelayState
 import com.example.model.TunnelStatus
 import com.example.model.TunnelTelemetry
+import com.example.ui.components.WavingFlagBackground
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.PhoenixIcons
 import com.example.vpn.BootstrapConfigStatus
@@ -104,6 +105,7 @@ fun TunnelDashboardScreen(
     onTogglePsiphonCloudflare: (Boolean) -> Unit,
     onToggleMux: (Boolean) -> Unit,
     onSelectRegion: (String) -> Unit,
+    onSelectCfCountry: (String) -> Unit,
     onOpenSettingsTab: () -> Unit,
     onOpenAppsTab: () -> Unit,
     onCopyText: (String) -> Unit,
@@ -149,8 +151,16 @@ fun TunnelDashboardScreen(
         else -> strings.tapToConnect
     }
 
-    val selectedRegionItem = remember(settings.egressRegion) {
-        EgressRegions.findByCode(settings.egressRegion)
+    val cfProxyGroups = remember(settings.cfCachedProxyGroupsJson) {
+        settings.parsedCfProxyGroups()
+    }
+    val selectedRegionItem = remember(settings.egressRegion, settings.psiphonCloudflareEnabled, settings.cfSelectedCountry) {
+        val code = if (settings.psiphonCloudflareEnabled) {
+            settings.cfSelectedCountry.trim().takeIf { it.length == 2 } ?: ""
+        } else {
+            settings.egressRegion
+        }
+        EgressRegions.findByCode(code)
     }
 
     val scrollState = rememberScrollState()
@@ -170,6 +180,13 @@ fun TunnelDashboardScreen(
             ),
         contentAlignment = Alignment.TopCenter,
     ) {
+        // Matte waving country flag backdrop when connected (toggleable in Appearance settings)
+        WavingFlagBackground(
+            regionCode = telemetry.connectedRegion,
+            visible = settings.wavingFlagBackgroundEnabled && isCoreAlive && telemetry.connectedRegion.isNotBlank(),
+            modifier = Modifier.fillMaxSize(),
+        )
+
         Column(
             modifier = Modifier
                 .widthIn(max = 600.dp)
@@ -408,6 +425,7 @@ fun TunnelDashboardScreen(
             // Real Delay Interactive Card right on the main screen
             RealDelayDashboardCard(
                 realDelayState = realDelayState,
+                targetHost = settings.realDelayHost,
                 isCoreAlive = isCoreAlive,
                 onTestRealDelay = onTestRealDelay,
             )
@@ -822,20 +840,25 @@ fun TunnelDashboardScreen(
                             }
                         }
                         if (telemetry.connectedRegion.isNotBlank() && telemetry.status == TunnelStatus.CONNECTED) {
+                            val liveItem = EgressRegions.findByCode(telemetry.connectedRegion)
                             Text(
-                                text = "${EgressRegions.flagForCode(telemetry.connectedRegion)} ${telemetry.connectedRegion.uppercase()}" +
+                                text = "${liveItem.flag} ${liveItem.displayName(settings.language)}" +
                                     if (telemetry.clientAddress.isNotBlank()) " • ${telemetry.clientAddress}" else "",
                                 fontFamily = MonoFontFamily,
                                 fontSize = 11.sp,
                                 color = cs.tertiary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         } else if (settings.egressRegion.isBlank() && settings.lastConnectedRegion.isNotBlank()) {
                             val lastItem = EgressRegions.findByCode(settings.lastConnectedRegion)
                             Text(
-                                text = "${lastItem.flag} ${lastItem.displayName(settings.language)} (${lastItem.badge})",
+                                text = "${lastItem.flag} ${lastItem.displayName(settings.language)}",
                                 fontFamily = MonoFontFamily,
                                 fontSize = 11.sp,
                                 color = cs.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }
@@ -1050,6 +1073,7 @@ fun TunnelDashboardScreen(
                 .map { EgressRegions.findByCode(it) }
             EgressRegions.defaultList + extra
         }
+        val showCfProxyCountryList = settings.psiphonCloudflareEnabled && cfProxyGroups.isNotEmpty()
 
         ModalBottomSheet(
             onDismissRequest = { showRegionSheet = false },
@@ -1068,10 +1092,18 @@ fun TunnelDashboardScreen(
                     Icon(
                         imageVector = PhoenixIcons.Public,
                         contentDescription = null,
-                        tint = cs.primary,
+                        tint = if (showCfProxyCountryList) cs.tertiary else cs.primary,
                     )
                     Text(
-                        text = strings.selectRegionTitle,
+                        text = if (showCfProxyCountryList) {
+                            String.format(
+                                strings.cfProxyCountriesTitle,
+                                cfProxyGroups.size,
+                                cfProxyGroups.sumOf { it.proxies.size },
+                            )
+                        } else {
+                            strings.selectRegionTitle
+                        },
                         style = MaterialTheme.typography.titleLarge,
                         color = cs.onSurface,
                     )
@@ -1087,67 +1119,206 @@ fun TunnelDashboardScreen(
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(380.dp),
+                        .height(400.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                     contentPadding = PaddingValues(bottom = 24.dp),
                 ) {
-                    items(combinedRegions, key = { it.code.ifBlank { "AUTO" } }) { item: EgressRegionItem ->
-                        val isSelected = item.code.equals(settings.egressRegion, ignoreCase = true)
-                        Surface(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(MaterialTheme.shapes.medium)
-                                .clickable {
-                                    onSelectRegion(item.code)
-                                    showRegionSheet = false
-                                },
-                            shape = MaterialTheme.shapes.medium,
-                            color = if (isSelected) cs.primaryContainer else cs.surfaceContainer,
-                            border = BorderStroke(
-                                1.dp,
-                                if (isSelected) cs.primary else cs.outline.copy(alpha = 0.35f),
-                            ),
-                        ) {
-                            Row(
+                    if (showCfProxyCountryList) {
+                        item(key = "CF_MIXED_ALL") {
+                            val isMixedSelected = settings.cfSelectedCountry.isBlank()
+                            Surface(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(horizontal = 14.dp, vertical = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    .clip(MaterialTheme.shapes.medium)
+                                    .clickable {
+                                        onSelectCfCountry("")
+                                        showRegionSheet = false
+                                    },
+                                shape = MaterialTheme.shapes.medium,
+                                color = if (isMixedSelected) cs.tertiaryContainer else cs.surfaceContainer,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (isMixedSelected) cs.tertiary else cs.outline.copy(alpha = 0.35f),
+                                ),
                             ) {
-                                Box(
+                                Row(
                                     modifier = Modifier
-                                        .size(42.dp)
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(if (isSelected) cs.primary.copy(alpha = 0.22f) else cs.surfaceContainerHigh),
-                                    contentAlignment = Alignment.Center,
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                                 ) {
-                                    Text(
-                                        text = item.flag,
-                                        fontSize = 22.sp,
-                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .size(42.dp)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(if (isMixedSelected) cs.tertiary.copy(alpha = 0.22f) else cs.surfaceContainerHigh),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(text = "\uD83C\uDF10", fontSize = 22.sp)
+                                    }
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = strings.cfProxyMixedAll,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            color = if (isMixedSelected) cs.onTertiaryContainer else cs.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            text = "${cfProxyGroups.sumOf { it.proxies.size }} ProxyIPs • CloudFlare",
+                                            fontFamily = MonoFontFamily,
+                                            fontSize = 11.sp,
+                                            color = if (isMixedSelected) cs.tertiary else cs.onSurfaceVariant,
+                                        )
+                                    }
+                                    if (isMixedSelected) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.CheckCircle,
+                                            contentDescription = null,
+                                            tint = cs.tertiary,
+                                        )
+                                    }
                                 }
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = item.displayName(settings.language),
-                                        style = MaterialTheme.typography.titleSmall,
-                                        color = if (isSelected) cs.onPrimaryContainer else cs.onSurface,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    Text(
-                                        text = item.badge,
-                                        fontFamily = MonoFontFamily,
-                                        fontSize = 11.sp,
-                                        color = if (isSelected) cs.primary else cs.onSurfaceVariant,
-                                    )
+                            }
+                        }
+                        items(cfProxyGroups, key = { "CF_${it.regionCode}_${it.countryLabel}" }) { group ->
+                            val code = group.regionCode
+                            val regionItem = if (code.length == 2) EgressRegions.findByCode(code) else null
+                            val fullName = regionItem?.displayName(settings.language) ?: group.countryLabel
+                            val secondaryName = regionItem?.nameEn?.takeIf { !it.equals(fullName, ignoreCase = true) }
+                            val flag = if (code.length == 2) EgressRegions.flagForCode(code) else "\uD83C\uDF10"
+                            val keyToStore = code.ifBlank { group.countryLabel }
+                            val isSelected = settings.cfSelectedCountry.equals(keyToStore, ignoreCase = true) ||
+                                settings.cfSelectedCountry.equals(group.countryLabel, ignoreCase = true)
+                            Surface(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(MaterialTheme.shapes.medium)
+                                    .clickable {
+                                        onSelectCfCountry(keyToStore)
+                                        showRegionSheet = false
+                                    },
+                                shape = MaterialTheme.shapes.medium,
+                                color = if (isSelected) cs.tertiaryContainer else cs.surfaceContainer,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (isSelected) cs.tertiary else cs.outline.copy(alpha = 0.35f),
+                                ),
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(42.dp)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(if (isSelected) cs.tertiary.copy(alpha = 0.22f) else cs.surfaceContainerHigh),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(text = flag, fontSize = 22.sp)
+                                    }
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = fullName,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            color = if (isSelected) cs.onTertiaryContainer else cs.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            text = buildString {
+                                                if (!secondaryName.isNullOrBlank()) append(secondaryName).append(" • ")
+                                                append("${group.proxies.size} ProxyIP")
+                                            },
+                                            fontFamily = MonoFontFamily,
+                                            fontSize = 11.sp,
+                                            color = if (isSelected) cs.tertiary else cs.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    if (isSelected) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.CheckCircle,
+                                            contentDescription = null,
+                                            tint = cs.tertiary,
+                                        )
+                                    }
                                 }
-                                if (isSelected) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.CheckCircle,
-                                        contentDescription = null,
-                                        tint = cs.primary,
-                                    )
+                            }
+                        }
+                    } else {
+                        items(combinedRegions, key = { it.code.ifBlank { "AUTO" } }) { item: EgressRegionItem ->
+                            val isSelected = item.code.equals(settings.egressRegion, ignoreCase = true)
+                            val primaryName = item.displayName(settings.language)
+                            val subtitleLine = when {
+                                item.code.isBlank() -> item.nameEn
+                                settings.language == AppLanguage.EN -> item.code
+                                else -> "${item.nameEn} (${item.code})"
+                            }
+                            Surface(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(MaterialTheme.shapes.medium)
+                                    .clickable {
+                                        onSelectRegion(item.code)
+                                        showRegionSheet = false
+                                    },
+                                shape = MaterialTheme.shapes.medium,
+                                color = if (isSelected) cs.primaryContainer else cs.surfaceContainer,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (isSelected) cs.primary else cs.outline.copy(alpha = 0.35f),
+                                ),
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(42.dp)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(if (isSelected) cs.primary.copy(alpha = 0.22f) else cs.surfaceContainerHigh),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            text = item.flag,
+                                            fontSize = 22.sp,
+                                        )
+                                    }
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = primaryName,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            color = if (isSelected) cs.onPrimaryContainer else cs.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            text = subtitleLine,
+                                            fontFamily = MonoFontFamily,
+                                            fontSize = 11.sp,
+                                            color = if (isSelected) cs.primary else cs.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    if (isSelected) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.CheckCircle,
+                                            contentDescription = null,
+                                            tint = cs.primary,
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -1530,12 +1701,14 @@ private fun ConnectionStageBanner(
 @Composable
 private fun RealDelayDashboardCard(
     realDelayState: RealDelayState,
+    targetHost: String,
     isCoreAlive: Boolean,
     onTestRealDelay: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val strings = LocalAppStrings.current
     val cs = MaterialTheme.colorScheme
+    val hostDisplay = targetHost.trim().ifBlank { "google.com" }
 
     val badgeColor = when (realDelayState) {
         is RealDelayState.Success -> when {
@@ -1549,10 +1722,10 @@ private fun RealDelayDashboardCard(
     }
 
     val subtitleText = when (realDelayState) {
-        is RealDelayState.Testing -> strings.realDelayTesting
-        is RealDelayState.Success -> strings.realDelayTapHint
-        is RealDelayState.Failure -> if (isCoreAlive) strings.realDelayFailed else strings.realDelayNeedConnect
-        is RealDelayState.Idle -> if (isCoreAlive) strings.realDelayTapHint else strings.realDelayNeedConnect
+        is RealDelayState.Testing -> "${strings.realDelayTesting} ($hostDisplay)"
+        is RealDelayState.Success -> "$hostDisplay • ${strings.realDelayTapHint}"
+        is RealDelayState.Failure -> if (isCoreAlive) "$hostDisplay • ${strings.realDelayFailed}" else strings.realDelayNeedConnect
+        is RealDelayState.Idle -> if (isCoreAlive) "$hostDisplay • ${strings.realDelayTapHint}" else strings.realDelayNeedConnect
     }
 
     Surface(

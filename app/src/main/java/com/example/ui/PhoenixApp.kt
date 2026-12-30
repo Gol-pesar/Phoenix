@@ -123,6 +123,7 @@ fun PhoenixApp(
     val bootstrapStatus by viewModel.bootstrapStatus.collectAsStateWithLifecycle()
     val connectionStage by viewModel.connectionStage.collectAsStateWithLifecycle()
     val realDelayState by viewModel.realDelayState.collectAsStateWithLifecycle()
+    val cfProxyScanState by viewModel.cfProxyScanState.collectAsStateWithLifecycle()
 
     val resolvedLanguage = settings.language
     val strings = remember(resolvedLanguage) { AppStringsProvider.get(resolvedLanguage) }
@@ -478,6 +479,7 @@ fun PhoenixApp(
                                     onTogglePsiphonCloudflare = { enabled -> viewModel.setPsiphonCloudflareEnabled(enabled) },
                                     onToggleMux = { enabled -> viewModel.updateMuxSettings(enabled, settings.muxConcurrency) },
                                     onSelectRegion = { code -> viewModel.setEgressRegion(code) },
+                                    onSelectCfCountry = { country -> viewModel.setCfSelectedCountry(country) },
                                     onOpenSettingsTab = { navigateToTab(ROUTE_SETTINGS) },
                                     onOpenAppsTab = { navigateToTab(ROUTE_APPS) },
                                     onCopyText = copyToClipboard,
@@ -490,11 +492,18 @@ fun PhoenixApp(
                                     lanIp = lanIp,
                                     upstreamTestState = upstreamTestState,
                                     scanProgress = scanProgress,
+                                    cfProxyScanState = cfProxyScanState,
                                     onToggleGhostMode = { enabled -> viewModel.setGhostModeEnabled(enabled) },
                                     onTogglePsiphonCloudflare = { enabled -> viewModel.setPsiphonCloudflareEnabled(enabled) },
                                     onSaveCloudflareWorker = { url, cleanIp, domain ->
                                         viewModel.updateCloudflareWorkerSettings(url, cleanIp, domain)
                                     },
+                                    onScanCfProxyIps = { url, cleanIp, domain ->
+                                        viewModel.scanCloudflareProxyIps(url, cleanIp, domain)
+                                    },
+                                    onSelectCfCountry = { country -> viewModel.setCfSelectedCountry(country) },
+                                    onSaveRealDelayHost = { host -> viewModel.updateRealDelayHost(host) },
+                                    onToggleWavingFlagBg = { enabled -> viewModel.setWavingFlagBackgroundEnabled(enabled) },
                                     onRefreshLanIp = { viewModel.refreshLanIp() },
                                     onSaveLanProxy = { enabled, socks, http ->
                                         viewModel.updateLanProxy(enabled, socks, http)

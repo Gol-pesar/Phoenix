@@ -10,6 +10,7 @@ object PhoenixVpnIpc {
     const val ACTION_TELEMETRY_UPDATE = "com.example.vpn.IPC_TELEMETRY_UPDATE"
     const val ACTION_LOG_APPEND = "com.example.vpn.IPC_LOG_APPEND"
     const val ACTION_LOGS_CLEARED = "com.example.vpn.IPC_LOGS_CLEARED"
+    const val ACTION_CF_PROXY_GROUPS_UPDATE = "com.example.vpn.IPC_CF_PROXY_GROUPS_UPDATE"
 
     // Start intent extras (UI process -> :vpn process)
     const val EXTRA_CONFIG_FILE_PATH = "extra_config_file_path"
@@ -28,6 +29,8 @@ object PhoenixVpnIpc {
     const val EXTRA_CF_WORKER_URL = "extra_cf_worker_url"
     const val EXTRA_CF_CLEAN_IP = "extra_cf_clean_ip"
     const val EXTRA_CF_PROXYIP_DOMAIN = "extra_cf_proxyip_domain"
+    const val EXTRA_CF_SELECTED_COUNTRY = "extra_cf_selected_country"
+    const val EXTRA_CF_PROXY_GROUPS_JSON = "extra_cf_proxy_groups_json"
     const val EXTRA_MUX_ENABLED = "extra_mux_enabled"
     const val EXTRA_MUX_CONCURRENCY = "extra_mux_concurrency"
 

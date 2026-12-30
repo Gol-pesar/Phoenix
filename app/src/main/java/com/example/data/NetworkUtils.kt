@@ -98,13 +98,14 @@ object NetworkUtils {
 
     /**
      * Measures true end-to-end round-trip latency ("Real Delay") through the live Psiphon tunnel's
-     * local HTTP or SOCKS5 proxy by racing lightweight 204 endpoints concurrently and returning
-     * the fastest verified tunnel response. Works in both Connected and Ghost Standby modes.
+     * local HTTP or SOCKS5 proxy directly against the user's configured target domain (default: `google.com`).
+     * Works in both Connected and Ghost Standby modes.
      */
     suspend fun measureRealTunnelDelay(
         httpPort: Int,
         socksPort: Int,
-        timeoutMs: Int = 4_500,
+        targetHost: String = "google.com",
+        timeoutMs: Int = 5_000,
     ): ProxyTestResult = withContext(Dispatchers.IO) {
         val primaryProxy = when {
             httpPort in 1..65535 -> Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", httpPort))
@@ -117,14 +118,37 @@ object NetworkUtils {
             null
         }
 
-        // Single-RTT HTTP 204 endpoints over the encrypted Psiphon tunnel avoid double-TLS handshake inflation,
-        // with HTTPS 204 raced simultaneously as backup.
+        val rawTarget = targetHost.trim().ifBlank { "google.com" }
+        val candidateUrls: List<Pair<String, String>> = if (
+            rawTarget.startsWith("https://", ignoreCase = true) ||
+            rawTarget.startsWith("http://", ignoreCase = true)
+        ) {
+            listOf("GET" to rawTarget)
+        } else {
+            val cleanHost = rawTarget.substringBefore('/').trim()
+            val isGoogle = cleanHost.equals("google.com", ignoreCase = true) ||
+                cleanHost.equals("www.google.com", ignoreCase = true) ||
+                cleanHost.endsWith(".google.com", ignoreCase = true)
+            if (isGoogle) {
+                listOf(
+                    "GET" to "https://$cleanHost/generate_204",
+                    "GET" to "http://$cleanHost/generate_204",
+                )
+            } else {
+                listOf(
+                    "HEAD" to "https://$cleanHost/",
+                    "GET" to "http://$cleanHost/",
+                )
+            }
+        }
+
         val targets = buildList {
-            add(primaryProxy to "http://www.gstatic.com/generate_204")
-            add(primaryProxy to "http://cp.cloudflare.com/generate_204")
-            add(primaryProxy to "https://www.gstatic.com/generate_204")
+            for ((method, url) in candidateUrls) {
+                add(Triple(primaryProxy, method, url))
+            }
             if (secondaryProxy != null) {
-                add(secondaryProxy to "http://www.gstatic.com/generate_204")
+                val (firstMethod, firstUrl) = candidateUrls.first()
+                add(Triple(secondaryProxy, firstMethod, firstUrl))
             }
         }
 
@@ -133,13 +157,13 @@ object NetworkUtils {
         val remaining = java.util.concurrent.atomic.AtomicInteger(targets.size)
 
         coroutineScope {
-            val jobs = targets.map { (proxy, endpoint) ->
+            val jobs = targets.map { (proxy, method, endpoint) ->
                 launch(Dispatchers.IO) {
                     var conn: HttpURLConnection? = null
                     try {
                         val startNs = System.nanoTime()
                         conn = (URL(endpoint).openConnection(proxy) as HttpURLConnection).apply {
-                            requestMethod = "GET"
+                            requestMethod = method
                             connectTimeout = timeoutMs
                             readTimeout = timeoutMs
                             useCaches = false

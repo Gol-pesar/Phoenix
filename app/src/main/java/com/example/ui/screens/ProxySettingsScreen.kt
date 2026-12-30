@@ -73,6 +73,8 @@ import androidx.compose.ui.unit.sp
 import com.example.i18n.LocalAppStrings
 import com.example.i18n.PhoenixStrings
 import com.example.model.AppLanguage
+import com.example.model.CfProxyScanState
+import com.example.model.EgressRegions
 import com.example.model.FrontingCdnProvider
 import com.example.model.IpScanProgress
 import com.example.model.LanguagePreference
@@ -112,9 +114,14 @@ fun ProxySettingsScreen(
     lanIp: String,
     upstreamTestState: UpstreamTestState,
     scanProgress: IpScanProgress,
+    cfProxyScanState: CfProxyScanState,
     onToggleGhostMode: (Boolean) -> Unit,
     onTogglePsiphonCloudflare: (Boolean) -> Unit,
     onSaveCloudflareWorker: (workerUrl: String, cleanIp: String, proxyIpDomain: String) -> Unit,
+    onScanCfProxyIps: (workerUrl: String, cleanIp: String, proxyIpDomain: String) -> Unit,
+    onSelectCfCountry: (String) -> Unit,
+    onSaveRealDelayHost: (String) -> Unit,
+    onToggleWavingFlagBg: (Boolean) -> Unit,
     onRefreshLanIp: () -> Unit,
     onSaveLanProxy: (enabled: Boolean, socksPort: Int, httpPort: Int) -> Unit,
     onSaveUpstreamProxy: (
@@ -202,6 +209,8 @@ fun ProxySettingsScreen(
     var cfWorkerUrlText by remember(settings.cfWorkerUrl) { mutableStateOf(settings.cfWorkerUrl) }
     var cfCleanIpText by remember(settings.cfCleanIp) { mutableStateOf(settings.cfCleanIp) }
     var cfProxyIpDomainText by remember(settings.cfProxyIpDomain) { mutableStateOf(settings.cfProxyIpDomain) }
+    var realDelayHostText by remember(settings.realDelayHost) { mutableStateOf(settings.realDelayHost) }
+    val cfProxyGroups = remember(settings.cfCachedProxyGroupsJson) { settings.parsedCfProxyGroups() }
 
     var showCoreConfigDialog by remember { mutableStateOf(false) }
     var showImportUrlDialog by remember { mutableStateOf(false) }
@@ -447,19 +456,195 @@ fun ProxySettingsScreen(
                                         .testTag("cf_proxyip_domain_input"),
                                 )
 
-                                Button(
-                                    onClick = {
-                                        onSaveCloudflareWorker(
-                                            cfWorkerUrlText,
-                                            cfCleanIpText,
-                                            cfProxyIpDomainText,
-                                        )
-                                    },
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .testTag("cf_worker_save_button"),
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 ) {
-                                    Text(strings.save)
+                                    OutlinedButton(
+                                        onClick = {
+                                            onSaveCloudflareWorker(
+                                                cfWorkerUrlText,
+                                                cfCleanIpText,
+                                                cfProxyIpDomainText,
+                                            )
+                                        },
+                                        modifier = Modifier
+                                            .weight(0.85f)
+                                            .testTag("cf_worker_save_button"),
+                                    ) {
+                                        Text(strings.save)
+                                    }
+
+                                    Button(
+                                        onClick = {
+                                            onScanCfProxyIps(
+                                                cfWorkerUrlText,
+                                                cfCleanIpText,
+                                                cfProxyIpDomainText,
+                                            )
+                                        },
+                                        enabled = cfProxyScanState !is CfProxyScanState.Scanning,
+                                        modifier = Modifier
+                                            .weight(1.35f)
+                                            .testTag("cf_scan_proxyips_button"),
+                                    ) {
+                                        if (cfProxyScanState is CfProxyScanState.Scanning) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(16.dp),
+                                                strokeWidth = 2.dp,
+                                                color = cs.onPrimary,
+                                            )
+                                            Spacer(Modifier.width(8.dp))
+                                            Text(
+                                                text = strings.cfScanningProxyIps,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        } else {
+                                            Icon(
+                                                imageVector = PhoenixIcons.Public,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                            Spacer(Modifier.width(6.dp))
+                                            Text(
+                                                text = strings.cfScanProxyIpsBtn,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                }
+
+                                if (cfProxyScanState is CfProxyScanState.Failure) {
+                                    Text(
+                                        text = cfProxyScanState.reason,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = cs.error,
+                                    )
+                                }
+
+                                HorizontalDivider(color = cs.outline.copy(alpha = 0.25f))
+
+                                if (cfProxyGroups.isEmpty()) {
+                                    Text(
+                                        text = strings.cfProxyEmptyHint,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = cs.onSurfaceVariant,
+                                    )
+                                } else {
+                                    val totalIps = cfProxyGroups.sumOf { it.proxies.size }
+                                    Text(
+                                        text = String.format(strings.cfProxyCountriesTitle, cfProxyGroups.size, totalIps),
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.Bold,
+                                        color = cs.tertiary,
+                                    )
+
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        FilterChip(
+                                            selected = settings.cfSelectedCountry.isBlank(),
+                                            onClick = { onSelectCfCountry("") },
+                                            label = {
+                                                Text(
+                                                    text = "\uD83C\uDF10 ${strings.cfProxyMixedAll}",
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                )
+                                            },
+                                            modifier = Modifier.testTag("cf_country_mixed"),
+                                        )
+                                        cfProxyGroups.forEach { group ->
+                                            val code = group.regionCode
+                                            val regionItem = if (code.length == 2) EgressRegions.findByCode(code) else null
+                                            val fullName = regionItem?.displayName(settings.language) ?: group.countryLabel
+                                            val flag = if (code.length == 2) EgressRegions.flagForCode(code) else "\uD83C\uDF10"
+                                            val keyToStore = code.ifBlank { group.countryLabel }
+                                            val isSelected = settings.cfSelectedCountry.equals(keyToStore, ignoreCase = true) ||
+                                                settings.cfSelectedCountry.equals(group.countryLabel, ignoreCase = true)
+                                            FilterChip(
+                                                selected = isSelected,
+                                                onClick = { onSelectCfCountry(keyToStore) },
+                                                label = {
+                                                    Text(
+                                                        text = "$flag $fullName (${group.proxies.size})",
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                    )
+                                                },
+                                                modifier = Modifier.testTag("cf_country_${keyToStore.lowercase()}"),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Real Delay Target Domain Card (default: google.com)
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = MaterialTheme.shapes.large,
+                            color = cs.surfaceContainer,
+                            border = BorderStroke(1.dp, cs.outline.copy(alpha = 0.4f)),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(40.dp)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(cs.primary.copy(alpha = 0.16f)),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(
+                                            imageVector = PhoenixIcons.NetworkCheck,
+                                            contentDescription = strings.realDelayDomainTitle,
+                                            tint = cs.primary,
+                                            modifier = Modifier.size(22.dp),
+                                        )
+                                    }
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = strings.realDelayDomainTitle,
+                                            style = MaterialTheme.typography.titleMedium,
+                                            color = cs.onSurface,
+                                        )
+                                        Text(
+                                            text = strings.realDelayDomainSubtitle,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = cs.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    OutlinedTextField(
+                                        value = realDelayHostText,
+                                        onValueChange = { realDelayHostText = it },
+                                        label = { Text(strings.realDelayDomainLabel) },
+                                        singleLine = true,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("real_delay_host_input"),
+                                    )
+                                    Button(
+                                        onClick = { onSaveRealDelayHost(realDelayHostText) },
+                                        modifier = Modifier.testTag("real_delay_host_save_button"),
+                                    ) {
+                                        Text(strings.save)
+                                    }
                                 }
                             }
                         }
@@ -1076,6 +1261,58 @@ fun ProxySettingsScreen(
                                             }
                                         }
                                     }
+                                }
+
+                                HorizontalDivider(color = cs.outline.copy(alpha = 0.28f))
+
+                                // Waving Country Flag Background Switch inside Theme Settings
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .clickable { onToggleWavingFlagBg(!settings.wavingFlagBackgroundEnabled) }
+                                        .padding(vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(40.dp)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(
+                                                if (settings.wavingFlagBackgroundEnabled) {
+                                                    cs.tertiary.copy(alpha = 0.16f)
+                                                } else {
+                                                    cs.surfaceContainerHigh
+                                                },
+                                            ),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(
+                                            imageVector = PhoenixIcons.Public,
+                                            contentDescription = strings.wavingFlagBgTitle,
+                                            tint = if (settings.wavingFlagBackgroundEnabled) cs.tertiary else cs.onSurfaceVariant,
+                                            modifier = Modifier.size(21.dp),
+                                        )
+                                    }
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = strings.wavingFlagBgTitle,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = cs.onSurface,
+                                        )
+                                        Text(
+                                            text = strings.wavingFlagBgSubtitle,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = cs.onSurfaceVariant,
+                                        )
+                                    }
+                                    Switch(
+                                        checked = settings.wavingFlagBackgroundEnabled,
+                                        onCheckedChange = onToggleWavingFlagBg,
+                                        modifier = Modifier.testTag("waving_flag_bg_switch"),
+                                    )
                                 }
                             }
                         }

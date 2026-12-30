@@ -53,8 +53,10 @@ class PhoenixTun2Socks(
         private const val TCP_PSH = 0x08
         private const val TCP_ACK = 0x10
 
-        private const val MSS = 1360
+        private const val MSS = 1400
         private const val LOCAL_WINDOW = 65_535
+        private const val LOCAL_WINDOW_SCALE = 4 // 65,535 << 4 = ~1 MB receive window
+        private const val MAX_OUTBOUND_QUEUE_BYTES = 1_572_864 // 1.5 MB per flow before backpressure
         private const val SOCKS_CONNECT_TIMEOUT_MS = 9_000
         private const val DNS_TIMEOUT_MS = 4_500
         private const val SESSION_IDLE_TIMEOUT_MS = 120_000L
@@ -102,6 +104,8 @@ class PhoenixTun2Socks(
         initialClientNextSeq: Long,
         initialServerSeq: Long,
         initialClientWindow: Int,
+        val clientWindowShift: Int,
+        val wscaleEnabled: Boolean,
     ) {
         @Volatile
         var state: TcpState = TcpState.CONNECTING_SOCKS
@@ -136,6 +140,19 @@ class PhoenixTun2Socks(
         val stateLock = Any()
         val windowLock = Object()
         val outOfOrder = TreeMap<Long, ByteArray>()
+
+        // Async outbound queue so a slow SOCKS5 flow NEVER blocks the single phoenix-tun-reader thread
+        val outboundQueue = ConcurrentLinkedQueue<ByteArray>()
+        val outboundQueuedBytes = AtomicInteger(0)
+        val outboundDrainActive = AtomicBoolean(false)
+        val outboundShutdownPending = AtomicBoolean(false)
+
+        fun advertisedLocalWindow(): Int {
+            val scale = if (wscaleEnabled) LOCAL_WINDOW_SCALE else 0
+            val maxBytes = LOCAL_WINDOW shl scale
+            val remaining = (maxBytes - outboundQueuedBytes.get()).coerceIn(0, maxBytes)
+            return (remaining ushr scale).coerceIn(0, LOCAL_WINDOW)
+        }
     }
 
     private data class CachedDnsEntry(
@@ -385,6 +402,7 @@ class PhoenixTun2Socks(
 
             val clientIpBytes = pkt.copyOfRange(12, 16)
             val remoteIpBytes = pkt.copyOfRange(16, 20)
+            val parsedWScale = parseTcpWindowScaleOption(pkt, ihl, dataOffset)
             val serverIsn = Random.nextInt(100_000, Int.MAX_VALUE).toLong() and 0xFFFFFFFFL
             val session = TcpSession(
                 key = key,
@@ -393,6 +411,8 @@ class PhoenixTun2Socks(
                 initialClientNextSeq = (seq + 1L) and 0xFFFFFFFFL,
                 initialServerSeq = serverIsn,
                 initialClientWindow = window,
+                clientWindowShift = if (parsedWScale >= 0) parsedWScale else 0,
+                wscaleEnabled = parsedWScale >= 0,
             )
             sessions[key] = session
 
@@ -452,7 +472,8 @@ class PhoenixTun2Socks(
                         session.clientNextSeq = (session.clientNextSeq + 1L) and 0xFFFFFFFFL
                     }
                     sendTcpControl(session, TCP_ACK)
-                    runCatching { session.socket?.shutdownOutput() }
+                    session.outboundShutdownPending.set(true)
+                    scheduleOutboundDrain(session)
                 }
                 shouldCloseNow = session.serverFinSent
             }
@@ -464,6 +485,28 @@ class PhoenixTun2Socks(
             sessions.remove(key)
             closeSession(session, sendRst = false)
         }
+    }
+
+    private fun parseTcpWindowScaleOption(pkt: ByteArray, ihl: Int, dataOffset: Int): Int {
+        var optIdx = ihl + 20
+        val optEnd = ihl + dataOffset
+        while (optIdx < optEnd) {
+            val kind = pkt[optIdx].toInt() and 0xFF
+            when (kind) {
+                0 -> return -1 // End of Option List
+                1 -> optIdx++ // NOP
+                else -> {
+                    if (optIdx + 1 >= optEnd) return -1
+                    val optLen = pkt[optIdx + 1].toInt() and 0xFF
+                    if (optLen < 2 || optIdx + optLen > optEnd) return -1
+                    if (kind == 3 && optLen == 3) {
+                        return (pkt[optIdx + 2].toInt() and 0xFF).coerceIn(0, 14)
+                    }
+                    optIdx += optLen
+                }
+            }
+        }
+        return -1
     }
 
     private fun handleClientTcpData(session: TcpSession, packetSeq: Long, payload: ByteArray) {
@@ -507,25 +550,77 @@ class PhoenixTun2Socks(
                 }
                 else -> {
                     // Out-of-order future segment
-                    if (session.outOfOrder.size < 24) {
+                    if (session.outOfOrder.size < 48) {
                         session.outOfOrder[packetSeq] = payload
                     }
+                }
+            }
+            if (toForward.isNotEmpty()) {
+                for (chunk in toForward) {
+                    session.outboundQueue.offer(chunk)
+                    session.outboundQueuedBytes.addAndGet(chunk.size)
                 }
             }
             sendTcpControl(session, TCP_ACK)
         }
 
         if (toForward.isNotEmpty()) {
-            val out = session.socketOut ?: return
-            try {
-                for (chunk in toForward) {
+            scheduleOutboundDrain(session)
+        }
+    }
+
+    private fun scheduleOutboundDrain(session: TcpSession) {
+        if (!running.get() || session.state == TcpState.CLOSED) return
+        if (!session.outboundDrainActive.compareAndSet(false, true)) return
+        runCatching {
+            workerPool.execute { drainSessionOutbound(session) }
+        }.onFailure {
+            session.outboundDrainActive.set(false)
+        }
+    }
+
+    private fun drainSessionOutbound(session: TcpSession) {
+        try {
+            while (running.get() && session.state != TcpState.CLOSED) {
+                val out = session.socketOut ?: break
+                var wroteAny = false
+                var drainedBytes = 0
+                while (running.get() && session.state != TcpState.CLOSED) {
+                    val chunk = session.outboundQueue.poll() ?: break
                     out.write(chunk)
+                    val remaining = session.outboundQueuedBytes.addAndGet(-chunk.size)
+                    drainedBytes += chunk.size
+                    wroteAny = true
+                    // If the flow was previously throttled near zero window, send a window update ACK once space frees
+                    if (drainedBytes >= 32_768 && remaining < MAX_OUTBOUND_QUEUE_BYTES / 2) {
+                        drainedBytes = 0
+                        synchronized(session.stateLock) {
+                            if (session.state != TcpState.CLOSED) {
+                                sendTcpControl(session, TCP_ACK)
+                            }
+                        }
+                    }
                 }
-                out.flush()
-            } catch (_: Exception) {
-                sessions.remove(session.key)
-                closeSession(session, sendRst = true)
+                if (wroteAny) {
+                    out.flush()
+                    session.lastActivityMs = System.currentTimeMillis()
+                }
+                if (session.outboundShutdownPending.get() && session.outboundQueue.isEmpty()) {
+                    if (session.outboundShutdownPending.compareAndSet(true, false)) {
+                        runCatching { session.socket?.shutdownOutput() }
+                    }
+                }
+                session.outboundDrainActive.set(false)
+                // Re-check race: if new packets arrived right before clearing outboundDrainActive, re-acquire
+                val hasMore = session.outboundQueue.isNotEmpty() || session.outboundShutdownPending.get()
+                if (!hasMore || !session.outboundDrainActive.compareAndSet(false, true)) {
+                    break
+                }
             }
+        } catch (_: Exception) {
+            session.outboundDrainActive.set(false)
+            sessions.remove(session.key)
+            closeSession(session, sendRst = true)
         }
     }
 
@@ -540,6 +635,11 @@ class PhoenixTun2Socks(
             if (!running.get() || session.state == TcpState.CLOSED) {
                 runCatching { sock.close() }
                 return
+            }
+            runCatching {
+                sock.receiveBufferSize = 262_144
+                sock.sendBufferSize = 262_144
+                sock.keepAlive = true
             }
             session.socket = sock
             session.socketOut = sock.getOutputStream()
@@ -560,37 +660,47 @@ class PhoenixTun2Socks(
                     flags = TCP_SYN or TCP_ACK,
                     window = LOCAL_WINDOW,
                     includeMssOption = true,
+                    wscaleShift = if (session.wscaleEnabled) LOCAL_WINDOW_SCALE else -1,
                 )
                 session.serverSeq = (session.serverSeq + 1L) and 0xFFFFFFFFL
             }
 
             // Stream data from remote server (via Psiphon SOCKS5) back to the Android kernel TUN
-            val input = BufferedInputStream(sock.getInputStream(), 16_384)
-            val readBuf = ByteArray(MSS)
+            // Read large bursts (up to 16 * MSS) and segment smoothly to maximize sustained throughput.
+            val input = BufferedInputStream(sock.getInputStream(), 65_536)
+            val burstBuf = ByteArray(MSS * 16)
             while (running.get() && session.state != TcpState.CLOSED) {
-                val n = input.read(readBuf)
+                val n = input.read(burstBuf)
                 if (n < 0) break
                 if (n == 0) continue
 
                 session.lastActivityMs = System.currentTimeMillis()
-                waitForClientWindow(session, n)
-                if (!running.get() || session.state == TcpState.CLOSED) break
+                var offset = 0
+                while (offset < n && running.get() && session.state != TcpState.CLOSED) {
+                    val segLen = (n - offset).coerceAtMost(MSS)
+                    waitForClientWindow(session, segLen)
+                    if (!running.get() || session.state == TcpState.CLOSED) break
+                    val isLastSeg = (offset + segLen) >= n
+                    val segFlags = if (isLastSeg) (TCP_PSH or TCP_ACK) else TCP_ACK
 
-                synchronized(session.stateLock) {
-                    if (session.state == TcpState.CLOSED) break
-                    sendTcpPacket(
-                        srcIp = session.remoteIpBytes,
-                        srcPort = session.key.dstPort,
-                        dstIp = session.clientIpBytes,
-                        dstPort = session.key.srcPort,
-                        seq = session.serverSeq,
-                        ack = session.clientNextSeq,
-                        flags = TCP_PSH or TCP_ACK,
-                        window = LOCAL_WINDOW,
-                        payload = readBuf,
-                        payloadLen = n,
-                    )
-                    session.serverSeq = (session.serverSeq + n.toLong()) and 0xFFFFFFFFL
+                    synchronized(session.stateLock) {
+                        if (session.state == TcpState.CLOSED) break
+                        sendTcpPacket(
+                            srcIp = session.remoteIpBytes,
+                            srcPort = session.key.dstPort,
+                            dstIp = session.clientIpBytes,
+                            dstPort = session.key.srcPort,
+                            seq = session.serverSeq,
+                            ack = session.clientNextSeq,
+                            flags = segFlags,
+                            window = session.advertisedLocalWindow(),
+                            payload = burstBuf,
+                            payloadOffset = offset,
+                            payloadLen = segLen,
+                        )
+                        session.serverSeq = (session.serverSeq + segLen.toLong()) and 0xFFFFFFFFL
+                    }
+                    offset += segLen
                 }
             }
 
@@ -607,7 +717,7 @@ class PhoenixTun2Socks(
                         seq = session.serverSeq,
                         ack = session.clientNextSeq,
                         flags = TCP_FIN or TCP_ACK,
-                        window = LOCAL_WINDOW,
+                        window = session.advertisedLocalWindow(),
                     )
                     session.serverSeq = (session.serverSeq + 1L) and 0xFFFFFFFFL
                 }
@@ -619,16 +729,32 @@ class PhoenixTun2Socks(
     }
 
     private fun waitForClientWindow(session: TcpSession, neededBytes: Int) {
-        val deadline = System.currentTimeMillis() + 6_000L
+        val startMs = System.currentTimeMillis()
+        val deadline = startMs + 2_500L
+        var probedZeroWindow = false
         while (running.get() && session.state != TcpState.CLOSED) {
             val inFlight = (session.serverSeq - session.clientAckedSeq).toInt().coerceAtLeast(0)
-            val advertised = session.clientWindow.coerceAtLeast(0)
-            if (inFlight + neededBytes <= advertised || (advertised == 0 && System.currentTimeMillis() >= deadline)) {
+            val rawWin = session.clientWindow.coerceAtLeast(0)
+            val scaledWin = if (rawWin == 0) {
+                0L
+            } else {
+                (rawWin.toLong() shl session.clientWindowShift).coerceAtLeast(65_535L)
+            }
+            if (inFlight.toLong() + neededBytes.toLong() <= scaledWin) {
                 return
             }
-            if (System.currentTimeMillis() >= deadline) return
+            val now = System.currentTimeMillis()
+            if (now >= deadline) return
+            if (rawWin == 0 && !probedZeroWindow && now - startMs >= 350L) {
+                probedZeroWindow = true
+                synchronized(session.stateLock) {
+                    if (session.state != TcpState.CLOSED) {
+                        sendTcpControl(session, TCP_ACK)
+                    }
+                }
+            }
             synchronized(session.windowLock) {
-                runCatching { session.windowLock.wait(25L) }
+                runCatching { session.windowLock.wait(15L) }
             }
         }
     }
@@ -651,6 +777,9 @@ class PhoenixTun2Socks(
             }
             session.outOfOrder.clear()
         }
+        session.outboundQueue.clear()
+        session.outboundQueuedBytes.set(0)
+        session.outboundShutdownPending.set(false)
         synchronized(session.windowLock) {
             session.windowLock.notifyAll()
         }
@@ -944,7 +1073,7 @@ class PhoenixTun2Socks(
             seq = session.serverSeq,
             ack = session.clientNextSeq,
             flags = flags,
-            window = LOCAL_WINDOW,
+            window = session.advertisedLocalWindow(),
         )
     }
 
@@ -958,10 +1087,17 @@ class PhoenixTun2Socks(
         flags: Int,
         window: Int,
         payload: ByteArray? = null,
+        payloadOffset: Int = 0,
         payloadLen: Int = 0,
         includeMssOption: Boolean = false,
+        wscaleShift: Int = -1,
     ) {
-        val tcpHeaderLen = if (includeMssOption) 24 else 20
+        val includeWscale = includeMssOption && wscaleShift >= 0
+        val tcpHeaderLen = when {
+            includeWscale -> 28 // 20 base + 4 MSS + 1 NOP + 3 WScale
+            includeMssOption -> 24
+            else -> 20
+        }
         val tcpLen = tcpHeaderLen + payloadLen
         val totalLen = 20 + tcpLen
         val pkt = ByteArray(totalLen)
@@ -982,9 +1118,15 @@ class PhoenixTun2Socks(
             pkt[40] = 0x02 // Kind = MSS
             pkt[41] = 0x04 // Length = 4
             writeU16(pkt, 42, MSS)
+            if (includeWscale) {
+                pkt[44] = 0x01 // Kind = NOP (alignment)
+                pkt[45] = 0x03 // Kind = Window Scale
+                pkt[46] = 0x03 // Length = 3
+                pkt[47] = wscaleShift.coerceIn(0, 14).toByte()
+            }
         }
         if (payload != null && payloadLen > 0) {
-            System.arraycopy(payload, 0, pkt, 20 + tcpHeaderLen, payloadLen)
+            System.arraycopy(payload, payloadOffset, pkt, 20 + tcpHeaderLen, payloadLen)
         }
 
         val tcpChecksum = computeTransportChecksum(srcIp, dstIp, IP_PROTO_TCP, pkt, 20, tcpLen)

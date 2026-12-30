@@ -1,6 +1,8 @@
 package com.example.vpn
 
+import android.net.Network
 import android.util.Base64
+import com.example.model.CloudflareProxyCountryGroup
 import com.example.model.LogLevel
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -54,6 +56,8 @@ class CloudflareWorkerBridge(
     private val cleanCfIp: String,
     private val proxyIpDomain: String,
     private val preferredRegionCode: String,
+    private val selectedCountry: String = "",
+    private val onProxyGroupsDiscovered: (List<CloudflareProxyCountryGroup>) -> Unit = {},
     private val onLog: (LogLevel, String) -> Unit,
     private val onBytesUpdate: (sent: Long, received: Long) -> Unit,
 ) {
@@ -68,7 +72,7 @@ class CloudflareWorkerBridge(
         private const val RESOLVE_TIMEOUT_MS = 12_000
         private const val RELAY_BUFFER_SIZE = 32 * 1024
         private const val WS_PING_INTERVAL_SEC = 20L
-        private const val MAX_PROXY_IPS = 8
+        private const val MAX_PROXY_IPS = 12
 
         private val secureRandom = SecureRandom()
 
@@ -151,6 +155,249 @@ class CloudflareWorkerBridge(
             System.arraycopy(encryptedBody, 0, packet, key.size, encryptedBody.size)
             return packet
         }
+
+        fun extractTwoLetterCodeStatic(countryLabel: String): String {
+            val m = Regex("""\(([A-Za-z]{2})\)""").find(countryLabel)
+            val found = m?.groupValues?.getOrNull(1)?.uppercase().orEmpty()
+            if (found.length == 2 && found.all { it in 'A'..'Z' }) return found
+            val trimmed = countryLabel.trim().uppercase()
+            if (trimmed.length == 2 && trimmed.all { it in 'A'..'Z' }) return trimmed
+            return ""
+        }
+
+        /**
+         * Standalone ProxyIP country fetcher callable from UI Settings (both when connected via local
+         * SOCKS5 OR directly over HTTPS when disconnected) to categorize all IPs behind `proxyIpDomain`.
+         */
+        fun fetchCategorizedProxyIps(
+            workerUrl: String,
+            cleanCfIp: String,
+            proxyIpDomain: String,
+            socksPort: Int? = null,
+            directNetwork: Network? = null,
+            timeoutMs: Int = RESOLVE_TIMEOUT_MS,
+        ): List<CloudflareProxyCountryGroup> {
+            val trimmedWorker = workerUrl.trim().ifBlank { DEFAULT_WORKER_URL }
+            val normalized = when {
+                trimmedWorker.startsWith("wss://", true) || trimmedWorker.startsWith("ws://", true) -> trimmedWorker
+                trimmedWorker.startsWith("https://", true) -> "wss://" + trimmedWorker.substring(8)
+                trimmedWorker.startsWith("http://", true) -> "ws://" + trimmedWorker.substring(7)
+                else -> "wss://$trimmedWorker"
+            }
+            val uri = runCatching { URI(normalized) }.getOrNull()
+            val isTls = !normalized.startsWith("ws://", true)
+            val host = uri?.host?.takeIf { it.isNotBlank() }
+                ?: normalized.substringAfter("://").substringBefore("/").substringBefore(":")
+            val port = uri?.port?.takeIf { it in 1..65535 } ?: if (isTls) 443 else 80
+            val cleanIp = cleanCfIp.trim()
+            val connectHost = cleanIp.ifBlank { host }
+            val domain = proxyIpDomain.trim().ifBlank { DEFAULT_PROXYIP_DOMAIN }
+            val encodedDomain = runCatching { URLEncoder.encode(domain, "UTF-8") }.getOrDefault(domain)
+            val requestPath = "/resolve-proxies?domain=$encodedDomain"
+
+            var sock: Socket? = null
+            try {
+                sock = if (socksPort != null && socksPort > 0) {
+                    openSocks5SocketStatic(
+                        socksPort = socksPort,
+                        targetHost = connectHost,
+                        targetPort = port,
+                        sniHost = host,
+                        isTls = isTls,
+                        allowUntrustedCert = cleanIp.isNotEmpty(),
+                        timeoutMs = timeoutMs,
+                    )
+                } else {
+                    val raw = directNetwork?.socketFactory?.createSocket() ?: Socket()
+                    raw.tcpNoDelay = true
+                    raw.soTimeout = timeoutMs
+                    raw.connect(InetSocketAddress(connectHost, port), timeoutMs)
+                    if (!isTls) {
+                        raw
+                    } else {
+                        val factory = if (cleanIp.isNotEmpty()) trustAllSslFactory else defaultSslFactory
+                        val ssl = factory.createSocket(raw, host, port, true) as SSLSocket
+                        ssl.tcpNoDelay = true
+                        ssl.soTimeout = timeoutMs
+                        runCatching {
+                            val params = ssl.sslParameters
+                            params.serverNames = listOf(SNIHostName(host))
+                            if (cleanIp.isEmpty()) params.endpointIdentificationAlgorithm = "HTTPS"
+                            ssl.sslParameters = params
+                        }
+                        ssl.startHandshake()
+                        ssl
+                    }
+                }
+
+                val out = BufferedOutputStream(sock.getOutputStream())
+                val req = buildString {
+                    append("GET ").append(requestPath).append(" HTTP/1.1\r\n")
+                    append("Host: ").append(host).append("\r\n")
+                    append("User-Agent: Phoenix-CF/1.0\r\n")
+                    append("Accept: application/json\r\n")
+                    append("Connection: close\r\n\r\n")
+                }
+                out.write(req.toByteArray(Charsets.US_ASCII))
+                out.flush()
+
+                val resp = readHttpBodyStatic(sock.getInputStream())
+                if (resp.first != 200 || resp.second.isBlank()) {
+                    throw IOException("Worker HTTP ${resp.first}")
+                }
+                val json = JSONObject(resp.second)
+                val arr = json.optJSONArray("list") ?: return emptyList()
+                val grouped = LinkedHashMap<String, MutableList<String>>()
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    val country = item.optString("country", "Unknown (??)").ifBlank { "Unknown (??)" }
+                    val proxy = item.optString("proxy", "").trim()
+                    if (proxy.isNotEmpty()) {
+                        grouped.getOrPut(country) { mutableListOf() }.add(proxy)
+                    }
+                }
+                return grouped.entries.map { (label, proxies) ->
+                    CloudflareProxyCountryGroup(
+                        countryLabel = label,
+                        regionCode = extractTwoLetterCodeStatic(label),
+                        proxies = proxies.distinct(),
+                    )
+                }.sortedByDescending { it.proxies.size }
+            } finally {
+                runCatching { sock?.close() }
+            }
+        }
+
+        private fun openSocks5SocketStatic(
+            socksPort: Int,
+            targetHost: String,
+            targetPort: Int,
+            sniHost: String,
+            isTls: Boolean,
+            allowUntrustedCert: Boolean,
+            timeoutMs: Int,
+        ): Socket {
+            val raw = Socket()
+            raw.tcpNoDelay = true
+            raw.soTimeout = timeoutMs
+            raw.connect(InetSocketAddress("127.0.0.1", socksPort), timeoutMs)
+            try {
+                val out = raw.getOutputStream()
+                val inp = DataInputStream(raw.getInputStream())
+                out.write(byteArrayOf(0x05, 0x01, 0x00))
+                out.flush()
+                val v = inp.readUnsignedByte()
+                val m = inp.readUnsignedByte()
+                if (v != 5 || m != 0) throw IOException("SOCKS5 greeting failed ($v/$m)")
+
+                val hostBytes = targetHost.toByteArray(Charsets.UTF_8)
+                val req = ByteArrayOutputStream(8 + hostBytes.size)
+                req.write(0x05); req.write(0x01); req.write(0x00); req.write(0x03)
+                req.write(hostBytes.size); req.write(hostBytes)
+                req.write((targetPort ushr 8) and 0xFF); req.write(targetPort and 0xFF)
+                out.write(req.toByteArray())
+                out.flush()
+
+                val rv = inp.readUnsignedByte()
+                val rc = inp.readUnsignedByte()
+                inp.readUnsignedByte()
+                val atyp = inp.readUnsignedByte()
+                if (rv != 5 || rc != 0) throw IOException("SOCKS5 CONNECT failed (rep=$rc)")
+                when (atyp) {
+                    1 -> inp.readFully(ByteArray(4))
+                    3 -> { val l = inp.readUnsignedByte(); inp.readFully(ByteArray(l)) }
+                    4 -> inp.readFully(ByteArray(16))
+                }
+                inp.readUnsignedShort()
+                if (!isTls) return raw
+
+                val factory = if (allowUntrustedCert) trustAllSslFactory else defaultSslFactory
+                val ssl = factory.createSocket(raw, sniHost, targetPort, true) as SSLSocket
+                ssl.tcpNoDelay = true
+                ssl.soTimeout = timeoutMs
+                runCatching {
+                    val params = ssl.sslParameters
+                    params.serverNames = listOf(SNIHostName(sniHost))
+                    if (!allowUntrustedCert) params.endpointIdentificationAlgorithm = "HTTPS"
+                    ssl.sslParameters = params
+                }
+                ssl.startHandshake()
+                return ssl
+            } catch (e: Exception) {
+                runCatching { raw.close() }
+                throw e
+            }
+        }
+
+        private fun readAsciiLineStatic(input: InputStream): String? {
+            val sb = StringBuilder(128)
+            var got = false
+            while (true) {
+                val b = input.read()
+                if (b < 0) return if (got) sb.toString() else null
+                got = true
+                if (b == '\n'.code) break
+                if (b != '\r'.code) sb.append(b.toChar())
+                if (sb.length > 8192) break
+            }
+            return sb.toString()
+        }
+
+        private fun readHttpBodyStatic(input: InputStream): Pair<Int, String> {
+            val bis = BufferedInputStream(input, 8192)
+            val statusLine = readAsciiLineStatic(bis) ?: return 0 to ""
+            val code = statusLine.split(' ').getOrNull(1)?.toIntOrNull() ?: 0
+            var chunked = false
+            var contentLen = -1
+            while (true) {
+                val line = readAsciiLineStatic(bis) ?: break
+                if (line.isEmpty()) break
+                val colon = line.indexOf(':')
+                if (colon > 0) {
+                    val k = line.substring(0, colon).trim().lowercase()
+                    val v = line.substring(colon + 1).trim()
+                    if (k == "transfer-encoding" && v.contains("chunked", true)) chunked = true
+                    if (k == "content-length") contentLen = v.toIntOrNull() ?: -1
+                }
+            }
+            val bytes = if (chunked) {
+                val out = ByteArrayOutputStream()
+                while (true) {
+                    val szLine = readAsciiLineStatic(bis) ?: break
+                    val sz = szLine.substringBefore(';').trim().toIntOrNull(16) ?: break
+                    if (sz <= 0) break
+                    val buf = ByteArray(sz)
+                    var pos = 0
+                    while (pos < sz) {
+                        val n = bis.read(buf, pos, sz - pos)
+                        if (n <= 0) break
+                        pos += n
+                    }
+                    out.write(buf, 0, pos)
+                    readAsciiLineStatic(bis)
+                }
+                out.toByteArray()
+            } else if (contentLen >= 0) {
+                val buf = ByteArray(contentLen.coerceAtMost(2 * 1024 * 1024))
+                var pos = 0
+                while (pos < buf.size) {
+                    val n = bis.read(buf, pos, buf.size - pos)
+                    if (n <= 0) break
+                    pos += n
+                }
+                buf.copyOf(pos)
+            } else {
+                val out = ByteArrayOutputStream()
+                val tmp = ByteArray(4096)
+                while (out.size() < 2 * 1024 * 1024) {
+                    val n = bis.read(tmp)
+                    if (n <= 0) break
+                    out.write(tmp, 0, n)
+                }
+                out.toByteArray()
+            }
+            return code to String(bytes, Charsets.UTF_8)
+        }
     }
 
     data class StartResult(
@@ -174,6 +421,9 @@ class CloudflareWorkerBridge(
 
     @Volatile
     private var selectedProxyIp: String = proxyIpDomain.ifBlank { DEFAULT_PROXYIP_DOMAIN }
+
+    @Volatile
+    private var discoveredGroups: List<CloudflareProxyCountryGroup> = emptyList()
 
     @Volatile
     private var socksServer: ServerSocket? = null
@@ -372,45 +622,79 @@ class CloudflareWorkerBridge(
             )
         }
 
-        val totalDiscovered = categorized.values.sumOf { it.size }
+        val groups = categorized.entries.map { (label, proxies) ->
+            CloudflareProxyCountryGroup(
+                countryLabel = label,
+                regionCode = extractTwoLetterCode(label),
+                proxies = proxies.distinct(),
+            )
+        }.sortedByDescending { it.proxies.size }
+        discoveredGroups = groups
+        runCatching { onProxyGroupsDiscovered(groups) }
+
+        val totalDiscovered = groups.sumOf { it.proxies.size }
         onLog(
             LogLevel.INFO,
-            "[CloudFlare] Discovered $totalDiscovered ProxyIPs across ${categorized.size} countries.",
+            "[CloudFlare] Discovered $totalDiscovered ProxyIPs across ${groups.size} countries.",
         )
 
-        val pref = preferredRegionCode.trim().uppercase()
+        val pref = selectedCountry.trim().ifBlank { preferredRegionCode.trim() }
+        return selectFromGroups(groups, pref)
+    }
+
+    private fun selectFromGroups(
+        groups: List<CloudflareProxyCountryGroup>,
+        preference: String,
+    ): ResolvedProxySelection {
+        val pref = preference.trim()
         if (pref.isNotBlank()) {
-            val matchedEntry = categorized.entries.firstOrNull { (countryName, _) ->
-                countryName.contains("($pref)", ignoreCase = true) ||
-                    countryName.equals(pref, ignoreCase = true) ||
-                    countryName.endsWith(" $pref", ignoreCase = true)
+            val prefUpper = pref.uppercase()
+            val matched = groups.firstOrNull { g ->
+                g.regionCode.equals(prefUpper, ignoreCase = true) ||
+                    g.countryLabel.equals(pref, ignoreCase = true) ||
+                    g.countryLabel.contains("($prefUpper)", ignoreCase = true)
             }
-            if (matchedEntry != null && matchedEntry.value.isNotEmpty()) {
-                val picked = matchedEntry.value.distinct().take(MAX_PROXY_IPS)
+            if (matched != null && matched.proxies.isNotEmpty()) {
+                val picked = matched.proxies.distinct().take(MAX_PROXY_IPS)
+                val code = matched.regionCode.ifBlank { prefUpper.take(2) }
                 return ResolvedProxySelection(
                     proxyIpCsv = picked.joinToString(","),
-                    countryLabel = matchedEntry.key,
-                    regionCode = pref,
+                    countryLabel = matched.countryLabel,
+                    regionCode = code,
                     count = picked.size,
                 )
             }
         }
 
         // Combined mode across all countries (matches Python choice 0)
-        val combined = categorized.values.flatten().distinct().take(MAX_PROXY_IPS)
-        val firstCountryCode = extractTwoLetterCode(categorized.keys.firstOrNull().orEmpty()).ifBlank { "CF" }
+        val combined = groups.flatMap { it.proxies }.distinct().take(MAX_PROXY_IPS)
+        val firstCountryCode = groups.firstOrNull()?.regionCode?.ifBlank { "CF" } ?: "CF"
         return ResolvedProxySelection(
             proxyIpCsv = combined.joinToString(","),
-            countryLabel = "CloudFlare Mixed (${categorized.size} regions)",
+            countryLabel = "CloudFlare Mixed (${groups.size} regions)",
             regionCode = firstCountryCode,
             count = combined.size,
         )
     }
 
-    private fun extractTwoLetterCode(countryLabel: String): String {
-        val m = Regex("""\(([A-Za-z]{2})\)""").find(countryLabel)
-        return m?.groupValues?.getOrNull(1)?.uppercase().orEmpty()
+    /**
+     * Live-switches the active CloudFlare ProxyIP country without disconnecting Hop 1 Psiphon!
+     * Returns (countryLabel, regionCode).
+     */
+    fun switchSelectedCountry(newCountry: String): Pair<String, String> {
+        val groups = discoveredGroups
+        if (groups.isEmpty()) return "CloudFlare Auto" to newCountry.trim().uppercase().ifBlank { "CF" }
+        val sel = selectFromGroups(groups, newCountry)
+        selectedProxyIp = sel.proxyIpCsv
+        onLog(
+            LogLevel.TUNNEL,
+            "[CloudFlare] Live-switched exit country -> ${sel.countryLabel} (${sel.count} ProxyIPs).",
+        )
+        return sel.countryLabel to sel.regionCode
     }
+
+    private fun extractTwoLetterCode(countryLabel: String): String =
+        extractTwoLetterCodeStatic(countryLabel)
 
     private data class SimpleHttpResponse(val statusCode: Int, val body: String)
 

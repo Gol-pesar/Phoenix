@@ -261,16 +261,16 @@ object PsiphonConfigBuilder {
         }
 
         // Sweet-spot Go dialer concurrency + MUX stream multiplexing:
-        // When MUX is enabled, maintain multiplexed SSH tunnel pools across clean white IPs so
-        // concurrent streams avoid head-of-line blocking and keep ping low.
-        val multiCount = if (settings.multiConnectionEnabled) settings.multiConnectionCount.coerceIn(2, 16) else 1
-        val muxPoolTarget = if (settings.muxEnabled) settings.muxConcurrency.coerceIn(2, 16) else 1
-        val effectivePoolSize = maxOf(multiCount, muxPoolTarget).coerceIn(1, 16)
+        // Racing 80–128 parallel workers achieves rapid tunnel establishment while capping the steady-state
+        // TunnelPoolSize at 8 prevents Akamai/CDN rate-limiting churn, socket resets, and speed sawtoothing.
+        val multiCount = if (settings.multiConnectionEnabled) settings.multiConnectionCount.coerceIn(2, 8) else 1
+        val muxPoolTarget = if (settings.muxEnabled) settings.muxConcurrency.coerceIn(2, 8) else 1
+        val effectivePoolSize = maxOf(multiCount, muxPoolTarget).coerceIn(1, 8)
         if (effectivePoolSize > 1) {
             root.put("TunnelPoolSize", effectivePoolSize)
-            root.put("ConnectionWorkerPoolSize", (effectivePoolSize * 8).coerceIn(64, 128))
+            root.put("ConnectionWorkerPoolSize", (effectivePoolSize * 16).coerceIn(80, 128))
         } else {
-            root.put("ConnectionWorkerPoolSize", 48)
+            root.put("ConnectionWorkerPoolSize", 64)
         }
 
         if (hasExplicitFrontingPatch) {

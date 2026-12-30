@@ -217,7 +217,7 @@ object AutoModeOptimizer {
                     totalRamMb = totalRamMb,
                     probeThreads = threads,
                     akamaiSampleCount = threads,
-                    maxParallelTunnels = 12,
+                    maxParallelTunnels = 8,
                     maxCleanIpsInPool = 32,
                 )
             }
@@ -228,7 +228,7 @@ object AutoModeOptimizer {
                     totalRamMb = totalRamMb,
                     probeThreads = threads,
                     akamaiSampleCount = threads,
-                    maxParallelTunnels = 8,
+                    maxParallelTunnels = 6,
                     maxCleanIpsInPool = 24,
                 )
             }
@@ -239,7 +239,7 @@ object AutoModeOptimizer {
                     totalRamMb = totalRamMb,
                     probeThreads = threads,
                     akamaiSampleCount = threads,
-                    maxParallelTunnels = 6,
+                    maxParallelTunnels = 5,
                     maxCleanIpsInPool = 16,
                 )
             }

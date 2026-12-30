@@ -316,12 +316,70 @@ data class InstalledAppInfo(
     val isManualEntry: Boolean = false,
 )
 
+data class CloudflareProxyCountryGroup(
+    val countryLabel: String,
+    val regionCode: String,
+    val proxies: List<String>,
+) {
+    companion object {
+        fun toJsonListString(groups: List<CloudflareProxyCountryGroup>): String {
+            val arr = org.json.JSONArray()
+            groups.forEach { g ->
+                val obj = org.json.JSONObject().apply {
+                    put("countryLabel", g.countryLabel)
+                    put("regionCode", g.regionCode)
+                    put("proxies", org.json.JSONArray(g.proxies))
+                }
+                arr.put(obj)
+            }
+            return arr.toString()
+        }
+
+        fun fromJsonListString(raw: String?): List<CloudflareProxyCountryGroup> {
+            if (raw.isNullOrBlank()) return emptyList()
+            return runCatching {
+                val arr = org.json.JSONArray(raw)
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val label = obj.optString("countryLabel").trim()
+                        val code = obj.optString("regionCode").trim().uppercase(Locale.US)
+                        val pArr = obj.optJSONArray("proxies")
+                        val proxies = buildList {
+                            if (pArr != null) {
+                                for (j in 0 until pArr.length()) {
+                                    val p = pArr.optString(j).trim()
+                                    if (p.isNotEmpty()) add(p)
+                                }
+                            }
+                        }
+                        if (label.isNotEmpty() && proxies.isNotEmpty()) {
+                            add(CloudflareProxyCountryGroup(label, code, proxies))
+                        }
+                    }
+                }
+            }.getOrDefault(emptyList())
+        }
+    }
+}
+
+sealed class CfProxyScanState {
+    data object Idle : CfProxyScanState()
+    data object Scanning : CfProxyScanState()
+    data class Success(val totalIps: Int, val countryCount: Int) : CfProxyScanState()
+    data class Failure(val reason: String) : CfProxyScanState()
+}
+
 data class PhoenixSettings(
     val autoModeEnabled: Boolean = true,
     val psiphonCloudflareEnabled: Boolean = false,
     val cfWorkerUrl: String = "wss://wild-dream-af11.iliaparsa098.workers.dev",
     val cfCleanIp: String = "",
     val cfProxyIpDomain: String = "Bpb.yousef.isegaro.com",
+    val cfSelectedCountry: String = "",
+    val cfCachedProxyGroupsJson: String = "",
+    val realDelayHost: String = "google.com",
+    val wavingFlagBackgroundEnabled: Boolean = true,
     val ghostModeEnabled: Boolean = true,
     val lastConnectedRegion: String = "",
     val languagePreference: LanguagePreference = LanguagePreference.SYSTEM,
@@ -344,7 +402,7 @@ data class PhoenixSettings(
     val domainFrontingEnabled: Boolean = true,
     val ipFrontingEnabled: Boolean = true,
     val multiConnectionEnabled: Boolean = true,
-    val multiConnectionCount: Int = 12,
+    val multiConnectionCount: Int = 8,
     val muxEnabled: Boolean = true,
     val muxConcurrency: Int = 8,
     val ipScanConcurrency: Int = 200,
@@ -362,6 +420,8 @@ data class PhoenixSettings(
     val customPsiphonConfigJson: String = "",
     val embeddedServerEntries: String = "",
 ) {
+    fun parsedCfProxyGroups(): List<CloudflareProxyCountryGroup> =
+        CloudflareProxyCountryGroup.fromJsonListString(cfCachedProxyGroupsJson)
     val language: AppLanguage
         get() = languagePreference.resolve()
 
@@ -594,11 +654,11 @@ object EgressRegions {
     }
 
     val defaultList: List<EgressRegionItem> = listOf(
-        EgressRegionItem("", "AUTO", "\uD83C\uDF10", "Best Performance", "بهترین عملکرد (خودکار)", "最佳性能（自动）", "Лучший сервер (Авто)"),
+        EgressRegionItem("", "AUTO", "\uD83C\uDF10", "Best Performance (Auto)", "بهترین عملکرد (خودکار)", "最佳性能（自动）", "Лучший сервер (Авто)"),
         EgressRegionItem("DE", "DE", flagForCode("DE"), "Germany", "آلمان", "德国", "Германия"),
         EgressRegionItem("NL", "NL", flagForCode("NL"), "Netherlands", "هلند", "荷兰", "Нидерланды"),
-        EgressRegionItem("US", "US", flagForCode("US"), "United States", "ایالات متحده", "美国", "США"),
-        EgressRegionItem("GB", "GB", flagForCode("GB"), "United Kingdom", "بریتانیا", "英国", "Великобритания"),
+        EgressRegionItem("US", "US", flagForCode("US"), "United States", "ایالات متحده آمریکا", "美国", "Соединённые Штаты"),
+        EgressRegionItem("GB", "GB", flagForCode("GB"), "United Kingdom", "بریتانیا (انگلستان)", "英国", "Великобритания"),
         EgressRegionItem("CA", "CA", flagForCode("CA"), "Canada", "کانادا", "加拿大", "Канада"),
         EgressRegionItem("FR", "FR", flagForCode("FR"), "France", "فرانسه", "法国", "Франция"),
         EgressRegionItem("CH", "CH", flagForCode("CH"), "Switzerland", "سوئیس", "瑞士", "Швейцария"),
@@ -613,30 +673,105 @@ object EgressRegions {
         EgressRegionItem("NO", "NO", flagForCode("NO"), "Norway", "نروژ", "挪威", "Норвегия"),
         EgressRegionItem("DK", "DK", flagForCode("DK"), "Denmark", "دانمارک", "丹麦", "Дания"),
         EgressRegionItem("BE", "BE", flagForCode("BE"), "Belgium", "بلژیک", "比利时", "Бельгия"),
-        EgressRegionItem("CZ", "CZ", flagForCode("CZ"), "Czechia", "جمهوری چک", "捷克", "Чехия"),
+        EgressRegionItem("CZ", "CZ", flagForCode("CZ"), "Czech Republic", "جمهوری چک", "捷克", "Чехия"),
         EgressRegionItem("IE", "IE", flagForCode("IE"), "Ireland", "ایرلند", "爱尔兰", "Ирландия"),
         EgressRegionItem("AU", "AU", flagForCode("AU"), "Australia", "استرالیا", "澳大利亚", "Австралия"),
+        EgressRegionItem("TR", "TR", flagForCode("TR"), "Turkey", "ترکیه", "土耳其", "Турция"),
+        EgressRegionItem("AE", "AE", flagForCode("AE"), "United Arab Emirates", "امارات متحده عربی", "阿联酋", "ОАЭ"),
         EgressRegionItem("RO", "RO", flagForCode("RO"), "Romania", "رومانی", "罗马尼亚", "Румыния"),
         EgressRegionItem("BG", "BG", flagForCode("BG"), "Bulgaria", "بلغارستان", "保加利亚", "Болгария"),
         EgressRegionItem("HU", "HU", flagForCode("HU"), "Hungary", "مجارستان", "匈牙利", "Венгрия"),
         EgressRegionItem("EE", "EE", flagForCode("EE"), "Estonia", "استونی", "爱沙尼亚", "Эстония"),
         EgressRegionItem("LV", "LV", flagForCode("LV"), "Latvia", "لتونی", "拉脱维亚", "Латвия"),
+        EgressRegionItem("LT", "LT", flagForCode("LT"), "Lithuania", "لیتوانی", "立陶宛", "Литва"),
         EgressRegionItem("UA", "UA", flagForCode("UA"), "Ukraine", "اوکراین", "乌克兰", "Украина"),
-        EgressRegionItem("IN", "IN", flagForCode("IN"), "India", "هند", "印度", "Индия"),
+        EgressRegionItem("IN", "IN", flagForCode("IN"), "India", "هندوستان", "印度", "Индия"),
         EgressRegionItem("KR", "KR", flagForCode("KR"), "South Korea", "کره جنوبی", "韩国", "Южная Корея"),
+        EgressRegionItem("BR", "BR", flagForCode("BR"), "Brazil", "برزیل", "巴西", "Бразилия"),
+        EgressRegionItem("PT", "PT", flagForCode("PT"), "Portugal", "پرتغال", "葡萄牙", "Португалия"),
+        EgressRegionItem("GR", "GR", flagForCode("GR"), "Greece", "یونان", "希腊", "Греция"),
+        EgressRegionItem("HK", "HK", flagForCode("HK"), "Hong Kong", "هنگ‌کنگ", "中国香港", "Гонконг"),
+        EgressRegionItem("TW", "TW", flagForCode("TW"), "Taiwan", "تایوان", "中国台湾", "Тайвань"),
+        EgressRegionItem("SK", "SK", flagForCode("SK"), "Slovakia", "اسلواکی", "斯洛伐克", "Словакия"),
+        EgressRegionItem("HR", "HR", flagForCode("HR"), "Croatia", "کرواسی", "克罗地亚", "Хорватия"),
+        EgressRegionItem("RS", "RS", flagForCode("RS"), "Serbia", "صربستان", "塞尔维亚", "Сербия"),
+        EgressRegionItem("MD", "MD", flagForCode("MD"), "Moldova", "مولداوی", "摩尔多瓦", "Молдова"),
+        EgressRegionItem("MX", "MX", flagForCode("MX"), "Mexico", "مکزیک", "墨西哥", "Мексика"),
+        EgressRegionItem("AR", "AR", flagForCode("AR"), "Argentina", "آرژانتین", "阿根廷", "Аргентина"),
+        EgressRegionItem("CL", "CL", flagForCode("CL"), "Chile", "شیلی", "智利", "Чили"),
+        EgressRegionItem("CO", "CO", flagForCode("CO"), "Colombia", "کلمبیا", "哥伦比亚", "Колумбия"),
+        EgressRegionItem("ZA", "ZA", flagForCode("ZA"), "South Africa", "آفریقای جنوبی", "南非", "Южная Африка"),
+        EgressRegionItem("NZ", "NZ", flagForCode("NZ"), "New Zealand", "نیوزیلند", "新西兰", "Новая Зеландия"),
+        EgressRegionItem("TH", "TH", flagForCode("TH"), "Thailand", "تایلند", "泰国", "Таиланд"),
+        EgressRegionItem("MY", "MY", flagForCode("MY"), "Malaysia", "مالزی", "马来西亚", "Малайзия"),
+        EgressRegionItem("ID", "ID", flagForCode("ID"), "Indonesia", "اندونزی", "印度尼西亚", "Индонезия"),
+        EgressRegionItem("VN", "VN", flagForCode("VN"), "Vietnam", "ویتنام", "越南", "Вьетнам"),
+        EgressRegionItem("PH", "PH", flagForCode("PH"), "Philippines", "فیلیپین", "菲律宾", "Филиппины"),
+        EgressRegionItem("IL", "IL", flagForCode("IL"), "Israel", "اسرائیل", "以色列", "Израиль"),
+        EgressRegionItem("RU", "RU", flagForCode("RU"), "Russia", "روسیه", "俄罗斯", "Россия"),
+        EgressRegionItem("KZ", "KZ", flagForCode("KZ"), "Kazakhstan", "قزاقستان", "哈萨克斯坦", "Казахстан"),
+        EgressRegionItem("AM", "AM", flagForCode("AM"), "Armenia", "ارمنستان", "亚美尼亚", "Армения"),
+        EgressRegionItem("GE", "GE", flagForCode("GE"), "Georgia", "گرجستان", "格鲁吉亚", "Грузия"),
+        EgressRegionItem("AZ", "AZ", flagForCode("AZ"), "Azerbaijan", "آذربایجان", "阿塞拜疆", "Азербайджан"),
+        EgressRegionItem("LU", "LU", flagForCode("LU"), "Luxembourg", "لوکزامبورگ", "卢森堡", "Люксембург"),
+        EgressRegionItem("IS", "IS", flagForCode("IS"), "Iceland", "ایسلند", "冰島", "Исландия"),
+        EgressRegionItem("CY", "CY", flagForCode("CY"), "Cyprus", "قبرس", "塞浦路斯", "Кипр"),
+        EgressRegionItem("MT", "MT", flagForCode("MT"), "Malta", "مالت", "马耳他", "Мальта"),
+        EgressRegionItem("SI", "SI", flagForCode("SI"), "Slovenia", "اسلوونی", "斯洛文尼亚", "Словения"),
+        EgressRegionItem("AL", "AL", flagForCode("AL"), "Albania", "آلبانی", "阿尔巴尼亚", "Албания"),
+        EgressRegionItem("BA", "BA", flagForCode("BA"), "Bosnia and Herzegovina", "بوسنی و هرزگوین", "波黑", "Босния и Герцеговина"),
+        EgressRegionItem("MK", "MK", flagForCode("MK"), "North Macedonia", "مقدونیه شمالی", "北马其顿", "Северная Македония"),
+        EgressRegionItem("ME", "ME", flagForCode("ME"), "Montenegro", "مونته‌نگرو", "黑山", "Черногория"),
+        EgressRegionItem("QA", "QA", flagForCode("QA"), "Qatar", "قطر", "卡塔尔", "Катар"),
+        EgressRegionItem("SA", "SA", flagForCode("SA"), "Saudi Arabia", "عربستان سعودی", "沙特阿拉伯", "Саудовская Аравия"),
+        EgressRegionItem("KW", "KW", flagForCode("KW"), "Kuwait", "کویت", "科威特", "Кувейт"),
+        EgressRegionItem("OM", "OM", flagForCode("OM"), "Oman", "عمان", "阿曼", "Оман"),
+        EgressRegionItem("BH", "BH", flagForCode("BH"), "Bahrain", "بحرین", "巴林", "Бахрейн"),
+        EgressRegionItem("EG", "EG", flagForCode("EG"), "Egypt", "مصر", "埃及", "Египет"),
+        EgressRegionItem("MA", "MA", flagForCode("MA"), "Morocco", "مراکش", "摩洛哥", "Марокко"),
+        EgressRegionItem("NG", "NG", flagForCode("NG"), "Nigeria", "نیجریه", "尼日利亚", "Нигерия"),
+        EgressRegionItem("KE", "KE", flagForCode("KE"), "Kenya", "کنیا", "肯尼亚", "Кения"),
+        EgressRegionItem("PK", "PK", flagForCode("PK"), "Pakistan", "پاکستان", "巴基斯坦", "Пакистан"),
+        EgressRegionItem("BD", "BD", flagForCode("BD"), "Bangladesh", "بنگلادش", "孟加拉国", "Бангладеш"),
+        EgressRegionItem("IR", "IR", flagForCode("IR"), "Iran", "ایران", "伊朗", "Иран"),
     )
 
+    private val dynamicRegionCache = java.util.concurrent.ConcurrentHashMap<String, EgressRegionItem>()
+
     fun findByCode(code: String): EgressRegionItem {
-        val clean = code.trim().uppercase()
-        return defaultList.firstOrNull { it.code.equals(clean, ignoreCase = true) }
-            ?: EgressRegionItem(
+        val clean = code.trim().uppercase(Locale.US)
+        defaultList.firstOrNull { it.code.equals(clean, ignoreCase = true) }?.let { return it }
+        if (clean.isBlank()) return defaultList.first()
+        dynamicRegionCache[clean]?.let { return it }
+
+        // Resolve full localized country names via Java Locale so NO country ever shows a bare 2-letter code
+        val item = if (clean.length == 2 && clean.all { it in 'A'..'Z' }) {
+            val targetLocale = Locale.Builder().setRegion(clean).build()
+            val enName = targetLocale.getDisplayCountry(Locale.ENGLISH).takeIf { it.isNotBlank() && !it.equals(clean, true) } ?: clean
+            val faName = targetLocale.getDisplayCountry(Locale.forLanguageTag("fa")).takeIf { it.isNotBlank() && !it.equals(clean, true) } ?: enName
+            val zhName = targetLocale.getDisplayCountry(Locale.SIMPLIFIED_CHINESE).takeIf { it.isNotBlank() && !it.equals(clean, true) } ?: enName
+            val ruName = targetLocale.getDisplayCountry(Locale.forLanguageTag("ru")).takeIf { it.isNotBlank() && !it.equals(clean, true) } ?: enName
+            EgressRegionItem(
                 code = clean,
-                badge = clean.ifBlank { "AUTO" },
+                badge = clean,
+                flag = flagForCode(clean),
+                nameEn = enName,
+                nameFa = faName,
+                nameZh = zhName,
+                nameRu = ruName,
+            )
+        } else {
+            EgressRegionItem(
+                code = clean,
+                badge = clean,
                 flag = flagForCode(clean),
                 nameEn = clean,
                 nameFa = clean,
                 nameZh = clean,
                 nameRu = clean,
             )
+        }
+        dynamicRegionCache[clean] = item
+        return item
     }
 }

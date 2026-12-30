@@ -41,6 +41,7 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
         const val ACTION_KILL_SERVER = "com.example.vpn.ACTION_KILL_SERVER"
         const val ACTION_RECONNECT = "com.example.vpn.ACTION_RECONNECT"
         const val ACTION_REQUEST_STATE = "com.example.vpn.ACTION_REQUEST_STATE"
+        const val ACTION_SWITCH_CF_COUNTRY = "com.example.vpn.ACTION_SWITCH_CF_COUNTRY"
 
         private const val NOTIFICATION_CHANNEL_ID = "phoenix_vpn_channel"
         private const val NOTIFICATION_ID = 4201
@@ -61,6 +62,7 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
         val cfWorkerUrl: String = CloudflareWorkerBridge.DEFAULT_WORKER_URL,
         val cfCleanIp: String = "",
         val cfProxyIpDomain: String = CloudflareWorkerBridge.DEFAULT_PROXYIP_DOMAIN,
+        val cfSelectedCountry: String = "",
         val muxEnabled: Boolean = true,
         val muxConcurrency: Int = 8,
         val frontingSummary: String = "Fronting=OFF",
@@ -118,6 +120,21 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
                 stopTunnelAndSelf()
                 return START_NOT_STICKY
             }
+            ACTION_SWITCH_CF_COUNTRY -> {
+                val targetCountry = intent.getStringExtra(PhoenixVpnIpc.EXTRA_CF_SELECTED_COUNTRY).orEmpty()
+                activeParams = activeParams.copy(cfSelectedCountry = targetCountry)
+                val bridge = cfBridge
+                if (bridge != null && bridge.isRunning()) {
+                    serviceScope.launch {
+                        val (_, regionCode) = bridge.switchSelectedCountry(targetCountry)
+                        if (regionCode.isNotBlank()) {
+                            TunnelStateHolder.updateRegions(connectedRegion = regionCode)
+                            broadcastTelemetry()
+                        }
+                    }
+                }
+                return if (isRunning.get()) START_STICKY else START_NOT_STICKY
+            }
             ACTION_RECONNECT -> {
                 serviceScope.launch {
                     emitLog(LogLevel.INFO, "Reconnecting Psiphon tunnel…")
@@ -157,6 +174,7 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
             cfCleanIp = intent.getStringExtra(PhoenixVpnIpc.EXTRA_CF_CLEAN_IP).orEmpty(),
             cfProxyIpDomain = intent.getStringExtra(PhoenixVpnIpc.EXTRA_CF_PROXYIP_DOMAIN)
                 ?.takeIf { it.isNotBlank() } ?: CloudflareWorkerBridge.DEFAULT_PROXYIP_DOMAIN,
+            cfSelectedCountry = intent.getStringExtra(PhoenixVpnIpc.EXTRA_CF_SELECTED_COUNTRY).orEmpty(),
             muxEnabled = intent.getBooleanExtra(PhoenixVpnIpc.EXTRA_MUX_ENABLED, true),
             muxConcurrency = intent.getIntExtra(PhoenixVpnIpc.EXTRA_MUX_CONCURRENCY, 8).coerceIn(2, 32),
             frontingSummary = intent.getStringExtra(PhoenixVpnIpc.EXTRA_FRONTING_SUMMARY) ?: "Fronting=OFF",
@@ -262,6 +280,17 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
                 cleanCfIp = params.cfCleanIp,
                 proxyIpDomain = params.cfProxyIpDomain,
                 preferredRegionCode = params.egressRegion,
+                selectedCountry = params.cfSelectedCountry,
+                onProxyGroupsDiscovered = { groups ->
+                    val json = com.example.model.CloudflareProxyCountryGroup.toJsonListString(groups)
+                    runCatching {
+                        val b = Intent(PhoenixVpnIpc.ACTION_CF_PROXY_GROUPS_UPDATE).apply {
+                            setPackage(packageName)
+                            putExtra(PhoenixVpnIpc.EXTRA_CF_PROXY_GROUPS_JSON, json)
+                        }
+                        sendBroadcast(b)
+                    }
+                },
                 onLog = { lvl, msg -> emitLog(lvl, msg) },
                 onBytesUpdate = { sent, recv ->
                     TunnelStateHolder.updateBytesTransferred(sent, recv)

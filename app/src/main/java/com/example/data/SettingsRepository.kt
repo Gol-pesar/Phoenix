@@ -34,6 +34,10 @@ class SettingsRepository(private val context: Context) {
         val CF_WORKER_URL = stringPreferencesKey("cf_worker_url")
         val CF_CLEAN_IP = stringPreferencesKey("cf_clean_ip")
         val CF_PROXYIP_DOMAIN = stringPreferencesKey("cf_proxyip_domain")
+        val CF_SELECTED_COUNTRY = stringPreferencesKey("cf_selected_country")
+        val CF_CACHED_PROXY_GROUPS_JSON = stringPreferencesKey("cf_cached_proxy_groups_json")
+        val REAL_DELAY_HOST = stringPreferencesKey("real_delay_host")
+        val WAVING_FLAG_BG_ENABLED = booleanPreferencesKey("waving_flag_bg_enabled")
         val GHOST_MODE_ENABLED = booleanPreferencesKey("ghost_mode_enabled")
         val LAST_SUCCESSFUL_AUTO_STRATEGY_JSON = stringPreferencesKey("last_successful_auto_strategy_json")
         val LAST_CONNECTED_REGION = stringPreferencesKey("last_connected_region")
@@ -90,6 +94,10 @@ class SettingsRepository(private val context: Context) {
             cfProxyIpDomain = (prefs[Keys.CF_PROXYIP_DOMAIN] ?: "Bpb.yousef.isegaro.com").ifBlank {
                 "Bpb.yousef.isegaro.com"
             },
+            cfSelectedCountry = prefs[Keys.CF_SELECTED_COUNTRY] ?: "",
+            cfCachedProxyGroupsJson = prefs[Keys.CF_CACHED_PROXY_GROUPS_JSON] ?: "",
+            realDelayHost = (prefs[Keys.REAL_DELAY_HOST] ?: "google.com").ifBlank { "google.com" },
+            wavingFlagBackgroundEnabled = prefs[Keys.WAVING_FLAG_BG_ENABLED] ?: true,
             ghostModeEnabled = prefs[Keys.GHOST_MODE_ENABLED] ?: true,
             lastConnectedRegion = storedRegion,
             languagePreference = LanguagePreference.fromCode(prefs[Keys.LANGUAGE_PREF]),
@@ -191,6 +199,31 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.CF_WORKER_URL] = workerUrl.trim().ifBlank { "wss://wild-dream-af11.iliaparsa098.workers.dev" }
             prefs[Keys.CF_CLEAN_IP] = cleanIp.trim()
             prefs[Keys.CF_PROXYIP_DOMAIN] = proxyIpDomain.trim().ifBlank { "Bpb.yousef.isegaro.com" }
+        }
+    }
+
+    suspend fun setCfSelectedCountry(country: String) {
+        context.phoenixDataStore.edit { prefs ->
+            prefs[Keys.CF_SELECTED_COUNTRY] = country.trim()
+        }
+    }
+
+    suspend fun saveCfCachedProxyGroupsJson(json: String) {
+        context.phoenixDataStore.edit { prefs ->
+            prefs[Keys.CF_CACHED_PROXY_GROUPS_JSON] = json
+        }
+    }
+
+    suspend fun setRealDelayHost(host: String) {
+        val clean = host.trim().ifBlank { "google.com" }
+        context.phoenixDataStore.edit { prefs ->
+            prefs[Keys.REAL_DELAY_HOST] = clean
+        }
+    }
+
+    suspend fun setWavingFlagBackgroundEnabled(enabled: Boolean) {
+        context.phoenixDataStore.edit { prefs ->
+            prefs[Keys.WAVING_FLAG_BG_ENABLED] = enabled
         }
     }
 
