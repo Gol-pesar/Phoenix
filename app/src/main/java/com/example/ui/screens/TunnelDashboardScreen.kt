@@ -101,7 +101,7 @@ fun TunnelDashboardScreen(
     onKillServer: () -> Unit,
     onTestRealDelay: () -> Unit,
     onToggleAutoMode: (Boolean) -> Unit,
-    onTogglePsiphonInPsiphon: (Boolean) -> Unit,
+    onTogglePsiphonCloudflare: (Boolean) -> Unit,
     onToggleMux: (Boolean) -> Unit,
     onSelectRegion: (String) -> Unit,
     onOpenSettingsTab: () -> Unit,
@@ -241,7 +241,7 @@ fun TunnelDashboardScreen(
                         }
                     }
 
-                    if (settings.psiphonInPsiphonEnabled) {
+                    if (settings.psiphonCloudflareEnabled) {
                         Surface(
                             shape = RoundedCornerShape(50),
                             color = cs.tertiaryContainer.copy(alpha = 0.78f),
@@ -254,12 +254,12 @@ fun TunnelDashboardScreen(
                             ) {
                                 Icon(
                                     imageVector = PhoenixIcons.DoubleHop,
-                                    contentDescription = strings.psiphonInPsiphonTitle,
+                                    contentDescription = strings.psiphonCloudflareTitle,
                                     tint = cs.tertiary,
                                     modifier = Modifier.size(14.dp),
                                 )
                                 Text(
-                                    text = strings.psiphonInPsiphonBadge,
+                                    text = strings.psiphonCloudflareBadge,
                                     fontFamily = MonoFontFamily,
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 11.sp,
@@ -342,7 +342,7 @@ fun TunnelDashboardScreen(
                     stage = connectionStage,
                     language = settings.language,
                     accentColor = activeAccent,
-                    isDoubleHopEnabled = settings.psiphonInPsiphonEnabled,
+                    isDoubleHopEnabled = settings.psiphonCloudflareEnabled,
                 )
             }
 
@@ -559,18 +559,18 @@ fun TunnelDashboardScreen(
                 }
             }
 
-            // Psiphon in Psiphon (Double-Hop Sanctions Bypass) Card — right beneath Auto Mode
+            // Psiphon + CloudFlare (CloudFlare Worker Bridge) Card — right beneath Auto Mode
             Surface(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .testTag("psiphon_in_psiphon_card")
+                    .testTag("psiphon_cloudflare_card")
                     .clip(MaterialTheme.shapes.large)
-                    .clickable { onTogglePsiphonInPsiphon(!settings.psiphonInPsiphonEnabled) },
+                    .clickable { onTogglePsiphonCloudflare(!settings.psiphonCloudflareEnabled) },
                 shape = MaterialTheme.shapes.large,
-                color = if (settings.psiphonInPsiphonEnabled) cs.tertiaryContainer.copy(alpha = 0.45f) else cs.surfaceContainer,
+                color = if (settings.psiphonCloudflareEnabled) cs.tertiaryContainer.copy(alpha = 0.45f) else cs.surfaceContainer,
                 border = BorderStroke(
                     1.dp,
-                    if (settings.psiphonInPsiphonEnabled) cs.tertiary.copy(alpha = 0.6f) else cs.outline.copy(alpha = 0.4f),
+                    if (settings.psiphonCloudflareEnabled) cs.tertiary.copy(alpha = 0.6f) else cs.outline.copy(alpha = 0.4f),
                 ),
             ) {
                 Row(
@@ -585,7 +585,7 @@ fun TunnelDashboardScreen(
                             .size(44.dp)
                             .clip(RoundedCornerShape(13.dp))
                             .background(
-                                if (settings.psiphonInPsiphonEnabled) {
+                                if (settings.psiphonCloudflareEnabled) {
                                     Brush.linearGradient(
                                         colors = listOf(
                                             cs.tertiary.copy(alpha = 0.28f),
@@ -602,8 +602,8 @@ fun TunnelDashboardScreen(
                     ) {
                         Icon(
                             imageVector = PhoenixIcons.DoubleHop,
-                            contentDescription = strings.psiphonInPsiphonTitle,
-                            tint = if (settings.psiphonInPsiphonEnabled) cs.tertiary else cs.onSurfaceVariant,
+                            contentDescription = strings.psiphonCloudflareTitle,
+                            tint = if (settings.psiphonCloudflareEnabled) cs.tertiary else cs.onSurfaceVariant,
                             modifier = Modifier.size(23.dp),
                         )
                     }
@@ -616,18 +616,18 @@ fun TunnelDashboardScreen(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             Text(
-                                text = strings.psiphonInPsiphonTitle,
+                                text = strings.psiphonCloudflareTitle,
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold,
                                 color = cs.onSurface,
                             )
-                            if (settings.psiphonInPsiphonEnabled) {
+                            if (settings.psiphonCloudflareEnabled) {
                                 Surface(
                                     shape = RoundedCornerShape(50),
                                     color = cs.tertiary.copy(alpha = 0.18f),
                                 ) {
                                     Text(
-                                        text = strings.psiphonInPsiphonBadge,
+                                        text = strings.psiphonCloudflareBadge,
                                         fontFamily = MonoFontFamily,
                                         fontWeight = FontWeight.Bold,
                                         fontSize = 10.sp,
@@ -638,10 +638,10 @@ fun TunnelDashboardScreen(
                             }
                         }
                         Text(
-                            text = if (settings.psiphonInPsiphonEnabled) {
-                                strings.psiphonInPsiphonSubtitleOn
+                            text = if (settings.psiphonCloudflareEnabled) {
+                                strings.psiphonCloudflareSubtitleOn
                             } else {
-                                strings.psiphonInPsiphonSubtitleOff
+                                strings.psiphonCloudflareSubtitleOff
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = cs.onSurfaceVariant,
@@ -650,14 +650,14 @@ fun TunnelDashboardScreen(
                         )
                     }
                     Switch(
-                        checked = settings.psiphonInPsiphonEnabled,
-                        onCheckedChange = onTogglePsiphonInPsiphon,
-                        modifier = Modifier.testTag("psiphon_in_psiphon_switch"),
+                        checked = settings.psiphonCloudflareEnabled,
+                        onCheckedChange = onTogglePsiphonCloudflare,
+                        modifier = Modifier.testTag("psiphon_cloudflare_switch"),
                     )
                 }
             }
 
-            // MUX (Multiplexing) Quick Toggle Card — right beneath Psiphon in Psiphon
+            // MUX (Multiplexing) Quick Toggle Card — right beneath Psiphon + CloudFlare
             Surface(
                 modifier = Modifier
                     .fillMaxWidth()

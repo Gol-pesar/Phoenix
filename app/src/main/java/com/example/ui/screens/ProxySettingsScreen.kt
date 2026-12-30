@@ -113,6 +113,8 @@ fun ProxySettingsScreen(
     upstreamTestState: UpstreamTestState,
     scanProgress: IpScanProgress,
     onToggleGhostMode: (Boolean) -> Unit,
+    onTogglePsiphonCloudflare: (Boolean) -> Unit,
+    onSaveCloudflareWorker: (workerUrl: String, cleanIp: String, proxyIpDomain: String) -> Unit,
     onRefreshLanIp: () -> Unit,
     onSaveLanProxy: (enabled: Boolean, socksPort: Int, httpPort: Int) -> Unit,
     onSaveUpstreamProxy: (
@@ -196,6 +198,10 @@ fun ProxySettingsScreen(
     var upstreamUser by remember(settings.upstreamUsername) { mutableStateOf(settings.upstreamUsername) }
     var upstreamPass by remember(settings.upstreamPassword) { mutableStateOf(settings.upstreamPassword) }
     var showPassword by remember { mutableStateOf(false) }
+
+    var cfWorkerUrlText by remember(settings.cfWorkerUrl) { mutableStateOf(settings.cfWorkerUrl) }
+    var cfCleanIpText by remember(settings.cfCleanIp) { mutableStateOf(settings.cfCleanIp) }
+    var cfProxyIpDomainText by remember(settings.cfProxyIpDomain) { mutableStateOf(settings.cfProxyIpDomain) }
 
     var showCoreConfigDialog by remember { mutableStateOf(false) }
     var showImportUrlDialog by remember { mutableStateOf(false) }
@@ -353,6 +359,108 @@ fun ProxySettingsScreen(
                                     onCheckedChange = onToggleGhostMode,
                                     modifier = Modifier.testTag("ghost_mode_switch"),
                                 )
+                            }
+                        }
+
+                        // Psiphon + CloudFlare Worker Configuration Card
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = MaterialTheme.shapes.large,
+                            color = cs.surfaceContainer,
+                            border = BorderStroke(
+                                1.dp,
+                                if (settings.psiphonCloudflareEnabled) cs.tertiary.copy(alpha = 0.6f) else cs.outline.copy(alpha = 0.4f),
+                            ),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(40.dp)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(if (settings.psiphonCloudflareEnabled) cs.tertiary.copy(alpha = 0.18f) else cs.surfaceContainerHigh),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(
+                                            imageVector = PhoenixIcons.DoubleHop,
+                                            contentDescription = strings.cfWorkerSectionTitle,
+                                            tint = if (settings.psiphonCloudflareEnabled) cs.tertiary else cs.primary,
+                                            modifier = Modifier.size(22.dp),
+                                        )
+                                    }
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
+                                        Text(
+                                            text = strings.cfWorkerSectionTitle,
+                                            style = MaterialTheme.typography.titleMedium,
+                                            color = cs.onSurface,
+                                        )
+                                        Text(
+                                            text = strings.cfWorkerSectionSubtitle,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = cs.onSurfaceVariant,
+                                        )
+                                    }
+                                    Switch(
+                                        checked = settings.psiphonCloudflareEnabled,
+                                        onCheckedChange = onTogglePsiphonCloudflare,
+                                        modifier = Modifier.testTag("settings_psiphon_cloudflare_switch"),
+                                    )
+                                }
+
+                                OutlinedTextField(
+                                    value = cfWorkerUrlText,
+                                    onValueChange = { cfWorkerUrlText = it },
+                                    label = { Text(strings.cfWorkerUrlLabel) },
+                                    singleLine = true,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("cf_worker_url_input"),
+                                )
+
+                                OutlinedTextField(
+                                    value = cfCleanIpText,
+                                    onValueChange = { cfCleanIpText = it },
+                                    label = { Text(strings.cfCleanIpOptionalLabel) },
+                                    singleLine = true,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("cf_clean_ip_input"),
+                                )
+
+                                OutlinedTextField(
+                                    value = cfProxyIpDomainText,
+                                    onValueChange = { cfProxyIpDomainText = it },
+                                    label = { Text(strings.cfProxyIpDomainLabel) },
+                                    singleLine = true,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("cf_proxyip_domain_input"),
+                                )
+
+                                Button(
+                                    onClick = {
+                                        onSaveCloudflareWorker(
+                                            cfWorkerUrlText,
+                                            cfCleanIpText,
+                                            cfProxyIpDomainText,
+                                        )
+                                    },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("cf_worker_save_button"),
+                                ) {
+                                    Text(strings.save)
+                                }
                             }
                         }
 

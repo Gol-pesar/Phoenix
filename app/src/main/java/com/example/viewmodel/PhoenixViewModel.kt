@@ -586,7 +586,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                         }
 
                         // Lightning cached window: preferred previous country (2.0s) -> any country (2.0s) or single 3.2s shot
-                        val cachedPhases: List<Pair<String, Long>> = if (preferredRegion.isNotBlank() && !currentSettings.psiphonInPsiphonEnabled) {
+                        val cachedPhases: List<Pair<String, Long>> = if (preferredRegion.isNotBlank() && !currentSettings.psiphonCloudflareEnabled) {
                             listOf(preferredRegion to 2_000L, "" to 2_000L)
                         } else {
                             listOf(currentSettings.egressRegion.trim().uppercase() to 3_200L)
@@ -733,7 +733,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                     // When user chose Auto country, connect directly to ANY fastest country in 1 single shot
                     // without wasting 3s restarting Psiphon for a stale previous country.
                     val regionAttempts = when {
-                        currentSettings.psiphonInPsiphonEnabled -> listOf(explicitRegion)
+                        currentSettings.psiphonCloudflareEnabled -> listOf(explicitRegion)
                         explicitRegion.isNotBlank() && index == 0 -> listOf(explicitRegion, "")
                         else -> listOf("")
                     }
@@ -875,7 +875,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
         effectiveSettings: PhoenixSettings,
         autoStrategyTag: String?,
     ) {
-        // Build config JSON, parallel-patched server entries, and raw Hop-2 entries concurrently across CPU cores
+        // Build config JSON and parallel-patched server entries concurrently across CPU cores
         val (bootstrap, ipcPaths) = kotlinx.coroutines.coroutineScope {
             val bootstrapDef = async(Dispatchers.Default) {
                 PsiphonConfigBuilder.analyzeBootstrapReadiness(ctx, effectiveSettings)
@@ -886,18 +886,10 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
             val entriesDef = async(Dispatchers.Default) {
                 PsiphonConfigBuilder.resolveEffectiveServerEntries(ctx, effectiveSettings)
             }
-            val hop2EntriesDef = async(Dispatchers.Default) {
-                if (effectiveSettings.psiphonInPsiphonEnabled) {
-                    PsiphonConfigBuilder.resolveRawUnfrontedServerEntries(ctx, effectiveSettings)
-                } else {
-                    ""
-                }
-            }
             val paths = PsiphonConfigBuilder.writeIpcPayloadFiles(
                 context = ctx,
                 configJson = configDef.await(),
                 serverEntries = entriesDef.await(),
-                hop2Entries = hop2EntriesDef.await(),
             )
             bootstrapDef.await() to paths
         }
@@ -926,8 +918,8 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
             if (effectiveSettings.muxEnabled) {
                 append(" MUX=${effectiveSettings.muxConcurrency}x")
             }
-            if (effectiveSettings.psiphonInPsiphonEnabled) {
-                append(" 2-Hop=ON")
+            if (effectiveSettings.psiphonCloudflareEnabled) {
+                append(" Psiphon+CF=ON")
             }
         }
 
@@ -938,7 +930,6 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
             action = PhoenixVpnService.ACTION_START
             putExtra(PhoenixVpnIpc.EXTRA_CONFIG_FILE_PATH, ipcPaths.configFilePath)
             putExtra(PhoenixVpnIpc.EXTRA_SERVER_ENTRIES_FILE_PATH, ipcPaths.serverEntriesFilePath)
-            putExtra(PhoenixVpnIpc.EXTRA_HOP2_ENTRIES_FILE_PATH, ipcPaths.hop2EntriesFilePath)
             putExtra(PhoenixVpnIpc.EXTRA_HAS_BOOTSTRAP_SERVERS, bootstrap.isReady)
             putExtra(PhoenixVpnIpc.EXTRA_PER_APP_MODE, effectiveSettings.perAppMode.name)
             putStringArrayListExtra(
@@ -950,7 +941,10 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
             putExtra(PhoenixVpnIpc.EXTRA_HTTP_PORT, effectiveSettings.localHttpPort)
             putExtra(PhoenixVpnIpc.EXTRA_EGRESS_REGION, effectiveSettings.egressRegion)
             putExtra(PhoenixVpnIpc.EXTRA_UPSTREAM_ENABLED, effectiveSettings.upstreamProxyEnabled)
-            putExtra(PhoenixVpnIpc.EXTRA_PSIPHON_IN_PSIPHON, effectiveSettings.psiphonInPsiphonEnabled)
+            putExtra(PhoenixVpnIpc.EXTRA_PSIPHON_CLOUDFLARE, effectiveSettings.psiphonCloudflareEnabled)
+            putExtra(PhoenixVpnIpc.EXTRA_CF_WORKER_URL, effectiveSettings.cfWorkerUrl)
+            putExtra(PhoenixVpnIpc.EXTRA_CF_CLEAN_IP, effectiveSettings.cfCleanIp)
+            putExtra(PhoenixVpnIpc.EXTRA_CF_PROXYIP_DOMAIN, effectiveSettings.cfProxyIpDomain)
             putExtra(PhoenixVpnIpc.EXTRA_MUX_ENABLED, effectiveSettings.muxEnabled)
             putExtra(PhoenixVpnIpc.EXTRA_MUX_CONCURRENCY, effectiveSettings.muxConcurrency)
             putExtra(PhoenixVpnIpc.EXTRA_FRONTING_SUMMARY, frontingSummary)
@@ -1080,9 +1074,23 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun setPsiphonInPsiphonEnabled(enabled: Boolean) {
+    fun setPsiphonCloudflareEnabled(enabled: Boolean) {
         viewModelScope.launch {
-            settingsRepository.setPsiphonInPsiphonEnabled(enabled)
+            settingsRepository.setPsiphonCloudflareEnabled(enabled)
+        }
+    }
+
+    fun updateCloudflareWorkerSettings(
+        workerUrl: String,
+        cleanIp: String,
+        proxyIpDomain: String,
+    ) {
+        viewModelScope.launch {
+            settingsRepository.updateCloudflareWorkerSettings(workerUrl, cleanIp, proxyIpDomain)
+            TunnelStateHolder.appendLog(
+                LogLevel.INFO,
+                "Updated Psiphon + CloudFlare Worker settings (${workerUrl.trim().ifBlank { "default" }}).",
+            )
         }
     }
 

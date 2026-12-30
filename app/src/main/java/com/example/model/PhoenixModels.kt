@@ -318,7 +318,10 @@ data class InstalledAppInfo(
 
 data class PhoenixSettings(
     val autoModeEnabled: Boolean = true,
-    val psiphonInPsiphonEnabled: Boolean = false,
+    val psiphonCloudflareEnabled: Boolean = false,
+    val cfWorkerUrl: String = "wss://wild-dream-af11.iliaparsa098.workers.dev",
+    val cfCleanIp: String = "",
+    val cfProxyIpDomain: String = "Bpb.yousef.isegaro.com",
     val ghostModeEnabled: Boolean = true,
     val lastConnectedRegion: String = "",
     val languagePreference: LanguagePreference = LanguagePreference.SYSTEM,

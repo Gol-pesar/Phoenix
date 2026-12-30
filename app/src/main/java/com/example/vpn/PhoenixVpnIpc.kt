@@ -14,7 +14,6 @@ object PhoenixVpnIpc {
     // Start intent extras (UI process -> :vpn process)
     const val EXTRA_CONFIG_FILE_PATH = "extra_config_file_path"
     const val EXTRA_SERVER_ENTRIES_FILE_PATH = "extra_server_entries_file_path"
-    const val EXTRA_HOP2_ENTRIES_FILE_PATH = "extra_hop2_entries_file_path"
     const val EXTRA_HAS_BOOTSTRAP_SERVERS = "extra_has_bootstrap_servers"
     const val EXTRA_PER_APP_MODE = "extra_per_app_mode"
     const val EXTRA_SELECTED_PACKAGES = "extra_selected_packages"
@@ -25,7 +24,10 @@ object PhoenixVpnIpc {
     const val EXTRA_UPSTREAM_ENABLED = "extra_upstream_enabled"
     const val EXTRA_FRONTING_SUMMARY = "extra_fronting_summary"
     const val EXTRA_ATTEMPT_ID = "extra_attempt_id"
-    const val EXTRA_PSIPHON_IN_PSIPHON = "extra_psiphon_in_psiphon"
+    const val EXTRA_PSIPHON_CLOUDFLARE = "extra_psiphon_cloudflare"
+    const val EXTRA_CF_WORKER_URL = "extra_cf_worker_url"
+    const val EXTRA_CF_CLEAN_IP = "extra_cf_clean_ip"
+    const val EXTRA_CF_PROXYIP_DOMAIN = "extra_cf_proxyip_domain"
     const val EXTRA_MUX_ENABLED = "extra_mux_enabled"
     const val EXTRA_MUX_CONCURRENCY = "extra_mux_concurrency"
 
@@ -51,28 +53,6 @@ object PhoenixVpnIpc {
     // Log broadcast extras
     const val EXTRA_LOG_LEVEL = "extra_log_level"
     const val EXTRA_LOG_MESSAGE = "extra_log_message"
-
-    // Hop 2 Messenger IPC constants (:vpn <-> :vpn_hop2)
-    const val MSG_HOP2_START = 101
-    const val MSG_HOP2_STOP = 102
-    const val MSG_HOP2_CONNECTED = 201
-    const val MSG_HOP2_CONNECTING = 202
-    const val MSG_HOP2_PORTS = 203
-    const val MSG_HOP2_REGION = 204
-    const val MSG_HOP2_ERROR = 205
-    const val MSG_HOP2_EXITED = 206
-    const val MSG_HOP2_LOG = 207
-    const val MSG_HOP2_BYTES = 208
-
-    const val BUNDLE_CONFIG_PATH = "config_path"
-    const val BUNDLE_ENTRIES_PATH = "entries_path"
-    const val BUNDLE_SOCKS_PORT = "socks_port"
-    const val BUNDLE_HTTP_PORT = "http_port"
-    const val BUNDLE_REGION = "region"
-    const val BUNDLE_MESSAGE = "message"
-    const val BUNDLE_LEVEL = "level"
-    const val BUNDLE_BYTES_SENT = "bytes_sent"
-    const val BUNDLE_BYTES_RECV = "bytes_recv"
 
     fun putTelemetryExtras(intent: Intent, telemetry: TunnelTelemetry, attemptId: Long = 0L): Intent {
         return intent.apply {

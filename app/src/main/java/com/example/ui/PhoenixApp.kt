@@ -475,7 +475,7 @@ fun PhoenixApp(
                                     onKillServer = { viewModel.killVpnServer() },
                                     onTestRealDelay = { viewModel.testRealDelay() },
                                     onToggleAutoMode = { enabled -> viewModel.setAutoModeEnabled(enabled) },
-                                    onTogglePsiphonInPsiphon = { enabled -> viewModel.setPsiphonInPsiphonEnabled(enabled) },
+                                    onTogglePsiphonCloudflare = { enabled -> viewModel.setPsiphonCloudflareEnabled(enabled) },
                                     onToggleMux = { enabled -> viewModel.updateMuxSettings(enabled, settings.muxConcurrency) },
                                     onSelectRegion = { code -> viewModel.setEgressRegion(code) },
                                     onOpenSettingsTab = { navigateToTab(ROUTE_SETTINGS) },
@@ -491,6 +491,10 @@ fun PhoenixApp(
                                     upstreamTestState = upstreamTestState,
                                     scanProgress = scanProgress,
                                     onToggleGhostMode = { enabled -> viewModel.setGhostModeEnabled(enabled) },
+                                    onTogglePsiphonCloudflare = { enabled -> viewModel.setPsiphonCloudflareEnabled(enabled) },
+                                    onSaveCloudflareWorker = { url, cleanIp, domain ->
+                                        viewModel.updateCloudflareWorkerSettings(url, cleanIp, domain)
+                                    },
                                     onRefreshLanIp = { viewModel.refreshLanIp() },
                                     onSaveLanProxy = { enabled, socks, http ->
                                         viewModel.updateLanProxy(enabled, socks, http)

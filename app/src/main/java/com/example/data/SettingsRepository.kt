@@ -30,7 +30,10 @@ class SettingsRepository(private val context: Context) {
 
     private object Keys {
         val AUTO_MODE_ENABLED = booleanPreferencesKey("auto_mode_enabled")
-        val PSIPHON_IN_PSIPHON_ENABLED = booleanPreferencesKey("psiphon_in_psiphon_enabled")
+        val PSIPHON_CLOUDFLARE_ENABLED = booleanPreferencesKey("psiphon_cloudflare_enabled")
+        val CF_WORKER_URL = stringPreferencesKey("cf_worker_url")
+        val CF_CLEAN_IP = stringPreferencesKey("cf_clean_ip")
+        val CF_PROXYIP_DOMAIN = stringPreferencesKey("cf_proxyip_domain")
         val GHOST_MODE_ENABLED = booleanPreferencesKey("ghost_mode_enabled")
         val LAST_SUCCESSFUL_AUTO_STRATEGY_JSON = stringPreferencesKey("last_successful_auto_strategy_json")
         val LAST_CONNECTED_REGION = stringPreferencesKey("last_connected_region")
@@ -79,7 +82,14 @@ class SettingsRepository(private val context: Context) {
         val storedRegion = (prefs[Keys.LAST_CONNECTED_REGION] ?: cachedStrategy?.lastConnectedRegion ?: "").trim().uppercase()
         PhoenixSettings(
             autoModeEnabled = autoMode,
-            psiphonInPsiphonEnabled = prefs[Keys.PSIPHON_IN_PSIPHON_ENABLED] ?: false,
+            psiphonCloudflareEnabled = prefs[Keys.PSIPHON_CLOUDFLARE_ENABLED] ?: false,
+            cfWorkerUrl = (prefs[Keys.CF_WORKER_URL] ?: "wss://wild-dream-af11.iliaparsa098.workers.dev").ifBlank {
+                "wss://wild-dream-af11.iliaparsa098.workers.dev"
+            },
+            cfCleanIp = prefs[Keys.CF_CLEAN_IP] ?: "",
+            cfProxyIpDomain = (prefs[Keys.CF_PROXYIP_DOMAIN] ?: "Bpb.yousef.isegaro.com").ifBlank {
+                "Bpb.yousef.isegaro.com"
+            },
             ghostModeEnabled = prefs[Keys.GHOST_MODE_ENABLED] ?: true,
             lastConnectedRegion = storedRegion,
             languagePreference = LanguagePreference.fromCode(prefs[Keys.LANGUAGE_PREF]),
@@ -166,9 +176,21 @@ class SettingsRepository(private val context: Context) {
         }
     }
 
-    suspend fun setPsiphonInPsiphonEnabled(enabled: Boolean) {
+    suspend fun setPsiphonCloudflareEnabled(enabled: Boolean) {
         context.phoenixDataStore.edit { prefs ->
-            prefs[Keys.PSIPHON_IN_PSIPHON_ENABLED] = enabled
+            prefs[Keys.PSIPHON_CLOUDFLARE_ENABLED] = enabled
+        }
+    }
+
+    suspend fun updateCloudflareWorkerSettings(
+        workerUrl: String,
+        cleanIp: String,
+        proxyIpDomain: String,
+    ) {
+        context.phoenixDataStore.edit { prefs ->
+            prefs[Keys.CF_WORKER_URL] = workerUrl.trim().ifBlank { "wss://wild-dream-af11.iliaparsa098.workers.dev" }
+            prefs[Keys.CF_CLEAN_IP] = cleanIp.trim()
+            prefs[Keys.CF_PROXYIP_DOMAIN] = proxyIpDomain.trim().ifBlank { "Bpb.yousef.isegaro.com" }
         }
     }
 

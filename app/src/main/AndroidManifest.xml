@@ -53,11 +53,6 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Persistent Psiphon VPN tunnel and local proxy service" />
         </service>
-
-        <service
-            android:name=".vpn.PhoenixHop2Service"
-            android:exported="false"
-            android:process=":vpn_hop2" />
     </application>
 
 </manifest>
