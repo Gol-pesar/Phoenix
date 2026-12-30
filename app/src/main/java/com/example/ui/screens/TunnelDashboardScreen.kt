@@ -214,7 +214,9 @@ fun TunnelDashboardScreen(
                                 )
                             }
                         }
-                    } else if (settings.multiConnectionEnabled) {
+                    }
+
+                    if (settings.multiConnectionEnabled) {
                         Surface(
                             shape = RoundedCornerShape(50),
                             color = cs.secondaryContainer.copy(alpha = 0.7f),
@@ -522,6 +524,14 @@ fun TunnelDashboardScreen(
                                 fontFamily = MonoFontFamily,
                                 fontSize = 11.sp,
                                 color = cs.tertiary,
+                            )
+                        } else if (settings.egressRegion.isBlank() && settings.lastConnectedRegion.isNotBlank()) {
+                            val lastItem = EgressRegions.findByCode(settings.lastConnectedRegion)
+                            Text(
+                                text = "${lastItem.flag} ${lastItem.displayName(settings.language)} (${lastItem.badge})",
+                                fontFamily = MonoFontFamily,
+                                fontSize = 11.sp,
+                                color = cs.primary,
                             )
                         }
                     }

@@ -59,6 +59,7 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
     )
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val tunnelLifecycleMutex = kotlinx.coroutines.sync.Mutex()
 
     private var psiphonTunnel: PsiphonTunnel? = null
     private var vpnInterface: ParcelFileDescriptor? = null
@@ -67,6 +68,7 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
     @Volatile
     private var activeParams: ActiveRunParams = ActiveRunParams()
     private val isRunning = AtomicBoolean(false)
+    private val isRestarting = AtomicBoolean(false)
     private val isConnected = AtomicBoolean(false)
     private val listeningHttpPort = AtomicInteger(0)
 
@@ -131,15 +133,18 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
     }
 
     private fun startTunnelAsync(params: ActiveRunParams) {
-        val wasRunning = !isRunning.compareAndSet(false, true)
-        if (wasRunning) {
-            emitLog(LogLevel.INFO, "Restarting Phoenix tunnel with latest settings…")
-            stopTunnelCoreOnly()
-            isRunning.set(true)
-        }
-
         serviceScope.launch {
+            tunnelLifecycleMutex.lock()
             try {
+                val wasRunning = isRunning.get() || psiphonTunnel != null
+                if (wasRunning) {
+                    isRestarting.set(true)
+                    emitLog(LogLevel.INFO, "Switching Phoenix tunnel to updated strategy…")
+                    stopTunnelCoreOnly()
+                }
+
+                isRunning.set(true)
+                isRestarting.set(false)
                 activeParams = params
                 isConnected.set(false)
                 listeningHttpPort.set(0)
@@ -155,7 +160,7 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
 
                 if (!params.hasBootstrapServers) {
                     val missingMsg =
-                        "No Psiphon server list loaded. Import psiphon_config.json or embedded_server_entries / server-entry.dat in Proxy → Psiphon Core."
+                        "No Psiphon server list loaded. Import psiphon_config.json or embedded_server_entries / server-entry.dat in Settings → Psiphon Core."
                     emitLog(LogLevel.WARN, missingMsg)
                     TunnelStateHolder.updateStatus(TunnelStatus.ERROR, missingMsg)
                     broadcastTelemetry()
@@ -181,10 +186,13 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
                 TunnelStateHolder.updateStatus(TunnelStatus.ERROR, msg)
                 broadcastTelemetry()
                 isRunning.set(false)
+                isRestarting.set(false)
                 isConnected.set(false)
                 closeVpnInterface()
                 stopForegroundCompat()
                 stopSelf()
+            } finally {
+                tunnelLifecycleMutex.unlock()
             }
         }
     }
@@ -259,12 +267,14 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
     }
 
     private fun stopTunnelCoreOnly() {
+        // Flip isRunning BEFORE calling psiphonTunnel.stop() so onExiting() never emits a spurious DISCONNECTED during restarts
+        isRunning.set(false)
         isConnected.set(false)
         listeningHttpPort.set(0)
-        runCatching { psiphonTunnel?.stop() }
+        val existing = psiphonTunnel
         psiphonTunnel = null
+        runCatching { existing?.stop() }
         closeVpnInterface()
-        isRunning.set(false)
     }
 
     private fun stopTunnelAndSelf() {
@@ -272,12 +282,18 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
         broadcastTelemetry()
         emitLog(LogLevel.INFO, "Stopping Phoenix tunnel…")
         serviceScope.launch {
-            stopTunnelCoreOnly()
-            TunnelStateHolder.updateStatus(TunnelStatus.DISCONNECTED)
-            broadcastTelemetry()
-            emitLog(LogLevel.INFO, "Tunnel disconnected cleanly.")
-            stopForegroundCompat()
-            stopSelf()
+            tunnelLifecycleMutex.lock()
+            try {
+                isRestarting.set(false)
+                stopTunnelCoreOnly()
+                TunnelStateHolder.updateStatus(TunnelStatus.DISCONNECTED)
+                broadcastTelemetry()
+                emitLog(LogLevel.INFO, "Tunnel disconnected cleanly.")
+                stopForegroundCompat()
+                stopSelf()
+            } finally {
+                tunnelLifecycleMutex.unlock()
+            }
         }
     }
 
@@ -446,7 +462,7 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
 
     override fun onExiting() {
         emitLog(LogLevel.INFO, "Psiphon core exiting.")
-        if (isRunning.get()) {
+        if (isRunning.get() && !isRestarting.get()) {
             isRunning.set(false)
             isConnected.set(false)
             TunnelStateHolder.updateStatus(TunnelStatus.DISCONNECTED)

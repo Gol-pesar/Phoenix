@@ -317,6 +317,7 @@ data class InstalledAppInfo(
 
 data class PhoenixSettings(
     val autoModeEnabled: Boolean = true,
+    val lastConnectedRegion: String = "",
     val languagePreference: LanguagePreference = LanguagePreference.SYSTEM,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val colorPalette: PhoenixColorPalette = PhoenixColorPalette.EMBER,
@@ -333,11 +334,11 @@ data class PhoenixSettings(
     val upstreamPort: Int = 8080,
     val upstreamUsername: String = "",
     val upstreamPassword: String = "",
-    // Domain Fronting, IP Fronting & Multi-Connection (simultaneous clean IPs)
-    val domainFrontingEnabled: Boolean = false,
-    val ipFrontingEnabled: Boolean = false,
-    val multiConnectionEnabled: Boolean = false,
-    val multiConnectionCount: Int = 3,
+    // Domain Fronting, IP Fronting & Multi-Connection (default ON for Auto Mode)
+    val domainFrontingEnabled: Boolean = true,
+    val ipFrontingEnabled: Boolean = true,
+    val multiConnectionEnabled: Boolean = true,
+    val multiConnectionCount: Int = 8,
     val frontingCdnProvider: FrontingCdnProvider = FrontingCdnProvider.AKAMAI,
     val frontingSniDomain: String = "www.apple.com",
     val frontingEmptySni: Boolean = false,
@@ -345,9 +346,9 @@ data class PhoenixSettings(
     val frontingCleanIp: String = "",
     val frontingCustomCidr: String = "",
     // Shir-o-Khorshid inspired protocol & TLS tuning
-    val tunnelProtocolPreset: TunnelProtocolPreset = TunnelProtocolPreset.AUTO,
-    val tlsProfilePreset: TlsProfilePreset = TlsProfilePreset.AUTO,
-    val networkLatencyMultiplier: Float = 1.0f,
+    val tunnelProtocolPreset: TunnelProtocolPreset = TunnelProtocolPreset.FRONTED_MEEK,
+    val tlsProfilePreset: TlsProfilePreset = TlsProfilePreset.RANDOMIZED,
+    val networkLatencyMultiplier: Float = 1.5f,
     val disableTimeouts: Boolean = false,
     val customPsiphonConfigJson: String = "",
     val embeddedServerEntries: String = "",
@@ -393,12 +394,17 @@ data class CachedAutoStrategy(
     val tlsProfilePreset: TlsProfilePreset,
     val networkLatencyMultiplier: Float,
     val disableTimeouts: Boolean,
+    val lastConnectedRegion: String = "",
 ) {
-    fun applyTo(baseSettings: PhoenixSettings): PhoenixSettings = baseSettings.copy(
+    fun applyTo(
+        baseSettings: PhoenixSettings,
+        regionOverride: String? = null,
+    ): PhoenixSettings = baseSettings.copy(
+        egressRegion = regionOverride ?: baseSettings.egressRegion,
         domainFrontingEnabled = domainFrontingEnabled,
         ipFrontingEnabled = ipFrontingEnabled,
         multiConnectionEnabled = multiConnectionEnabled,
-        multiConnectionCount = multiConnectionCount.coerceIn(2, 8),
+        multiConnectionCount = multiConnectionCount.coerceIn(2, 12),
         frontingCdnProvider = frontingCdnProvider,
         frontingSniDomain = frontingSniDomain,
         frontingEmptySni = frontingEmptySni,
@@ -423,15 +429,20 @@ data class CachedAutoStrategy(
         put("tlsProfilePreset", tlsProfilePreset.name)
         put("networkLatencyMultiplier", networkLatencyMultiplier.toDouble())
         put("disableTimeouts", disableTimeouts)
+        put("lastConnectedRegion", lastConnectedRegion)
     }.toString()
 
     companion object {
-        fun fromSettings(name: String, s: PhoenixSettings): CachedAutoStrategy = CachedAutoStrategy(
+        fun fromSettings(
+            name: String,
+            s: PhoenixSettings,
+            connectedRegion: String = "",
+        ): CachedAutoStrategy = CachedAutoStrategy(
             name = name,
             domainFrontingEnabled = s.domainFrontingEnabled,
             ipFrontingEnabled = s.ipFrontingEnabled,
             multiConnectionEnabled = s.multiConnectionEnabled,
-            multiConnectionCount = s.multiConnectionCount,
+            multiConnectionCount = s.multiConnectionCount.coerceIn(2, 12),
             frontingCdnProvider = s.frontingCdnProvider,
             frontingSniDomain = s.frontingSniDomain,
             frontingEmptySni = s.frontingEmptySni,
@@ -440,6 +451,7 @@ data class CachedAutoStrategy(
             tlsProfilePreset = s.tlsProfilePreset,
             networkLatencyMultiplier = s.networkLatencyMultiplier,
             disableTimeouts = s.disableTimeouts,
+            lastConnectedRegion = connectedRegion.trim().uppercase(),
         )
 
         fun fromJsonString(raw: String?): CachedAutoStrategy? {
@@ -449,10 +461,10 @@ data class CachedAutoStrategy(
                 val cdn = FrontingCdnProvider.fromName(obj.optString("frontingCdnProvider"))
                 CachedAutoStrategy(
                     name = obj.optString("name", "Cached Route"),
-                    domainFrontingEnabled = obj.optBoolean("domainFrontingEnabled", false),
-                    ipFrontingEnabled = obj.optBoolean("ipFrontingEnabled", false),
-                    multiConnectionEnabled = obj.optBoolean("multiConnectionEnabled", false),
-                    multiConnectionCount = obj.optInt("multiConnectionCount", 4).coerceIn(2, 8),
+                    domainFrontingEnabled = obj.optBoolean("domainFrontingEnabled", true),
+                    ipFrontingEnabled = obj.optBoolean("ipFrontingEnabled", true),
+                    multiConnectionEnabled = obj.optBoolean("multiConnectionEnabled", true),
+                    multiConnectionCount = obj.optInt("multiConnectionCount", 6).coerceIn(2, 12),
                     frontingCdnProvider = cdn,
                     frontingSniDomain = obj.optString("frontingSniDomain", cdn.defaultSni),
                     frontingEmptySni = obj.optBoolean("frontingEmptySni", false),
@@ -461,6 +473,7 @@ data class CachedAutoStrategy(
                     tlsProfilePreset = TlsProfilePreset.fromName(obj.optString("tlsProfilePreset")),
                     networkLatencyMultiplier = obj.optDouble("networkLatencyMultiplier", 1.5).toFloat().coerceIn(1.0f, 3.0f),
                     disableTimeouts = obj.optBoolean("disableTimeouts", false),
+                    lastConnectedRegion = obj.optString("lastConnectedRegion", "").trim().uppercase(),
                 )
             }.getOrNull()
         }

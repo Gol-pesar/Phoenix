@@ -3,19 +3,18 @@ package com.example.data
 import com.example.model.FrontingCdnProvider
 import com.example.model.IpScanProgress
 import com.example.model.ScannedIpResult
-import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLSocket
@@ -28,9 +27,9 @@ data class FrontingScanConfig(
     val sniDomain: String,
     val emptySni: Boolean,
     val meekFrontingHost: String,
-    val maxTargets: Int = 48,
+    val maxTargets: Int = 96,
     val timeoutMs: Int = 1800,
-    val concurrency: Int = 48,
+    val concurrency: Int = 128,
 )
 
 object FrontingIpScanner {
@@ -104,7 +103,11 @@ object FrontingIpScanner {
         val scanned = AtomicInteger(0)
         val foundLock = Any()
         val foundList = mutableListOf<ScannedIpResult>()
-        val semaphore = Semaphore(config.concurrency.coerceIn(1, 128))
+        val workerCount = config.concurrency.coerceIn(1, 256).coerceAtMost(total)
+        val executor = Executors.newFixedThreadPool(workerCount) { runnable ->
+            Thread(runnable, "phoenix-ip-scan").apply { isDaemon = true }
+        }
+        val scanDispatcher = executor.asCoroutineDispatcher()
         val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
 
         send(
@@ -118,10 +121,10 @@ object FrontingIpScanner {
             ),
         )
 
-        coroutineScope {
-            candidates.map { (ip, cidr) ->
-                async(Dispatchers.IO) {
-                    semaphore.withPermit {
+        try {
+            coroutineScope {
+                candidates.map { (ip, cidr) ->
+                    async(scanDispatcher) {
                         coroutineContext.ensureActive()
                         val probed = probeFrontingIp(
                             ip = ip,
@@ -151,8 +154,11 @@ object FrontingIpScanner {
                             ),
                         )
                     }
-                }
-            }.awaitAll()
+                }.awaitAll()
+            }
+        } finally {
+            runCatching { scanDispatcher.close() }
+            runCatching { executor.shutdownNow() }
         }
 
         val finalSnapshot = synchronized(foundLock) { foundList.toList() }
@@ -227,7 +233,8 @@ object FrontingIpScanner {
 
             val isClusterMatch = when (config.provider) {
                 FrontingCdnProvider.AKAMAI -> {
-                    statusCode in setOf(200, 301, 302, 404) && !isAkamaiInvalidUrl
+                    (statusCode in setOf(200, 301, 302, 403, 404) && !isAkamaiInvalidUrl) ||
+                        serverHeader.contains("Akamai", ignoreCase = true)
                 }
                 FrontingCdnProvider.FASTLY -> {
                     statusCode in 200..499

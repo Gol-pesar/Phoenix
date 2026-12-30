@@ -197,12 +197,14 @@ jobs:
           APP_ABI_FILTER: arm64-v8a
         run: |
           set -euo pipefail
+          rm -rf app/build/outputs/apk/release
           export APP_VERSION_CODE=$((200 + GITHUB_RUN_NUMBER))
           export APP_VERSION_NAME="1.2.${GITHUB_RUN_NUMBER}"
           echo "Building ${GRADLE_TASK} (ABI=${APP_ABI_FILTER}) | versionCode=${APP_VERSION_CODE} | versionName=${APP_VERSION_NAME}"
           gradle "$GRADLE_TASK" --stacktrace --no-daemon
 
-      - name: Verify Release APK & Signature (apksigner)
+      - name: Align, Sign (v1+v2+v3), and Verify Release APK
+        id: verify_apk
         shell: bash
         env:
           EXPECTED_APK: ${{ steps.signing.outputs.expected_apk }}
@@ -214,18 +216,56 @@ jobs:
             exit 1
           fi
 
-          APK_SIZE="$(wc -c < "$EXPECTED_APK" | tr -d '[:space:]')"
-          echo "Verified Release APK: ${EXPECTED_APK} (${APK_SIZE} bytes)"
-
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          ZIPALIGN="$(find "$SDK_ROOT/build-tools" -maxdepth 2 -name zipalign 2>/dev/null | sort -V | tail -n 1 || true)"
           APKSIGNER="$(find "$SDK_ROOT/build-tools" -maxdepth 2 -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
-          if [ -n "$APKSIGNER" ] && [ -x "$APKSIGNER" ]; then
-            echo "Running apksigner verify --verbose --print-certs..."
-            "$APKSIGNER" verify --verbose --print-certs "$EXPECTED_APK"
-          else
-            echo "::warning::apksigner binary not found under $SDK_ROOT/build-tools; falling back to jarsigner verify."
-            "${JAVA_HOME}/bin/jarsigner" -verify -verbose -certs "$EXPECTED_APK" >/dev/null
+
+          if [ -z "$ZIPALIGN" ] || [ ! -x "$ZIPALIGN" ] || [ -z "$APKSIGNER" ] || [ ! -x "$APKSIGNER" ]; then
+            echo "::error::Android SDK build-tools (zipalign/apksigner) not found under ${SDK_ROOT}/build-tools."
+            exit 1
           fi
+
+          WORK_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/apk-sign-XXXXXX")"
+          ALIGNED_APK="${WORK_DIR}/aligned.apk"
+          SIGNED_APK="${WORK_DIR}/signed.apk"
+
+          echo "Running zipalign -p -f 4 BEFORE signing..."
+          "$ZIPALIGN" -p -f 4 "$EXPECTED_APK" "$ALIGNED_APK"
+
+          echo "Signing Release APK with apksigner (APK Signature Schemes v1 + v2 + v3)..."
+          "$APKSIGNER" sign \
+            --ks "$KEYSTORE_PATH" \
+            --ks-key-alias upload \
+            --ks-pass env:STORE_PASSWORD \
+            --key-pass env:KEY_PASSWORD \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --min-sdk-version 24 \
+            --out "$SIGNED_APK" \
+            "$ALIGNED_APK"
+
+          mv -f "$SIGNED_APK" "$EXPECTED_APK"
+          rm -rf "$WORK_DIR"
+
+          echo "Verifying ZIP CRC32 integrity..."
+          unzip -tq "$EXPECTED_APK"
+
+          echo "Verifying 4-byte / page alignment..."
+          "$ZIPALIGN" -c -p 4 "$EXPECTED_APK"
+
+          echo "Verifying APK Signature Schemes v2+v3 SHA-256 content digests..."
+          "$APKSIGNER" verify --verbose --min-sdk-version 24 --print-certs "$EXPECTED_APK"
+
+          APK_SIZE="$(wc -c < "$EXPECTED_APK" | tr -d '[:space:]')"
+          APK_SHA256="$(sha256sum "$EXPECTED_APK" | awk '{print $1}')"
+          echo "Verified Release APK: ${EXPECTED_APK} (${APK_SIZE} bytes)"
+          echo "APK SHA-256: ${APK_SHA256}"
+
+          {
+            echo "apk_size=${APK_SIZE}"
+            echo "apk_sha256=${APK_SHA256}"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Clean temporary root keystore before packaging
         if: always()
@@ -245,6 +285,7 @@ jobs:
         shell: bash
         env:
           EXPECTED_APK: ${{ steps.signing.outputs.expected_apk }}
+          EXPECTED_SHA256: ${{ steps.verify_apk.outputs.apk_sha256 }}
         run: |
           set -euo pipefail
 
@@ -265,12 +306,22 @@ jobs:
             exit 1
           fi
 
+          ACTUAL_SHA256="$(sha256sum "$ASSET_PATH" | awk '{print $1}')"
+          if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
+            echo "::error::Prepared APK SHA-256 mismatch (expected ${EXPECTED_SHA256}, got ${ACTUAL_SHA256})."
+            exit 1
+          fi
+
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          APKSIGNER="$(find "$SDK_ROOT/build-tools" -maxdepth 2 -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
+          "$APKSIGNER" verify --min-sdk-version 24 "$ASSET_PATH"
+
           {
             echo "asset_path=${ASSET_PATH}"
             echo "asset_name=${ASSET_NAME}"
           } >> "$GITHUB_OUTPUT"
 
-          echo "Prepared Release APK asset: ${ASSET_NAME}"
+          echo "Prepared and verified Release APK asset: ${ASSET_NAME} (SHA-256: ${ACTUAL_SHA256})"
 
       - name: Publish Release APK to GitHub Releases
         id: publish_release
@@ -281,6 +332,8 @@ jobs:
           ASSET_PATH: ${{ steps.prepare_asset.outputs.asset_path }}
           ASSET_NAME: ${{ steps.prepare_asset.outputs.asset_name }}
           SIGNING_MODE: ${{ steps.signing.outputs.signing_mode }}
+          APK_SHA256: ${{ steps.verify_apk.outputs.apk_sha256 }}
+          APK_SIZE: ${{ steps.verify_apk.outputs.apk_size }}
         run: |
           set -euo pipefail
 
@@ -301,8 +354,10 @@ jobs:
           Official **Phoenix** Android Release APK (\`com.golpesar.phoenix\`) built automatically by GitHub Actions.
 
           - **Version:** 1.2.${GITHUB_RUN_NUMBER} (versionCode $((200 + GITHUB_RUN_NUMBER)))
-          - **Build Type:** Official Release (\`isDebuggable = false\`, R8 optimized, \`apksigner\` verified)
+          - **Build Type:** Official Release (\`isDebuggable = false\`, R8 optimized, \`zipalign\` + \`apksigner\` v1+v2+v3 verified)
           - **Signing Mode:** \`${SIGNING_MODE}\`
+          - **APK Size:** ${APK_SIZE} bytes
+          - **APK SHA-256:** \`${APK_SHA256}\`
           - **Commit SHA:** ${GITHUB_SHA}
 
           > **Permanent Play-Ready Signing:** Add \`RELEASE_KEYSTORE_BASE64\`, \`STORE_PASSWORD\`, and \`KEY_PASSWORD\` (optional: \`KEY_ALIAS\`) in **GitHub Repository Settings → Secrets and variables → Actions** so every release forever uses your own permanent upload certificate.
@@ -325,6 +380,7 @@ jobs:
           RELEASE_TITLE: ${{ steps.publish_release.outputs.release_title }}
           ASSET_NAME: ${{ steps.prepare_asset.outputs.asset_name }}
           SIGNING_MODE: ${{ steps.signing.outputs.signing_mode }}
+          APK_SHA256: ${{ steps.verify_apk.outputs.apk_sha256 }}
         run: |
           set -euo pipefail
 
@@ -336,9 +392,10 @@ jobs:
               echo ""
               echo "- **Package ID:** \`com.golpesar.phoenix\`"
               echo "- **Release Title:** ${RELEASE_TITLE}"
-              echo "- **Build Type:** Official Release (\`isDebuggable = false\`, R8 minified)"
+              echo "- **Build Type:** Official Release (\`isDebuggable = false\`, R8 minified, v1+v2+v3 signed)"
               echo "- **Signing Mode:** \`${SIGNING_MODE}\`"
               echo "- **APK Asset Filename:** \`${ASSET_NAME}\`"
+              echo "- **APK SHA-256:** \`${APK_SHA256}\`"
               echo "- **GitHub Release Page:** ${RELEASE_URL}"
             } >> "$GITHUB_STEP_SUMMARY"
           else
@@ -347,5 +404,6 @@ jobs:
               echo "## Phoenix Official Release APK Summary"
               echo ""
               echo "- **Backup Artifact:** \`phoenix-release-apk\`"
+              echo "- **APK SHA-256:** \`${APK_SHA256}\`"
             } >> "$GITHUB_STEP_SUMMARY"
           fi

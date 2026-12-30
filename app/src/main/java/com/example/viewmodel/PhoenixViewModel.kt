@@ -108,6 +108,9 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
     private var uploadBatchJob: Job? = null
     private var autoConnectJob: Job? = null
 
+    @Volatile
+    private var userCancelledConnect: Boolean = false
+
     private val vpnIpcReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
@@ -134,6 +137,20 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
         loadInstalledApps()
         startSessionTicker()
         observeBootstrapReadiness()
+        observeConnectedRegion()
+    }
+
+    private fun observeConnectedRegion() {
+        viewModelScope.launch(Dispatchers.IO) {
+            var lastSavedRegion = ""
+            telemetry.collect { state ->
+                val region = state.connectedRegion.trim().uppercase()
+                if (state.status == TunnelStatus.CONNECTED && region.isNotBlank() && region != lastSavedRegion) {
+                    lastSavedRegion = region
+                    settingsRepository.saveLastConnectedRegion(region)
+                }
+            }
+        }
     }
 
     private fun observeBootstrapReadiness() {
@@ -212,89 +229,197 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
         val currentSettings = settings.value
         refreshLanIp()
 
+        userCancelledConnect = false
         autoConnectJob?.cancel()
         autoConnectJob = null
 
+        TunnelStateHolder.updateStatus(TunnelStatus.CONNECTING)
+
         if (!currentSettings.autoModeEnabled) {
-            viewModelScope.launch(Dispatchers.IO) {
-                launchVpnWithSettings(ctx, currentSettings, autoStrategyTag = null)
+            autoConnectJob = viewModelScope.launch(Dispatchers.IO) {
+                try {
+                    val lastRegion = settingsRepository.getLastConnectedRegion()
+                    val preferredRegion = currentSettings.egressRegion.trim().uppercase()
+                        .ifBlank { lastRegion }
+
+                    if (preferredRegion.isNotBlank() && currentSettings.egressRegion.isBlank()) {
+                        TunnelStateHolder.appendLog(
+                            LogLevel.INFO,
+                            "Preferring previous exit country ($preferredRegion) with 9s fallback…",
+                        )
+                        launchVpnWithSettings(
+                            ctx = ctx,
+                            effectiveSettings = currentSettings.copy(egressRegion = preferredRegion),
+                            autoStrategyTag = null,
+                        )
+                        val outcome = awaitAutoAttemptOutcome(timeoutMs = 9_000L)
+                        if (outcome == AutoAttemptOutcome.CONNECTED || outcome == AutoAttemptOutcome.CANCELLED) {
+                            return@launch
+                        }
+                        TunnelStateHolder.appendLog(
+                            LogLevel.INFO,
+                            "Previous country ($preferredRegion) unreachable; selecting best available country…",
+                        )
+                        launchVpnWithSettings(
+                            ctx = ctx,
+                            effectiveSettings = currentSettings.copy(egressRegion = ""),
+                            autoStrategyTag = null,
+                        )
+                    } else {
+                        launchVpnWithSettings(ctx, currentSettings, autoStrategyTag = null)
+                    }
+                } catch (_: CancellationException) {
+                    // Stopped by user
+                }
             }
             return
         }
 
         // Auto Mode:
-        // 1. If a last-successful cached connection exists (and cache isn't bypassed), try it immediately first.
-        // 2. If it fails or times out, seamlessly run high-concurrency multi-threaded probing across all CDNs,
-        //    clean IPs, and modes, then save the newly connected winning strategy into cache for next time.
-        TunnelStateHolder.updateStatus(TunnelStatus.CONNECTING)
+        // 1. Try the cached last-successful config immediately (preferring the previous exit country)
+        //    with a strict 9-second timeout (8–10s window).
+        // 2. If cached route fails/times out (or none cached), run ultra-high-concurrency Akamai IP probing
+        //    (128–256 threads), turn BOTH Domain + IP Fronting ON, activate Multi-Connection scaled to the
+        //    maximum discovered clean IPs supported by device CPU/RAM, try preferred previous country first
+        //    (9s timeout), then seamlessly fall back to any reachable country if needed.
         autoConnectJob = viewModelScope.launch(Dispatchers.IO) {
             try {
-                if (!bypassAutoCache) {
-                    val cached = settingsRepository.getLastSuccessfulAutoStrategy()
-                    if (cached != null && isActive) {
-                        TunnelStateHolder.appendLog(
-                            LogLevel.INFO,
-                            "Auto Mode: trying last successful cached route (${cached.name})…",
-                        )
-                        val cachedSettings = cached.applyTo(currentSettings)
-                        launchVpnWithSettings(ctx, cachedSettings, autoStrategyTag = "Cached:${cached.name}")
+                val cached = settingsRepository.getLastSuccessfulAutoStrategy()
+                val storedLastRegion = settingsRepository.getLastConnectedRegion()
+                val preferredRegion = currentSettings.egressRegion.trim().uppercase()
+                    .ifBlank { cached?.lastConnectedRegion.orEmpty().trim().uppercase() }
+                    .ifBlank { storedLastRegion }
 
-                        val outcome = awaitAutoAttemptOutcome(timeoutMs = 9_000L)
-                        when (outcome) {
-                            AutoAttemptOutcome.CONNECTED -> {
-                                // Still healthy — keep cached strategy
-                                return@launch
-                            }
-                            AutoAttemptOutcome.CANCELLED -> {
-                                return@launch
-                            }
-                            AutoAttemptOutcome.FAILED_OR_TIMEOUT -> {
-                                TunnelStateHolder.appendLog(
-                                    LogLevel.INFO,
-                                    "Auto Mode: cached route timed out (9s); running high-concurrency Akamai probe…",
-                                )
-                            }
-                        }
-                    }
-                }
-
-                if (!isActive) return@launch
-                val profile = AutoModeOptimizer.detectDeviceProfile(ctx)
-                TunnelStateHolder.appendLog(
-                    LogLevel.INFO,
-                    "Auto Mode: probing ${profile.akamaiSampleCount} Akamai IPs across ${profile.probeThreads} threads (CPU=${profile.cpuCores}, RAM=${profile.totalRamMb}MB, MaxPool=${profile.maxParallelTunnels}x)…",
-                )
-                val strategies = AutoModeOptimizer.discoverRankedStrategies(ctx, currentSettings)
-                if (!isActive) return@launch
-
-                for ((index, strategy) in strategies.withIndex()) {
-                    if (!isActive) return@launch
+                // Step 1: Instant cached route attempt (9s timeout)
+                if (!bypassAutoCache && cached != null && isActive) {
+                    val regionLabel = preferredRegion.ifBlank { "AUTO" }
                     TunnelStateHolder.appendLog(
                         LogLevel.INFO,
-                        "Auto Mode [${index + 1}/${strategies.size}]: ${strategy.name} (${strategy.scoreMs}ms)",
+                        "Auto Mode: trying cached route (${cached.name} | Country=$regionLabel | 9s timeout)…",
                     )
-                    launchVpnWithSettings(ctx, strategy.settings, autoStrategyTag = strategy.name)
+                    val cachedSettings = cached.applyTo(
+                        baseSettings = currentSettings,
+                        regionOverride = preferredRegion,
+                    )
+                    settingsRepository.syncWinningAutoStrategyToSettings(
+                        cached.copy(lastConnectedRegion = preferredRegion),
+                    )
+                    TunnelStateHolder.updateStatus(TunnelStatus.CONNECTING)
+                    launchVpnWithSettings(
+                        ctx = ctx,
+                        effectiveSettings = cachedSettings,
+                        autoStrategyTag = "Cached:${cached.name}",
+                    )
 
-                    val isLastStrategy = index == strategies.lastIndex
-                    val outcome = awaitAutoAttemptOutcome(
-                        timeoutMs = if (isLastStrategy) Long.MAX_VALUE else 15_000L,
-                    )
+                    val outcome = awaitAutoAttemptOutcome(timeoutMs = 9_000L)
                     when (outcome) {
                         AutoAttemptOutcome.CONNECTED -> {
-                            settingsRepository.saveLastSuccessfulAutoStrategy(
-                                CachedAutoStrategy.fromSettings(strategy.name, strategy.settings),
-                            )
-                            TunnelStateHolder.appendLog(
-                                LogLevel.TUNNEL,
-                                "Auto Mode: saved winning route to cache (${strategy.name}).",
-                            )
+                            val liveRegion = telemetry.value.connectedRegion.trim().uppercase().ifBlank { preferredRegion }
+                            if (liveRegion.isNotBlank()) {
+                                settingsRepository.saveLastConnectedRegion(liveRegion)
+                            }
                             return@launch
                         }
                         AutoAttemptOutcome.CANCELLED -> {
                             return@launch
                         }
                         AutoAttemptOutcome.FAILED_OR_TIMEOUT -> {
-                            if (isLastStrategy) return@launch
+                            TunnelStateHolder.appendLog(
+                                LogLevel.INFO,
+                                "Auto Mode: cached route timed out (9s); starting high-thread Akamai scan…",
+                            )
+                        }
+                    }
+                }
+
+                if (!isActive) return@launch
+
+                // Step 2: Ultra-high-concurrency Akamai discovery (128–256 threads)
+                val profile = AutoModeOptimizer.detectDeviceProfile(ctx)
+                TunnelStateHolder.appendLog(
+                    LogLevel.INFO,
+                    "Auto Mode: scanning ${profile.akamaiSampleCount} Akamai IPs on ${profile.probeThreads} threads (CPU=${profile.cpuCores}, RAM=${profile.totalRamMb}MB, MaxMultiConn=${profile.maxParallelTunnels}x)…",
+                )
+                val strategies = AutoModeOptimizer.discoverRankedStrategies(ctx, currentSettings)
+                if (!isActive) return@launch
+
+                // Immediately reflect the top discovered Akamai Dual-Front + Max Multi-Conn settings in UI/Settings
+                strategies.firstOrNull()?.let { top ->
+                    val topCached = CachedAutoStrategy.fromSettings(
+                        name = top.name,
+                        s = top.settings,
+                        connectedRegion = preferredRegion,
+                    )
+                    settingsRepository.syncWinningAutoStrategyToSettings(topCached)
+                    TunnelStateHolder.appendLog(
+                        LogLevel.TUNNEL,
+                        "Auto Mode selected: ${top.name} | Domain+IP Fronting=ON | MultiConn=${top.settings.multiConnectionCount}x | CleanIPs=${top.discoveredCleanIps}",
+                    )
+                }
+
+                for ((index, strategy) in strategies.withIndex()) {
+                    if (!isActive) return@launch
+                    val isLastStrategy = index == strategies.lastIndex
+
+                    // Prefer previous exit country first (9s timeout); if unavailable, fall back to any best country ("")
+                    val regionAttempts = if (preferredRegion.isNotBlank()) {
+                        listOf(preferredRegion, "")
+                    } else {
+                        listOf("")
+                    }
+
+                    for ((regIdx, targetRegion) in regionAttempts.withIndex()) {
+                        if (!isActive) return@launch
+                        val isFinalAttempt = isLastStrategy && regIdx == regionAttempts.lastIndex
+                        val attemptSettings = strategy.settings.copy(egressRegion = targetRegion)
+                        val regionTag = targetRegion.ifBlank { "ANY" }
+
+                        TunnelStateHolder.appendLog(
+                            LogLevel.INFO,
+                            "Auto Mode [${index + 1}/${strategies.size}]: ${strategy.name} | Country=$regionTag (${strategy.scoreMs}ms)",
+                        )
+                        TunnelStateHolder.updateStatus(TunnelStatus.CONNECTING)
+                        launchVpnWithSettings(
+                            ctx = ctx,
+                            effectiveSettings = attemptSettings,
+                            autoStrategyTag = "${strategy.name} [$regionTag]",
+                        )
+
+                        val attemptTimeoutMs = when {
+                            isFinalAttempt -> Long.MAX_VALUE
+                            targetRegion.isNotBlank() -> 9_000L
+                            else -> 13_000L
+                        }
+
+                        when (awaitAutoAttemptOutcome(timeoutMs = attemptTimeoutMs)) {
+                            AutoAttemptOutcome.CONNECTED -> {
+                                val actualRegion = telemetry.value.connectedRegion.trim().uppercase()
+                                    .ifBlank { targetRegion }
+                                val winningCache = CachedAutoStrategy.fromSettings(
+                                    name = strategy.name,
+                                    s = attemptSettings,
+                                    connectedRegion = actualRegion,
+                                )
+                                settingsRepository.saveLastSuccessfulAutoStrategy(winningCache)
+                                settingsRepository.syncWinningAutoStrategyToSettings(winningCache)
+                                TunnelStateHolder.appendLog(
+                                    LogLevel.TUNNEL,
+                                    "Auto Mode: connected & cached (${strategy.name} | Country=${actualRegion.ifBlank { "AUTO" }}).",
+                                )
+                                return@launch
+                            }
+                            AutoAttemptOutcome.CANCELLED -> {
+                                return@launch
+                            }
+                            AutoAttemptOutcome.FAILED_OR_TIMEOUT -> {
+                                if (targetRegion.isNotBlank()) {
+                                    TunnelStateHolder.appendLog(
+                                        LogLevel.INFO,
+                                        "Auto Mode: country $targetRegion unavailable within 9s; switching to best available country…",
+                                    )
+                                }
+                                if (isFinalAttempt) return@launch
+                            }
                         }
                     }
                 }
@@ -318,20 +443,25 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
 
     private suspend fun awaitAutoAttemptOutcome(timeoutMs: Long): AutoAttemptOutcome {
         var waitedMs = 0L
-        val stepMs = 450L
+        val stepMs = 400L
         while (kotlin.coroutines.coroutineContext.isActive && waitedMs < timeoutMs) {
             delay(stepMs)
+            if (userCancelledConnect) return AutoAttemptOutcome.CANCELLED
             if (timeoutMs != Long.MAX_VALUE) {
                 waitedMs += stepMs
             }
             when (telemetry.value.status) {
                 TunnelStatus.CONNECTED -> return AutoAttemptOutcome.CONNECTED
-                TunnelStatus.DISCONNECTED, TunnelStatus.STOPPING -> return AutoAttemptOutcome.CANCELLED
+                TunnelStatus.DISCONNECTED, TunnelStatus.STOPPING -> {
+                    if (userCancelledConnect) return AutoAttemptOutcome.CANCELLED
+                    // Ignore transient stop/restart emissions during first 1.2s of strategy switch
+                    if (waitedMs >= 1_200L) return AutoAttemptOutcome.FAILED_OR_TIMEOUT
+                }
                 TunnelStatus.ERROR -> return AutoAttemptOutcome.FAILED_OR_TIMEOUT
                 else -> Unit
             }
         }
-        return if (kotlin.coroutines.coroutineContext.isActive) {
+        return if (kotlin.coroutines.coroutineContext.isActive && !userCancelledConnect) {
             AutoAttemptOutcome.FAILED_OR_TIMEOUT
         } else {
             AutoAttemptOutcome.CANCELLED
@@ -395,6 +525,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun stopVpnService() {
+        userCancelledConnect = true
         val wasAutoProbing = autoConnectJob?.isActive == true
         autoConnectJob?.cancel()
         autoConnectJob = null
@@ -410,7 +541,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
 
     fun reconnectVpnService() {
         if (settings.value.autoModeEnabled) {
-            // Reconnect explicitly triggers a fresh route discovery rather than repeating a slow/stalled route
+            // Reconnect explicitly triggers a fresh Akamai multi-thread discovery rather than repeating a stalled route
             startVpnService(bypassAutoCache = true)
             return
         }
@@ -422,7 +553,14 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun setAutoModeEnabled(enabled: Boolean) {
-        viewModelScope.launch { settingsRepository.setAutoModeEnabled(enabled) }
+        viewModelScope.launch {
+            val deviceMax = if (enabled) {
+                AutoModeOptimizer.detectDeviceProfile(getApplication()).maxParallelTunnels
+            } else {
+                null
+            }
+            settingsRepository.setAutoModeEnabled(enabled, deviceMax)
+        }
     }
 
     fun setLanguagePreference(pref: LanguagePreference) {
@@ -559,11 +697,12 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                 addAll(provider.priorityCidrs)
             }
         }
-        val maxTargets = if (fullScan) 72 else 30
+        val profile = AutoModeOptimizer.detectDeviceProfile(getApplication())
+        val maxTargets = if (fullScan) profile.akamaiSampleCount else 96
 
         TunnelStateHolder.appendLog(
             LogLevel.INFO,
-            "Starting ${provider.label} /24 Anycast IP scan (${cidrs.size} CIDRs, up to $maxTargets gateways, SNI=${if (emptySni) "EMPTY" else sniDomain.ifBlank { provider.defaultSni }})",
+            "Starting ${provider.label} /24 Anycast IP scan (${cidrs.size} CIDRs, up to $maxTargets gateways on ${profile.probeThreads} threads, SNI=${if (emptySni) "EMPTY" else sniDomain.ifBlank { provider.defaultSni }})",
         )
 
         scanJob = viewModelScope.launch {
@@ -576,6 +715,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                         emptySni = emptySni,
                         meekFrontingHost = meekHost,
                         maxTargets = maxTargets,
+                        concurrency = profile.probeThreads,
                     ),
                 ).collect { progress ->
                     _scanProgress.value = progress
@@ -618,11 +758,12 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             val results = _scanProgress.value.results
             if (results.isEmpty()) return@launch
+            val profile = AutoModeOptimizer.detectDeviceProfile(getApplication())
             // Prefer fastest upload-tested IPs first if upload tests were run, otherwise lowest latency
             val ranked = results.sortedWith(
                 compareByDescending<com.example.model.ScannedIpResult> { it.uploadSpeedKbps ?: -1L }
                     .thenBy { it.latencyMs },
-            ).take(count.coerceIn(2, 6))
+            ).take(count.coerceIn(2, profile.maxCleanIpsInPool))
             val provider = ranked.first().provider
             val ips = ranked.map { it.ip }
             settingsRepository.applyMultipleScannedIps(ips, provider)

@@ -95,6 +95,10 @@ fun FrontingSectionCard(
 ) {
     val strings = LocalAppStrings.current
     val cs = MaterialTheme.colorScheme
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val deviceMaxTunnels = remember(context) {
+        com.example.data.AutoModeOptimizer.detectDeviceProfile(context).maxParallelTunnels.coerceIn(4, 12)
+    }
 
     val importIpsLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
@@ -105,7 +109,9 @@ fun FrontingSectionCard(
     var domainEnabled by remember(settings.domainFrontingEnabled) { mutableStateOf(settings.domainFrontingEnabled) }
     var ipEnabled by remember(settings.ipFrontingEnabled) { mutableStateOf(settings.ipFrontingEnabled) }
     var multiEnabled by remember(settings.multiConnectionEnabled) { mutableStateOf(settings.multiConnectionEnabled) }
-    var multiCount by remember(settings.multiConnectionCount) { mutableIntStateOf(settings.multiConnectionCount) }
+    var multiCount by remember(settings.multiConnectionCount, deviceMaxTunnels) {
+        mutableIntStateOf(settings.multiConnectionCount.coerceIn(2, deviceMaxTunnels))
+    }
     var provider by remember(settings.frontingCdnProvider) { mutableStateOf(settings.frontingCdnProvider) }
     var sniDomain by remember(settings.frontingSniDomain) { mutableStateOf(settings.frontingSniDomain) }
     var emptySni by remember(settings.frontingEmptySni) { mutableStateOf(settings.frontingEmptySni) }
@@ -201,7 +207,7 @@ fun FrontingSectionCard(
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
                             Text(
-                                text = String.format(strings.multiConnCountLabel, multiCount),
+                                text = String.format(strings.multiConnCountLabel, multiCount) + " (Max ${deviceMaxTunnels}x)",
                                 style = MaterialTheme.typography.labelLarge,
                                 color = cs.secondary,
                             )
@@ -222,10 +228,10 @@ fun FrontingSectionCard(
 
                         Slider(
                             value = multiCount.toFloat(),
-                            onValueChange = { raw -> multiCount = raw.roundToInt().coerceIn(2, 4) },
+                            onValueChange = { raw -> multiCount = raw.roundToInt().coerceIn(2, deviceMaxTunnels) },
                             onValueChangeFinished = { onSaveMultiConnection(multiEnabled, multiCount) },
-                            valueRange = 2f..4f,
-                            steps = 1,
+                            valueRange = 2f..deviceMaxTunnels.toFloat(),
+                            steps = (deviceMaxTunnels - 3).coerceAtLeast(0),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .testTag("multi_connection_slider"),

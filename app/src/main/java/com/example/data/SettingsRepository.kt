@@ -31,6 +31,7 @@ class SettingsRepository(private val context: Context) {
     private object Keys {
         val AUTO_MODE_ENABLED = booleanPreferencesKey("auto_mode_enabled")
         val LAST_SUCCESSFUL_AUTO_STRATEGY_JSON = stringPreferencesKey("last_successful_auto_strategy_json")
+        val LAST_CONNECTED_REGION = stringPreferencesKey("last_connected_region")
         val LANGUAGE_PREF = stringPreferencesKey("language_preference")
         val THEME_MODE = stringPreferencesKey("theme_mode")
         val COLOR_PALETTE = stringPreferencesKey("color_palette")
@@ -67,9 +68,13 @@ class SettingsRepository(private val context: Context) {
     }
 
     val settingsFlow: Flow<PhoenixSettings> = context.phoenixDataStore.data.map { prefs ->
+        val autoMode = prefs[Keys.AUTO_MODE_ENABLED] ?: true
         val cdn = FrontingCdnProvider.fromName(prefs[Keys.FRONTING_CDN_PROVIDER] ?: FrontingCdnProvider.AKAMAI.name)
+        val cachedStrategy = CachedAutoStrategy.fromJsonString(prefs[Keys.LAST_SUCCESSFUL_AUTO_STRATEGY_JSON])
+        val storedRegion = (prefs[Keys.LAST_CONNECTED_REGION] ?: cachedStrategy?.lastConnectedRegion ?: "").trim().uppercase()
         PhoenixSettings(
-            autoModeEnabled = prefs[Keys.AUTO_MODE_ENABLED] ?: true,
+            autoModeEnabled = autoMode,
+            lastConnectedRegion = storedRegion,
             languagePreference = LanguagePreference.fromCode(prefs[Keys.LANGUAGE_PREF]),
             themeMode = ThemeMode.fromKey(prefs[Keys.THEME_MODE]),
             colorPalette = PhoenixColorPalette.fromKey(prefs[Keys.COLOR_PALETTE]),
@@ -98,27 +103,45 @@ class SettingsRepository(private val context: Context) {
             upstreamPort = prefs[Keys.UPSTREAM_PORT] ?: 8080,
             upstreamUsername = prefs[Keys.UPSTREAM_USERNAME] ?: "",
             upstreamPassword = prefs[Keys.UPSTREAM_PASSWORD] ?: "",
-            domainFrontingEnabled = prefs[Keys.DOMAIN_FRONTING_ENABLED] ?: false,
-            ipFrontingEnabled = prefs[Keys.IP_FRONTING_ENABLED] ?: false,
-            multiConnectionEnabled = prefs[Keys.MULTI_CONNECTION_ENABLED] ?: false,
-            multiConnectionCount = (prefs[Keys.MULTI_CONNECTION_COUNT] ?: 3).coerceIn(2, 4),
+            // When Auto Mode is active, both Frontings + Multi-Connection are always enabled
+            domainFrontingEnabled = if (autoMode) true else (prefs[Keys.DOMAIN_FRONTING_ENABLED] ?: false),
+            ipFrontingEnabled = if (autoMode) true else (prefs[Keys.IP_FRONTING_ENABLED] ?: false),
+            multiConnectionEnabled = if (autoMode) true else (prefs[Keys.MULTI_CONNECTION_ENABLED] ?: false),
+            multiConnectionCount = (prefs[Keys.MULTI_CONNECTION_COUNT] ?: cachedStrategy?.multiConnectionCount ?: 6).coerceIn(2, 12),
             frontingCdnProvider = cdn,
             frontingSniDomain = prefs[Keys.FRONTING_SNI_DOMAIN] ?: cdn.defaultSni,
             frontingEmptySni = prefs[Keys.FRONTING_EMPTY_SNI] ?: false,
             frontingMeekHost = prefs[Keys.FRONTING_MEEK_HOST] ?: "",
-            frontingCleanIp = prefs[Keys.FRONTING_CLEAN_IP] ?: "",
+            frontingCleanIp = prefs[Keys.FRONTING_CLEAN_IP] ?: cachedStrategy?.frontingCleanIp ?: "",
             frontingCustomCidr = prefs[Keys.FRONTING_CUSTOM_CIDR] ?: "",
-            tunnelProtocolPreset = TunnelProtocolPreset.fromName(prefs[Keys.TUNNEL_PROTOCOL_PRESET] ?: TunnelProtocolPreset.AUTO.name),
-            tlsProfilePreset = TlsProfilePreset.fromName(prefs[Keys.TLS_PROFILE_PRESET] ?: TlsProfilePreset.AUTO.name),
-            networkLatencyMultiplier = (prefs[Keys.NETWORK_LATENCY_MULTIPLIER] ?: 1.0f).coerceIn(1.0f, 3.0f),
+            tunnelProtocolPreset = TunnelProtocolPreset.fromName(
+                prefs[Keys.TUNNEL_PROTOCOL_PRESET]
+                    ?: if (autoMode) TunnelProtocolPreset.FRONTED_MEEK.name else TunnelProtocolPreset.AUTO.name,
+            ),
+            tlsProfilePreset = TlsProfilePreset.fromName(
+                prefs[Keys.TLS_PROFILE_PRESET]
+                    ?: if (autoMode) TlsProfilePreset.RANDOMIZED.name else TlsProfilePreset.AUTO.name,
+            ),
+            networkLatencyMultiplier = (prefs[Keys.NETWORK_LATENCY_MULTIPLIER] ?: if (autoMode) 1.5f else 1.0f).coerceIn(1.0f, 3.0f),
             disableTimeouts = prefs[Keys.DISABLE_TIMEOUTS] ?: false,
             customPsiphonConfigJson = prefs[Keys.CUSTOM_CONFIG_JSON] ?: "",
             embeddedServerEntries = prefs[Keys.EMBEDDED_SERVER_ENTRIES] ?: "",
         )
     }
 
-    suspend fun setAutoModeEnabled(enabled: Boolean) {
-        context.phoenixDataStore.edit { it[Keys.AUTO_MODE_ENABLED] = enabled }
+    suspend fun setAutoModeEnabled(enabled: Boolean, deviceMaxTunnels: Int? = null) {
+        context.phoenixDataStore.edit { prefs ->
+            prefs[Keys.AUTO_MODE_ENABLED] = enabled
+            if (enabled) {
+                prefs[Keys.DOMAIN_FRONTING_ENABLED] = true
+                prefs[Keys.IP_FRONTING_ENABLED] = true
+                prefs[Keys.MULTI_CONNECTION_ENABLED] = true
+                prefs[Keys.FRONTING_CDN_PROVIDER] = FrontingCdnProvider.AKAMAI.name
+                if (deviceMaxTunnels != null) {
+                    prefs[Keys.MULTI_CONNECTION_COUNT] = deviceMaxTunnels.coerceIn(2, 12)
+                }
+            }
+        }
     }
 
     suspend fun getLastSuccessfulAutoStrategy(): CachedAutoStrategy? {
@@ -127,14 +150,60 @@ class SettingsRepository(private val context: Context) {
     }
 
     suspend fun saveLastSuccessfulAutoStrategy(strategy: CachedAutoStrategy) {
-        context.phoenixDataStore.edit {
-            it[Keys.LAST_SUCCESSFUL_AUTO_STRATEGY_JSON] = strategy.toJsonString()
+        context.phoenixDataStore.edit { prefs ->
+            prefs[Keys.LAST_SUCCESSFUL_AUTO_STRATEGY_JSON] = strategy.toJsonString()
+            if (strategy.lastConnectedRegion.isNotBlank()) {
+                prefs[Keys.LAST_CONNECTED_REGION] = strategy.lastConnectedRegion.trim().uppercase()
+            }
+        }
+    }
+
+    suspend fun syncWinningAutoStrategyToSettings(strategy: CachedAutoStrategy) {
+        context.phoenixDataStore.edit { prefs ->
+            prefs[Keys.DOMAIN_FRONTING_ENABLED] = strategy.domainFrontingEnabled
+            prefs[Keys.IP_FRONTING_ENABLED] = strategy.ipFrontingEnabled
+            prefs[Keys.MULTI_CONNECTION_ENABLED] = strategy.multiConnectionEnabled
+            prefs[Keys.MULTI_CONNECTION_COUNT] = strategy.multiConnectionCount.coerceIn(2, 12)
+            prefs[Keys.FRONTING_CDN_PROVIDER] = strategy.frontingCdnProvider.name
+            prefs[Keys.FRONTING_SNI_DOMAIN] = strategy.frontingSniDomain
+            prefs[Keys.FRONTING_EMPTY_SNI] = strategy.frontingEmptySni
+            if (strategy.frontingCleanIp.isNotBlank()) {
+                prefs[Keys.FRONTING_CLEAN_IP] = strategy.frontingCleanIp
+            }
+            prefs[Keys.TUNNEL_PROTOCOL_PRESET] = strategy.tunnelProtocolPreset.name
+            prefs[Keys.TLS_PROFILE_PRESET] = strategy.tlsProfilePreset.name
+            prefs[Keys.NETWORK_LATENCY_MULTIPLIER] = strategy.networkLatencyMultiplier.coerceIn(1.0f, 3.0f)
+            prefs[Keys.DISABLE_TIMEOUTS] = strategy.disableTimeouts
+            if (strategy.lastConnectedRegion.isNotBlank()) {
+                prefs[Keys.LAST_CONNECTED_REGION] = strategy.lastConnectedRegion.trim().uppercase()
+            }
+        }
+    }
+
+    suspend fun getLastConnectedRegion(): String {
+        return context.phoenixDataStore.data.map { prefs ->
+            val direct = prefs[Keys.LAST_CONNECTED_REGION].orEmpty().trim().uppercase()
+            if (direct.isNotBlank()) direct
+            else CachedAutoStrategy.fromJsonString(prefs[Keys.LAST_SUCCESSFUL_AUTO_STRATEGY_JSON])?.lastConnectedRegion.orEmpty()
+        }.first()
+    }
+
+    suspend fun saveLastConnectedRegion(regionCode: String) {
+        val clean = regionCode.trim().uppercase()
+        if (clean.isBlank()) return
+        context.phoenixDataStore.edit { prefs ->
+            prefs[Keys.LAST_CONNECTED_REGION] = clean
+            val existing = CachedAutoStrategy.fromJsonString(prefs[Keys.LAST_SUCCESSFUL_AUTO_STRATEGY_JSON])
+            if (existing != null && existing.lastConnectedRegion != clean) {
+                prefs[Keys.LAST_SUCCESSFUL_AUTO_STRATEGY_JSON] = existing.copy(lastConnectedRegion = clean).toJsonString()
+            }
         }
     }
 
     suspend fun clearLastSuccessfulAutoStrategy() {
         context.phoenixDataStore.edit {
             it.remove(Keys.LAST_SUCCESSFUL_AUTO_STRATEGY_JSON)
+            it.remove(Keys.LAST_CONNECTED_REGION)
         }
     }
 
@@ -230,7 +299,7 @@ class SettingsRepository(private val context: Context) {
     suspend fun updateMultiConnection(enabled: Boolean, count: Int) {
         context.phoenixDataStore.edit { prefs ->
             prefs[Keys.MULTI_CONNECTION_ENABLED] = enabled
-            prefs[Keys.MULTI_CONNECTION_COUNT] = count.coerceIn(2, 4)
+            prefs[Keys.MULTI_CONNECTION_COUNT] = count.coerceIn(2, 12)
         }
     }
 
