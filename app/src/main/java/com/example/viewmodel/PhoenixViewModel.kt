@@ -42,6 +42,7 @@ import com.example.vpn.TunnelStateHolder
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -55,6 +56,7 @@ import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.zip.GZIPInputStream
 
@@ -351,15 +353,16 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
             return
         }
 
-        // Auto Mode:
-        // 1. Sub-second parallel health probe of cached clean IPs -> if alive, reconnect within a strict
-        //    9-second budget (preferred previous country first for 5s, then same verified cached IPs on
-        //    any country for 4s) while keeping fronted BoltDB warm whenever IPs are unchanged.
-        // 2. If cached IPs are dead or the 9-second cached window times out, run ultra-high-concurrency
-        //    Akamai IP discovery (256–512 low-priority daemon threads), turn BOTH Domain + IP Fronting ON,
-        //    scale Multi-Connection up to 6/12/16 parallel tunnels + up to 96 Psiphon connection workers,
-        //    prefer previous exit country first, and fall back seamlessly to any available country.
+        // Auto Mode — Dual-Pool Parallel Architecture:
+        // - Pool A ("phoenix-cache-verify-*"): verifies cached clean IPs in <= 750ms and attempts immediate
+        //   cached Psiphon fast-track reconnect (4.5s preferred country + 3.5s any country = 8s budget).
+        // - Pool B ("phoenix-fresh-scout-*"): launches IMMEDIATELY at t=0ms on a completely separate
+        //   512–1280 thread pool scanning fresh Akamai IPs in parallel!
+        //   * If Pool A connects via cache -> Pool B is cancelled instantly!
+        //   * If Pool A fails or times out -> Pool B is ALREADY finished (0 ms wait!) with the freshest
+        //     lowest-ping Akamai clean IP pool (up to 64 IPs across up to 24 QUIC/SSH MUX tunnels).
         autoConnectJob = viewModelScope.launch(Dispatchers.IO) {
+            var freshScoutDeferred: kotlinx.coroutines.Deferred<List<com.example.data.AutoModeStrategy>>? = null
             try {
                 val profile = AutoModeOptimizer.detectDeviceProfile(ctx)
                 val cached = settingsRepository.getLastSuccessfulAutoStrategy()
@@ -368,7 +371,6 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                     .ifBlank { cached?.lastConnectedRegion.orEmpty().trim().uppercase() }
                     .ifBlank { storedLastRegion }
 
-                // Step 1: Fast, verified cached route restoration (total cached budget: 9 seconds)
                 val cachedIps = cached?.frontingCleanIp
                     ?.split(',', '\n', ';', ' ')
                     ?.map { it.trim() }
@@ -376,11 +378,49 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                     ?.distinct()
                     .orEmpty()
 
+                val bgScoutScanned = AtomicInteger(0)
+                val bgScoutTotal = AtomicInteger(profile.akamaiSampleCount)
+                val bgScoutFound = AtomicInteger(0)
+                val showingFreshScan = java.util.concurrent.atomic.AtomicBoolean(bypassAutoCache || cached == null || cachedIps.isEmpty())
+
+                // Launch Pool B (Fresh Akamai Scout) IMMEDIATELY on its own dedicated thread pool!
+                freshScoutDeferred = async(Dispatchers.IO) {
+                    AutoModeOptimizer.discoverRankedStrategies(
+                        context = ctx,
+                        baseSettings = currentSettings,
+                        onScanProgress = { scanned, total, cleanFound, threads ->
+                            bgScoutScanned.set(scanned)
+                            bgScoutTotal.set(total)
+                            bgScoutFound.set(cleanFound)
+                            if (showingFreshScan.get()) {
+                                _connectionStage.value = ConnectionStage.ScanningAkamai(
+                                    scanned = scanned,
+                                    total = total,
+                                    cleanFound = cleanFound,
+                                    threads = threads,
+                                )
+                            } else {
+                                _connectionStage.update { st ->
+                                    if (st is ConnectionStage.ConnectingCached) {
+                                        st.copy(bgScoutFound = cleanFound, bgScoutThreads = threads)
+                                    } else {
+                                        st
+                                    }
+                                }
+                            }
+                        },
+                    )
+                }
+
+                // Step 1 (Pool A): Fast isolated cached route verification + 8s cached fast-track
                 if (!bypassAutoCache && cached != null && cachedIps.isNotEmpty() && isActive) {
-                    _connectionStage.value = ConnectionStage.CheckingCacheIps(cachedIps.size)
+                    _connectionStage.value = ConnectionStage.CheckingCacheIps(
+                        ipCount = cachedIps.size,
+                        bgScoutThreads = profile.probeThreads,
+                    )
                     TunnelStateHolder.appendLog(
                         LogLevel.INFO,
-                        "Auto Mode: verifying ${cachedIps.size} cached ${cached.frontingCdnProvider.label} IPs in parallel…",
+                        "Auto Mode Dual-Pool: Pool A verifying ${cachedIps.size} cached IPs | Pool B scouting ${profile.akamaiSampleCount} Akamai IPs on ${profile.probeThreads} separate threads…",
                     )
 
                     val liveCachedHits = AutoModeOptimizer.probeCachedIpsFast(
@@ -409,37 +449,41 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                             multiConnectionEnabled = true,
                             multiConnectionCount = cachedTunnels,
                             frontingCleanIp = effectiveCachedIps.joinToString("\n"),
+                            tunnelProtocolPreset = TunnelProtocolPreset.FRONTED_MEEK,
+                            networkLatencyMultiplier = 1.0f,
                         )
 
                         settingsRepository.syncWinningAutoStrategyToSettings(
                             refinedCached.copy(lastConnectedRegion = preferredRegion),
                         )
 
-                        // Phase 1A + 1B inside 9s cached window: preferred previous country (5s) -> any country (4s)
+                        // Phase 1A + 1B inside 8s cached window: preferred previous country (4.5s) -> any country (3.5s)
                         val cachedPhases: List<Pair<String, Long>> = if (preferredRegion.isNotBlank()) {
-                            listOf(preferredRegion to 5_000L, "" to 4_000L)
+                            listOf(preferredRegion to 4_500L, "" to 3_500L)
                         } else {
-                            listOf("" to 9_000L)
+                            listOf("" to 8_000L)
                         }
 
-                        var remainingSec = 9
+                        var remainingSec = 8
                         for ((phaseIdx, phase) in cachedPhases.withIndex()) {
                             if (!isActive) return@launch
                             val (targetRegion, phaseTimeoutMs) = phase
                             if (phaseIdx > 0 && preferredRegion.isNotBlank()) {
                                 _connectionStage.value = ConnectionStage.SwitchingCountry(preferredRegion)
-                                delay(220L)
+                                delay(50L)
                             }
                             _connectionStage.value = ConnectionStage.ConnectingCached(
                                 regionCode = targetRegion,
                                 ipCount = effectiveCachedIps.size,
                                 tunnels = cachedTunnels,
                                 timeoutSec = remainingSec,
+                                bgScoutFound = bgScoutFound.get(),
+                                bgScoutThreads = profile.probeThreads,
                             )
                             val regionLabel = targetRegion.ifBlank { "ANY" }
                             TunnelStateHolder.appendLog(
                                 LogLevel.INFO,
-                                "Auto Mode: fast cached connect (${effectiveCachedIps.size}/${cachedIps.size} live IPs | ${cachedTunnels}x | Country=$regionLabel | ${phaseTimeoutMs / 1000}s)…",
+                                "Auto Mode [Pool A]: cached fast-track (${effectiveCachedIps.size}/${cachedIps.size} live IPs | ${cachedTunnels}x MUX | Country=$regionLabel | ${phaseTimeoutMs / 1000.0}s)…",
                             )
                             val cachedSettings = refinedCached.applyTo(
                                 baseSettings = currentSettings,
@@ -454,6 +498,8 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
 
                             when (awaitAutoAttemptOutcome(timeoutMs = phaseTimeoutMs)) {
                                 AutoAttemptOutcome.CONNECTED -> {
+                                    // Cache won! Immediately stop Pool B fresh scout so zero extra CPU/battery is used
+                                    freshScoutDeferred.cancel()
                                     lastConnectedFromCache = true
                                     val liveRegion = telemetry.value.connectedRegion.trim().uppercase()
                                         .ifBlank { targetRegion }
@@ -469,11 +515,12 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                                     )
                                     TunnelStateHolder.appendLog(
                                         LogLevel.TUNNEL,
-                                        "Auto Mode: restored from cache (${effectiveCachedIps.size} live IPs | ${cachedTunnels}x | Country=${liveRegion.ifBlank { "AUTO" }}).",
+                                        "Auto Mode: restored from cache (${effectiveCachedIps.size} live IPs | ${cachedTunnels}x MUX | Country=${liveRegion.ifBlank { "AUTO" }}). Background scout cancelled.",
                                     )
                                     return@launch
                                 }
                                 AutoAttemptOutcome.CANCELLED -> {
+                                    freshScoutDeferred.cancel()
                                     return@launch
                                 }
                                 AutoAttemptOutcome.FAILED_OR_TIMEOUT -> {
@@ -482,49 +529,41 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                             }
                         }
 
-                        _connectionStage.value = ConnectionStage.CacheFallbackToAuto
                         TunnelStateHolder.appendLog(
                             LogLevel.INFO,
-                            "Auto Mode: cached route timed out (9s); starting ${profile.probeThreads}-thread Akamai scan…",
+                            "Auto Mode: cached route timed out (8s); switching instantly to pre-warmed Pool B (${bgScoutFound.get()} fresh Akamai IPs ready)…",
                         )
                     } else {
-                        _connectionStage.value = ConnectionStage.CacheFallbackToAuto
                         TunnelStateHolder.appendLog(
                             LogLevel.INFO,
-                            "Auto Mode: cached IPs unreachable on current network; immediately starting ${profile.probeThreads}-thread Akamai scan…",
+                            "Auto Mode: cached IPs unreachable; handing off to already-running Pool B (${profile.probeThreads} threads)…",
                         )
                     }
                 }
 
                 if (!isActive) return@launch
                 lastConnectedFromCache = false
+                showingFreshScan.set(true)
 
-                // Step 2: Ultra-high-concurrency Akamai discovery (256–512 low-priority threads)
-                _connectionStage.value = ConnectionStage.ScanningAkamai(
-                    scanned = 0,
-                    total = profile.akamaiSampleCount,
-                    cleanFound = 0,
-                    threads = profile.probeThreads,
-                )
-                TunnelStateHolder.appendLog(
-                    LogLevel.INFO,
-                    "Auto Mode: scanning ${profile.akamaiSampleCount} Akamai IPs on ${profile.probeThreads} threads (CPU=${profile.cpuCores}, RAM=${profile.totalRamMb}MB, MaxMultiConn=${profile.maxParallelTunnels}x)…",
-                )
-                val strategies = AutoModeOptimizer.discoverRankedStrategies(
-                    context = ctx,
-                    baseSettings = currentSettings,
-                    onScanProgress = { scanned, total, cleanFound, threads ->
-                        _connectionStage.value = ConnectionStage.ScanningAkamai(
-                            scanned = scanned,
-                            total = total,
-                            cleanFound = cleanFound,
-                            threads = threads,
-                        )
-                    },
-                )
+                // Step 2 (Pool B): If Pool B is still finishing its last milliseconds, show live progress;
+                // if Pool B already completed during Pool A, await() returns in 0ms!
+                if (!freshScoutDeferred.isCompleted) {
+                    _connectionStage.value = ConnectionStage.ScanningAkamai(
+                        scanned = bgScoutScanned.get(),
+                        total = bgScoutTotal.get(),
+                        cleanFound = bgScoutFound.get(),
+                        threads = profile.probeThreads,
+                    )
+                    TunnelStateHolder.appendLog(
+                        LogLevel.INFO,
+                        "Auto Mode [Pool B]: awaiting ${profile.probeThreads}-thread Akamai scout (CPU=${profile.cpuCores}, RAM=${profile.totalRamMb}MB, MaxMUX=${profile.maxParallelTunnels}x)…",
+                    )
+                }
+
+                val strategies = freshScoutDeferred.await()
                 if (!isActive) return@launch
 
-                // Immediately reflect the top discovered Akamai Dual-Front + Max Multi-Conn settings in UI/Settings
+                // Immediately reflect the top discovered Akamai MUX + Dual-Front + All-Clean-IP settings
                 strategies.firstOrNull()?.let { top ->
                     _connectionStage.value = ConnectionStage.SelectingBestRoute(
                         cleanFound = top.discoveredCleanIps,
@@ -539,7 +578,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                     settingsRepository.syncWinningAutoStrategyToSettings(topCached)
                     TunnelStateHolder.appendLog(
                         LogLevel.TUNNEL,
-                        "Auto Mode selected: ${top.name} | Domain+IP Fronting=ON | MultiConn=${top.settings.multiConnectionCount}x | CleanIPs=${top.discoveredCleanIps}",
+                        "Auto Mode [Pool B] ready: ${top.name} | Domain+IP Fronting=ON | MUX=${top.settings.multiConnectionCount}x | CleanIPs=${top.discoveredCleanIps} | Best=${top.scoreMs}ms",
                     )
                 }
 
@@ -547,7 +586,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                     if (!isActive) return@launch
                     val isLastStrategy = index == strategies.lastIndex
 
-                    // Prefer previous exit country first; if unavailable, fall back to any best country ("")
+                    // Prefer previous exit country first; if unavailable, fall back quickly to any best country ("")
                     val regionAttempts = if (preferredRegion.isNotBlank()) {
                         listOf(preferredRegion, "")
                     } else {
@@ -562,7 +601,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
 
                         if (regIdx > 0 && preferredRegion.isNotBlank()) {
                             _connectionStage.value = ConnectionStage.SwitchingCountry(preferredRegion)
-                            delay(220L)
+                            delay(50L)
                         }
                         _connectionStage.value = ConnectionStage.ConnectingRegion(
                             regionCode = targetRegion,
@@ -583,8 +622,8 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
 
                         val attemptTimeoutMs = when {
                             isFinalAttempt -> Long.MAX_VALUE
-                            targetRegion.isNotBlank() -> 7_500L
-                            else -> 12_000L
+                            targetRegion.isNotBlank() -> 5_500L
+                            else -> 8_500L
                         }
 
                         when (awaitAutoAttemptOutcome(timeoutMs = attemptTimeoutMs)) {
@@ -617,7 +656,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                                 if (targetRegion.isNotBlank()) {
                                     TunnelStateHolder.appendLog(
                                         LogLevel.INFO,
-                                        "Auto Mode: country $targetRegion unavailable; switching to best available country…",
+                                        "Auto Mode: country $targetRegion unavailable; switching immediately to fastest country…",
                                     )
                                 }
                                 if (isFinalAttempt) return@launch
@@ -638,6 +677,8 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                     ipCount = currentSettings.parsedCleanFrontingIps().size,
                 )
                 launchVpnWithSettings(ctx, currentSettings, autoStrategyTag = "Fallback")
+            } finally {
+                freshScoutDeferred?.cancel()
             }
         }
     }
@@ -650,7 +691,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
 
     private suspend fun awaitAutoAttemptOutcome(timeoutMs: Long): AutoAttemptOutcome {
         var waitedMs = 0L
-        val stepMs = 400L
+        val stepMs = 100L
         while (kotlin.coroutines.coroutineContext.isActive && waitedMs < timeoutMs) {
             delay(stepMs)
             if (userCancelledConnect) return AutoAttemptOutcome.CANCELLED
@@ -661,8 +702,8 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                 TunnelStatus.CONNECTED -> return AutoAttemptOutcome.CONNECTED
                 TunnelStatus.DISCONNECTED, TunnelStatus.STOPPING -> {
                     if (userCancelledConnect) return AutoAttemptOutcome.CANCELLED
-                    // Ignore transient stop/restart emissions during first 1.2s of strategy switch
-                    if (waitedMs >= 1_200L) return AutoAttemptOutcome.FAILED_OR_TIMEOUT
+                    // Ignore transient stop/restart emissions during first 700ms of strategy switch
+                    if (waitedMs >= 700L) return AutoAttemptOutcome.FAILED_OR_TIMEOUT
                 }
                 TunnelStatus.ERROR -> return AutoAttemptOutcome.FAILED_OR_TIMEOUT
                 else -> Unit

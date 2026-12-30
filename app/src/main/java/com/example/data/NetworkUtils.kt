@@ -1,7 +1,11 @@
 package com.example.data
 
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.InetSocketAddress
@@ -62,62 +66,84 @@ object NetworkUtils {
 
     /**
      * Measures true end-to-end round-trip latency ("Real Delay") through the live Psiphon tunnel's
-     * local HTTP or SOCKS5 proxy by fetching lightweight 204 endpoints. Works in both Connected
-     * and Ghost Standby modes because Psiphon's local proxy remains active in Ghost Mode.
+     * local HTTP or SOCKS5 proxy by racing lightweight 204 endpoints concurrently and returning
+     * the fastest verified tunnel response. Works in both Connected and Ghost Standby modes.
      */
     suspend fun measureRealTunnelDelay(
         httpPort: Int,
         socksPort: Int,
-        timeoutMs: Int = 5_500,
+        timeoutMs: Int = 4_500,
     ): ProxyTestResult = withContext(Dispatchers.IO) {
-        val proxies = buildList {
-            if (httpPort in 1..65535) {
-                add(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", httpPort)))
-            }
-            if (socksPort in 1..65535) {
-                add(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", socksPort)))
-            }
+        val primaryProxy = when {
+            httpPort in 1..65535 -> Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", httpPort))
+            socksPort in 1..65535 -> Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", socksPort))
+            else -> return@withContext ProxyTestResult.Unreachable("Proxy port unavailable")
         }
-        if (proxies.isEmpty()) {
-            return@withContext ProxyTestResult.Unreachable("Proxy port unavailable")
+        val secondaryProxy = if (httpPort in 1..65535 && socksPort in 1..65535) {
+            Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", socksPort))
+        } else {
+            null
         }
 
-        val endpoints = listOf(
-            "https://www.gstatic.com/generate_204",
-            "http://cp.cloudflare.com/generate_204",
-            "http://connectivitycheck.gstatic.com/generate_204",
-        )
+        // Single-RTT HTTP 204 endpoints over the encrypted Psiphon tunnel avoid double-TLS handshake inflation,
+        // with HTTPS 204 raced simultaneously as backup.
+        val targets = buildList {
+            add(primaryProxy to "http://www.gstatic.com/generate_204")
+            add(primaryProxy to "http://cp.cloudflare.com/generate_204")
+            add(primaryProxy to "https://www.gstatic.com/generate_204")
+            if (secondaryProxy != null) {
+                add(secondaryProxy to "http://www.gstatic.com/generate_204")
+            }
+        }
 
-        var lastError = "Timeout"
-        for (proxy in proxies) {
-            for (endpoint in endpoints) {
-                var conn: HttpURLConnection? = null
-                try {
-                    val startNs = System.nanoTime()
-                    conn = (URL(endpoint).openConnection(proxy) as HttpURLConnection).apply {
-                        requestMethod = "GET"
-                        connectTimeout = timeoutMs
-                        readTimeout = timeoutMs
-                        useCaches = false
-                        instanceFollowRedirects = false
-                        setRequestProperty("Connection", "close")
-                        setRequestProperty("User-Agent", "Phoenix/1.0")
+        val winner = CompletableDeferred<ProxyTestResult.Reachable>()
+        val lastError = java.util.concurrent.atomic.AtomicReference("Timeout")
+        val remaining = java.util.concurrent.atomic.AtomicInteger(targets.size)
+
+        coroutineScope {
+            val jobs = targets.map { (proxy, endpoint) ->
+                launch(Dispatchers.IO) {
+                    var conn: HttpURLConnection? = null
+                    try {
+                        val startNs = System.nanoTime()
+                        conn = (URL(endpoint).openConnection(proxy) as HttpURLConnection).apply {
+                            requestMethod = "GET"
+                            connectTimeout = timeoutMs
+                            readTimeout = timeoutMs
+                            useCaches = false
+                            instanceFollowRedirects = false
+                            setRequestProperty("Connection", "close")
+                            setRequestProperty("User-Agent", "Phoenix/1.0")
+                        }
+                        conn.connect()
+                        val code = conn.responseCode
+                        val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+                        if (code in 100..499) {
+                            winner.complete(ProxyTestResult.Reachable(elapsedMs))
+                        } else {
+                            lastError.set("HTTP $code")
+                        }
+                    } catch (e: Exception) {
+                        lastError.set(e.message ?: e.javaClass.simpleName)
+                    } finally {
+                        runCatching { conn?.disconnect() }
+                        if (remaining.decrementAndGet() == 0 && !winner.isCompleted) {
+                            winner.cancel()
+                        }
                     }
-                    conn.connect()
-                    val code = conn.responseCode
-                    val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
-                    if (code in 100..499) {
-                        return@withContext ProxyTestResult.Reachable(elapsedMs)
-                    }
-                    lastError = "HTTP $code"
-                } catch (e: Exception) {
-                    lastError = e.message ?: e.javaClass.simpleName
-                } finally {
-                    runCatching { conn?.disconnect() }
                 }
             }
+
+            val result = try {
+                withTimeoutOrNull(timeoutMs.toLong() + 300L) {
+                    winner.await()
+                }
+            } catch (_: Exception) {
+                null
+            }
+            jobs.forEach { it.cancel() }
+            result ?: ProxyTestResult.Unreachable(lastError.get())
         }
-        ProxyTestResult.Unreachable(lastError)
     }
 
     fun formatBytes(bytes: Long): String {

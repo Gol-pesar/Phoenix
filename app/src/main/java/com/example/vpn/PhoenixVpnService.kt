@@ -24,10 +24,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
-import java.io.FileInputStream
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -67,7 +67,8 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
 
     private var psiphonTunnel: PsiphonTunnel? = null
     private var vpnInterface: ParcelFileDescriptor? = null
-    private var tunDrainJob: Job? = null
+    private var tun2Socks: PhoenixTun2Socks? = null
+    private var ghostDropWatchdogJob: Job? = null
 
     @Volatile
     private var activeParams: ActiveRunParams = ActiveRunParams()
@@ -75,6 +76,7 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
     private val isRestarting = AtomicBoolean(false)
     private val isConnected = AtomicBoolean(false)
     private val isGhostStandby = AtomicBoolean(false)
+    private val listeningSocksPort = AtomicInteger(0)
     private val listeningHttpPort = AtomicInteger(0)
 
     override fun onCreate() {
@@ -160,8 +162,11 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
                 isRunning.set(true)
                 isRestarting.set(false)
                 isGhostStandby.set(false)
+                ghostDropWatchdogJob?.cancel()
+                ghostDropWatchdogJob = null
                 activeParams = params
                 isConnected.set(false)
+                listeningSocksPort.set(0)
                 listeningHttpPort.set(0)
                 TunnelStateHolder.resetSessionCounters()
                 TunnelStateHolder.updateLanIp(NetworkUtils.detectLanIpv4Address())
@@ -213,16 +218,19 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
     }
 
     @Synchronized
-    private fun ensureVpnInterfaceActive(params: ActiveRunParams, httpProxyPort: Int) {
-        if (!isRunning.get() || httpProxyPort <= 0) return
+    private fun ensureVpnInterfaceActive(params: ActiveRunParams, socksProxyPort: Int, httpProxyPort: Int) {
+        if (!isRunning.get() || socksProxyPort <= 0) return
         if (vpnInterface != null) return
 
         val builder = Builder()
             .setSession("Phoenix")
             .setMtu(1500)
             .addAddress("10.10.0.2", 32)
-            // Use dedicated virtual subnet so raw non-HTTP sockets are not blackholed while HTTP/HTTPS proxy-aware apps route via ProxyInfo.
-            .addRoute("10.10.0.0", 24)
+            // Route 100% of IPv4 traffic (Telegram MTProto, WhatsApp, Instagram, browsers, DNS) through
+            // PhoenixTun2Socks -> Psiphon SOCKS5 so no app ever needs manual SOCKS proxy setup.
+            .addRoute("0.0.0.0", 0)
+            .addDnsServer("10.10.0.1")
+            .addDnsServer("1.1.1.1")
 
         val selfPkg = packageName
         when (params.perAppMode) {
@@ -257,28 +265,26 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
             }
         }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        // Also advertise direct loopback HTTP proxy on Android Q+ for zero-copy HTTP/HTTPS apps,
+        // while all raw TCP apps (Telegram, MTProto, DNS) flow transparently over Tun2Socks -> SOCKS5.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && httpProxyPort > 0) {
             builder.setHttpProxy(ProxyInfo.buildDirectProxy("127.0.0.1", httpProxyPort))
-            emitLog(LogLevel.TUNNEL, "Applied Android VPN HTTP Proxy -> 127.0.0.1:$httpProxyPort")
+            emitLog(LogLevel.TUNNEL, "VPN active: Full Tun2Socks (: $socksProxyPort) + Direct HTTP Proxy (:$httpProxyPort)")
+        } else {
+            emitLog(LogLevel.TUNNEL, "VPN active: Full Tun2Socks -> 127.0.0.1:$socksProxyPort")
         }
 
         val established = builder.establish()
             ?: throw IOException("VpnService.Builder.establish() returned null (VPN permission not granted)")
         vpnInterface = established
 
-        // Drain the TUN fd cleanly so the kernel buffer never stalls
-        tunDrainJob?.cancel()
-        tunDrainJob = serviceScope.launch {
-            val buf = ByteArray(4096)
-            runCatching {
-                FileInputStream(established.fileDescriptor).use { input ->
-                    while (isActive && isRunning.get()) {
-                        val read = input.read(buf)
-                        if (read < 0) break
-                    }
-                }
-            }
-        }
+        tun2Socks?.stop()
+        tun2Socks = PhoenixTun2Socks(
+            vpnInterface = established,
+            socksHost = "127.0.0.1",
+            socksPort = socksProxyPort,
+            onLog = { level, message -> emitLog(level, message) },
+        ).also { it.start() }
     }
 
     private fun pauseVpnForGhostMode() {
@@ -322,10 +328,13 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
                     return@launch
                 }
                 isGhostStandby.set(false)
+                ghostDropWatchdogJob?.cancel()
+                ghostDropWatchdogJob = null
                 if (isConnected.get()) {
+                    val socksPort = listeningSocksPort.get().takeIf { it > 0 } ?: activeParams.socksPort
                     val httpPort = listeningHttpPort.get().takeIf { it > 0 } ?: activeParams.httpPort
                     try {
-                        ensureVpnInterfaceActive(activeParams, httpPort)
+                        ensureVpnInterfaceActive(activeParams, socksPort, httpPort)
                         TunnelStateHolder.updateStatus(TunnelStatus.CONNECTED)
                         broadcastTelemetry()
                         updateNotification(isConnected = true, isGhost = false)
@@ -356,6 +365,9 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
         isRunning.set(false)
         isConnected.set(false)
         isGhostStandby.set(false)
+        ghostDropWatchdogJob?.cancel()
+        ghostDropWatchdogJob = null
+        listeningSocksPort.set(0)
         listeningHttpPort.set(0)
         val existing = psiphonTunnel
         psiphonTunnel = null
@@ -363,11 +375,13 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
         closeVpnInterface()
     }
 
-    private fun stopTunnelAndSelf() {
+    private fun stopTunnelAndSelf(reasonLog: String? = null) {
         isGhostStandby.set(false)
+        ghostDropWatchdogJob?.cancel()
+        ghostDropWatchdogJob = null
         TunnelStateHolder.updateStatus(TunnelStatus.STOPPING)
         broadcastTelemetry()
-        emitLog(LogLevel.INFO, "Stopping Phoenix server & tunnel…")
+        emitLog(LogLevel.INFO, reasonLog ?: "Stopping Phoenix server & tunnel…")
         serviceScope.launch {
             tunnelLifecycleMutex.lock()
             try {
@@ -386,8 +400,8 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
 
     @Synchronized
     private fun closeVpnInterface() {
-        tunDrainJob?.cancel()
-        tunDrainJob = null
+        runCatching { tun2Socks?.stop() }
+        tun2Socks = null
         runCatching { vpnInterface?.close() }
         vpnInterface = null
     }
@@ -469,10 +483,18 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
     }
 
     override fun onListeningSocksProxyPort(port: Int) {
+        listeningSocksPort.set(port)
         TunnelStateHolder.updatePorts(socksPort = port)
         broadcastTelemetry()
         val iface = if (activeParams.lanProxyEnabled) TunnelStateHolder.telemetry.value.lanIpAddress.ifBlank { "0.0.0.0" } else "127.0.0.1"
         emitLog(LogLevel.TUNNEL, "SOCKS5 proxy listening on $iface:$port")
+        if (isConnected.get() && isRunning.get() && !isGhostStandby.get()) {
+            val httpPort = listeningHttpPort.get().takeIf { it > 0 } ?: activeParams.httpPort
+            serviceScope.launch {
+                runCatching { ensureVpnInterfaceActive(activeParams, port, httpPort) }
+                    .onFailure { e -> emitLog(LogLevel.WARN, "Could not bind Tun2Socks VPN: ${e.message}") }
+            }
+        }
     }
 
     override fun onListeningHttpProxyPort(port: Int) {
@@ -482,15 +504,20 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
         val iface = if (activeParams.lanProxyEnabled) TunnelStateHolder.telemetry.value.lanIpAddress.ifBlank { "0.0.0.0" } else "127.0.0.1"
         emitLog(LogLevel.TUNNEL, "HTTP proxy listening on $iface:$port")
         if (isConnected.get() && isRunning.get() && !isGhostStandby.get()) {
+            val socksPort = listeningSocksPort.get().takeIf { it > 0 } ?: activeParams.socksPort
             serviceScope.launch {
-                runCatching { ensureVpnInterfaceActive(activeParams, port) }
-                    .onFailure { e -> emitLog(LogLevel.WARN, "Could not bind VPN HTTP proxy: ${e.message}") }
+                runCatching { ensureVpnInterfaceActive(activeParams, socksPort, port) }
+                    .onFailure { e -> emitLog(LogLevel.WARN, "Could not bind VPN interface: ${e.message}") }
             }
         }
     }
 
     override fun onUpstreamProxyError(message: String) {
         emitLog(LogLevel.ERROR, "Upstream proxy error: $message")
+        if (isGhostStandby.get()) {
+            stopTunnelAndSelf("Ghost Mode killed automatically due to upstream proxy error: $message")
+            return
+        }
         TunnelStateHolder.updateStatus(TunnelStatus.ERROR, message)
         broadcastTelemetry()
     }
@@ -498,10 +525,16 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
     override fun onConnecting() {
         isConnected.set(false)
         if (isGhostStandby.get()) {
-            TunnelStateHolder.updateStatus(TunnelStatus.GHOST_STANDBY)
-            broadcastTelemetry()
-            emitLog(LogLevel.INFO, "Ghost Mode: refreshing background Psiphon core…")
-            updateNotification(isConnected = false, isGhost = true)
+            // If the live Psiphon server drops while in Ghost Mode and doesn't recover within 2.5s,
+            // automatically kill Ghost Mode + server so no dead standby lingers.
+            emitLog(LogLevel.WARN, "Ghost Mode: background server disconnected — checking liveness (2.5s)…")
+            ghostDropWatchdogJob?.cancel()
+            ghostDropWatchdogJob = serviceScope.launch {
+                delay(2_500L)
+                if (isGhostStandby.get() && !isConnected.get()) {
+                    stopTunnelAndSelf("Ghost Mode killed automatically: background server disconnected.")
+                }
+            }
             return
         }
         TunnelStateHolder.updateStatus(TunnelStatus.CONNECTING)
@@ -512,6 +545,8 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
 
     override fun onConnected() {
         isConnected.set(true)
+        ghostDropWatchdogJob?.cancel()
+        ghostDropWatchdogJob = null
         if (isGhostStandby.get()) {
             TunnelStateHolder.updateStatus(TunnelStatus.GHOST_STANDBY)
             broadcastTelemetry()
@@ -523,10 +558,11 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
         broadcastTelemetry()
         emitLog(LogLevel.TUNNEL, "Psiphon tunnel CONNECTED.")
         updateNotification(isConnected = true, isGhost = false)
+        val socksPort = listeningSocksPort.get().takeIf { it > 0 } ?: activeParams.socksPort
         val httpPort = listeningHttpPort.get().takeIf { it > 0 } ?: activeParams.httpPort
-        if (isRunning.get() && httpPort > 0) {
+        if (isRunning.get() && socksPort > 0) {
             serviceScope.launch {
-                runCatching { ensureVpnInterfaceActive(activeParams, httpPort) }
+                runCatching { ensureVpnInterfaceActive(activeParams, socksPort, httpPort) }
                     .onFailure { e -> emitLog(LogLevel.WARN, "VPN interface binding notice: ${e.message}") }
             }
         }
@@ -556,10 +592,12 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
     }
 
     override fun onStartedWaitingForNetworkConnectivity() {
-        if (!isGhostStandby.get()) {
-            TunnelStateHolder.updateStatus(TunnelStatus.WAITING_FOR_NETWORK)
-            broadcastTelemetry()
+        if (isGhostStandby.get()) {
+            stopTunnelAndSelf("Ghost Mode killed automatically: network connectivity lost.")
+            return
         }
+        TunnelStateHolder.updateStatus(TunnelStatus.WAITING_FOR_NETWORK)
+        broadcastTelemetry()
         emitLog(LogLevel.WARN, "Waiting for network connectivity…")
     }
 
@@ -574,11 +612,20 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
     override fun onExiting() {
         emitLog(LogLevel.INFO, "Psiphon core exiting.")
         if (isRunning.get() && !isRestarting.get()) {
+            val wasGhost = isGhostStandby.get()
             isRunning.set(false)
             isConnected.set(false)
             isGhostStandby.set(false)
+            ghostDropWatchdogJob?.cancel()
+            ghostDropWatchdogJob = null
+            closeVpnInterface()
             TunnelStateHolder.updateStatus(TunnelStatus.DISCONNECTED)
             broadcastTelemetry()
+            if (wasGhost) {
+                emitLog(LogLevel.WARN, "Ghost Mode killed automatically: Psiphon core exited.")
+            }
+            stopForegroundCompat()
+            stopSelf()
         }
     }
 

@@ -109,7 +109,7 @@ class SettingsRepository(private val context: Context) {
             domainFrontingEnabled = if (autoMode) true else (prefs[Keys.DOMAIN_FRONTING_ENABLED] ?: false),
             ipFrontingEnabled = if (autoMode) true else (prefs[Keys.IP_FRONTING_ENABLED] ?: false),
             multiConnectionEnabled = if (autoMode) true else (prefs[Keys.MULTI_CONNECTION_ENABLED] ?: false),
-            multiConnectionCount = (prefs[Keys.MULTI_CONNECTION_COUNT] ?: cachedStrategy?.multiConnectionCount ?: 8).coerceIn(2, 16),
+            multiConnectionCount = (prefs[Keys.MULTI_CONNECTION_COUNT] ?: cachedStrategy?.multiConnectionCount ?: 12).coerceIn(2, 24),
             frontingCdnProvider = cdn,
             frontingSniDomain = prefs[Keys.FRONTING_SNI_DOMAIN] ?: cdn.defaultSni,
             frontingEmptySni = prefs[Keys.FRONTING_EMPTY_SNI] ?: false,
@@ -124,7 +124,7 @@ class SettingsRepository(private val context: Context) {
                 prefs[Keys.TLS_PROFILE_PRESET]
                     ?: if (autoMode) TlsProfilePreset.RANDOMIZED.name else TlsProfilePreset.AUTO.name,
             ),
-            networkLatencyMultiplier = (prefs[Keys.NETWORK_LATENCY_MULTIPLIER] ?: if (autoMode) 1.5f else 1.0f).coerceIn(1.0f, 3.0f),
+            networkLatencyMultiplier = (prefs[Keys.NETWORK_LATENCY_MULTIPLIER] ?: 1.0f).coerceIn(1.0f, 3.0f),
             disableTimeouts = prefs[Keys.DISABLE_TIMEOUTS] ?: false,
             customPsiphonConfigJson = prefs[Keys.CUSTOM_CONFIG_JSON] ?: "",
             embeddedServerEntries = prefs[Keys.EMBEDDED_SERVER_ENTRIES] ?: "",
@@ -140,7 +140,7 @@ class SettingsRepository(private val context: Context) {
                 prefs[Keys.MULTI_CONNECTION_ENABLED] = true
                 prefs[Keys.FRONTING_CDN_PROVIDER] = FrontingCdnProvider.AKAMAI.name
                 if (deviceMaxTunnels != null) {
-                    prefs[Keys.MULTI_CONNECTION_COUNT] = deviceMaxTunnels.coerceIn(2, 16)
+                    prefs[Keys.MULTI_CONNECTION_COUNT] = deviceMaxTunnels.coerceIn(2, 24)
                 }
             }
         }
@@ -171,7 +171,7 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.DOMAIN_FRONTING_ENABLED] = strategy.domainFrontingEnabled
             prefs[Keys.IP_FRONTING_ENABLED] = strategy.ipFrontingEnabled
             prefs[Keys.MULTI_CONNECTION_ENABLED] = strategy.multiConnectionEnabled
-            prefs[Keys.MULTI_CONNECTION_COUNT] = strategy.multiConnectionCount.coerceIn(2, 16)
+            prefs[Keys.MULTI_CONNECTION_COUNT] = strategy.multiConnectionCount.coerceIn(2, 24)
             prefs[Keys.FRONTING_CDN_PROVIDER] = strategy.frontingCdnProvider.name
             prefs[Keys.FRONTING_SNI_DOMAIN] = strategy.frontingSniDomain
             prefs[Keys.FRONTING_EMPTY_SNI] = strategy.frontingEmptySni
@@ -307,7 +307,7 @@ class SettingsRepository(private val context: Context) {
     suspend fun updateMultiConnection(enabled: Boolean, count: Int) {
         context.phoenixDataStore.edit { prefs ->
             prefs[Keys.MULTI_CONNECTION_ENABLED] = enabled
-            prefs[Keys.MULTI_CONNECTION_COUNT] = count.coerceIn(2, 16)
+            prefs[Keys.MULTI_CONNECTION_COUNT] = count.coerceIn(2, 24)
         }
     }
 

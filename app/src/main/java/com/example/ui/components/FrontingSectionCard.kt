@@ -97,7 +97,7 @@ fun FrontingSectionCard(
     val cs = MaterialTheme.colorScheme
     val context = androidx.compose.ui.platform.LocalContext.current
     val deviceMaxTunnels = remember(context) {
-        com.example.data.AutoModeOptimizer.detectDeviceProfile(context).maxParallelTunnels.coerceIn(4, 16)
+        com.example.data.AutoModeOptimizer.detectDeviceProfile(context).maxParallelTunnels.coerceIn(4, 24)
     }
 
     val importIpsLauncher = rememberLauncherForActivityResult(

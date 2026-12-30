@@ -103,9 +103,9 @@ enum class TunnelProtocolPreset(
     FRONTED_MEEK(
         "FRONTED-MEEK",
         listOf(
+            "FRONTED-MEEK-QUIC-OSSH",
             "FRONTED-MEEK-OSSH",
             "FRONTED-MEEK-HTTP-OSSH",
-            "FRONTED-MEEK-QUIC-OSSH",
         ),
     ),
     UNFRONTED_MEEK(
@@ -340,7 +340,7 @@ data class PhoenixSettings(
     val domainFrontingEnabled: Boolean = true,
     val ipFrontingEnabled: Boolean = true,
     val multiConnectionEnabled: Boolean = true,
-    val multiConnectionCount: Int = 8,
+    val multiConnectionCount: Int = 12,
     val frontingCdnProvider: FrontingCdnProvider = FrontingCdnProvider.AKAMAI,
     val frontingSniDomain: String = "www.apple.com",
     val frontingEmptySni: Boolean = false,
@@ -350,7 +350,7 @@ data class PhoenixSettings(
     // Shir-o-Khorshid inspired protocol & TLS tuning
     val tunnelProtocolPreset: TunnelProtocolPreset = TunnelProtocolPreset.FRONTED_MEEK,
     val tlsProfilePreset: TlsProfilePreset = TlsProfilePreset.RANDOMIZED,
-    val networkLatencyMultiplier: Float = 1.5f,
+    val networkLatencyMultiplier: Float = 1.0f,
     val disableTimeouts: Boolean = false,
     val customPsiphonConfigJson: String = "",
     val embeddedServerEntries: String = "",
@@ -406,7 +406,7 @@ data class CachedAutoStrategy(
         domainFrontingEnabled = domainFrontingEnabled,
         ipFrontingEnabled = ipFrontingEnabled,
         multiConnectionEnabled = multiConnectionEnabled,
-        multiConnectionCount = multiConnectionCount.coerceIn(2, 16),
+        multiConnectionCount = multiConnectionCount.coerceIn(2, 24),
         frontingCdnProvider = frontingCdnProvider,
         frontingSniDomain = frontingSniDomain,
         frontingEmptySni = frontingEmptySni,
@@ -444,7 +444,7 @@ data class CachedAutoStrategy(
             domainFrontingEnabled = s.domainFrontingEnabled,
             ipFrontingEnabled = s.ipFrontingEnabled,
             multiConnectionEnabled = s.multiConnectionEnabled,
-            multiConnectionCount = s.multiConnectionCount.coerceIn(2, 16),
+            multiConnectionCount = s.multiConnectionCount.coerceIn(2, 24),
             frontingCdnProvider = s.frontingCdnProvider,
             frontingSniDomain = s.frontingSniDomain,
             frontingEmptySni = s.frontingEmptySni,
@@ -466,14 +466,14 @@ data class CachedAutoStrategy(
                     domainFrontingEnabled = obj.optBoolean("domainFrontingEnabled", true),
                     ipFrontingEnabled = obj.optBoolean("ipFrontingEnabled", true),
                     multiConnectionEnabled = obj.optBoolean("multiConnectionEnabled", true),
-                    multiConnectionCount = obj.optInt("multiConnectionCount", 8).coerceIn(2, 16),
+                    multiConnectionCount = obj.optInt("multiConnectionCount", 12).coerceIn(2, 24),
                     frontingCdnProvider = cdn,
                     frontingSniDomain = obj.optString("frontingSniDomain", cdn.defaultSni),
                     frontingEmptySni = obj.optBoolean("frontingEmptySni", false),
                     frontingCleanIp = obj.optString("frontingCleanIp", ""),
                     tunnelProtocolPreset = TunnelProtocolPreset.fromName(obj.optString("tunnelProtocolPreset")),
                     tlsProfilePreset = TlsProfilePreset.fromName(obj.optString("tlsProfilePreset")),
-                    networkLatencyMultiplier = obj.optDouble("networkLatencyMultiplier", 1.5).toFloat().coerceIn(1.0f, 3.0f),
+                    networkLatencyMultiplier = obj.optDouble("networkLatencyMultiplier", 1.0).toFloat().coerceIn(1.0f, 3.0f),
                     disableTimeouts = obj.optBoolean("disableTimeouts", false),
                     lastConnectedRegion = obj.optString("lastConnectedRegion", "").trim().uppercase(),
                 )
@@ -484,12 +484,17 @@ data class CachedAutoStrategy(
 
 sealed class ConnectionStage {
     data object Idle : ConnectionStage()
-    data class CheckingCacheIps(val ipCount: Int) : ConnectionStage()
+    data class CheckingCacheIps(
+        val ipCount: Int,
+        val bgScoutThreads: Int = 0,
+    ) : ConnectionStage()
     data class ConnectingCached(
         val regionCode: String,
         val ipCount: Int,
         val tunnels: Int,
         val timeoutSec: Int,
+        val bgScoutFound: Int = 0,
+        val bgScoutThreads: Int = 0,
     ) : ConnectionStage()
     data object CacheFallbackToAuto : ConnectionStage()
     data class ScanningAkamai(

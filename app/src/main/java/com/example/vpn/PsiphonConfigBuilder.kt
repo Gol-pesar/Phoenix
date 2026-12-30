@@ -145,6 +145,10 @@ object PsiphonConfigBuilder {
             // 0 matches official Psiphon Android: keep attempting continuously rather than aborting early
             root.put("EstablishTunnelTimeoutSeconds", 0)
         }
+        if (!root.has("EstablishTunnelPausePeriodSeconds")) {
+            // Reduce default 5s retry pause to 1s for ultra-fast tunnel establishment
+            root.put("EstablishTunnelPausePeriodSeconds", 1)
+        }
 
         // Proxy Ports (default 23080/23081 to avoid colliding with Xray 10808/10809)
         val socksPort = settings.localSocksPort.takeIf { it in 1024..65535 } ?: 23080
@@ -177,7 +181,8 @@ object PsiphonConfigBuilder {
             root.remove("UpstreamProxyURL")
         }
 
-        // Shir-o-Khorshid inspired protocol selector, TLS profile, and network latency tuning
+        // Shir-o-Khorshid inspired protocol selector: prioritize FRONTED-MEEK-QUIC-OSSH (QUIC MUX, 0-RTT, zero TCP HOL)
+        // alongside SSH-multiplexed FRONTED-MEEK-OSSH & FRONTED-MEEK-HTTP-OSSH for minimum real ping
         if (settings.tunnelProtocolPreset.psiphonProtocols.isNotEmpty()) {
             root.put("LimitTunnelProtocols", JSONArray(settings.tunnelProtocolPreset.psiphonProtocols))
         } else if (settings.domainFrontingEnabled || settings.ipFrontingEnabled) {
@@ -186,22 +191,24 @@ object PsiphonConfigBuilder {
                     "LimitTunnelProtocols",
                     JSONArray(
                         listOf(
+                            "FRONTED-MEEK-QUIC-OSSH",
                             "FRONTED-MEEK-OSSH",
                             "FRONTED-MEEK-HTTP-OSSH",
-                            "FRONTED-MEEK-QUIC-OSSH",
                         ),
                     ),
                 )
             }
         }
 
-        // Multi-Connection mode: run up to 16 parallel Psiphon tunnels simultaneously with high-concurrency dialer workers
+        // Ultra-high-concurrency Multi-Connection + MUX mode:
+        // Run up to 24 parallel multiplexed Psiphon tunnels load-balanced across ALL clean white IPs,
+        // backed by up to 192 concurrent Go dialer goroutines for sub-second connection speed.
         if (settings.multiConnectionEnabled) {
-            val poolSize = settings.multiConnectionCount.coerceIn(2, 16)
+            val poolSize = settings.multiConnectionCount.coerceIn(2, 24)
             root.put("TunnelPoolSize", poolSize)
-            root.put("ConnectionWorkerPoolSize", (poolSize * 6).coerceIn(32, 96))
+            root.put("ConnectionWorkerPoolSize", (poolSize * 8).coerceIn(64, 192))
         } else {
-            root.put("ConnectionWorkerPoolSize", 24)
+            root.put("ConnectionWorkerPoolSize", 48)
         }
 
         if (hasExplicitFrontingPatch) {
@@ -376,9 +383,10 @@ object PsiphonConfigBuilder {
                 return@mapNotNull cleanLine
             }
 
-            // When Multi-Connection is active with multiple clean IPs, rotate the IP list per entry
-            // so concurrent tunnels in the pool distribute traffic across distinct clean IPs simultaneously.
-            val entryIps = if (settings.multiConnectionEnabled && cleanIps.size > 1) {
+            // Distribute traffic uniformly across ALL discovered clean white IPs:
+            // each fronted server entry gets a distinct primary clean IP (plus rotated backup clean IPs)
+            // so concurrent tunnels spread load evenly across every clean Akamai edge node simultaneously.
+            val entryIps = if (cleanIps.size > 1) {
                 val shift = frontedEntryIndex % cleanIps.size
                 cleanIps.drop(shift) + cleanIps.take(shift)
             } else {

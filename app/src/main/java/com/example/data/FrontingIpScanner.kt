@@ -104,7 +104,7 @@ object FrontingIpScanner {
         val foundLock = Any()
         val foundList = mutableListOf<ScannedIpResult>()
         val lastEmitMs = java.util.concurrent.atomic.AtomicLong(0L)
-        val workerCount = config.concurrency.coerceIn(1, 512).coerceAtMost(total)
+        val workerCount = config.concurrency.coerceIn(1, 1280).coerceAtMost(total)
         val executor = Executors.newFixedThreadPool(workerCount) { runnable ->
             Thread(runnable, "phoenix-ip-scan").apply {
                 isDaemon = true
@@ -194,6 +194,7 @@ object FrontingIpScanner {
         var sslSocket: SSLSocket? = null
         return try {
             tcpSocket = Socket()
+            tcpSocket.tcpNoDelay = true
             tcpSocket.connect(InetSocketAddress(ip, 443), config.timeoutMs)
             tcpSocket.soTimeout = config.timeoutMs
 
@@ -220,7 +221,7 @@ object FrontingIpScanner {
             sslSocket.outputStream.write(request.toByteArray(Charsets.US_ASCII))
             sslSocket.outputStream.flush()
 
-            val reader = BufferedReader(InputStreamReader(sslSocket.inputStream, Charsets.ISO_8859_1))
+            val reader = BufferedReader(InputStreamReader(sslSocket.inputStream, Charsets.ISO_8859_1), 2048)
             val statusLine = reader.readLine() ?: return null
             val latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
 

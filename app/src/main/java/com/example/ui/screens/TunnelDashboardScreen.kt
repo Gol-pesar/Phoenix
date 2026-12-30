@@ -1120,13 +1120,19 @@ private fun ConnectionStageBanner(
 
     val stageMessage = when (stage) {
         is ConnectionStage.Idle -> ""
-        is ConnectionStage.CheckingCacheIps -> String.format(strings.stageCheckingCache, stage.ipCount)
-        is ConnectionStage.ConnectingCached -> String.format(
-            strings.stageConnectingCached,
-            formatRegionLabel(stage.regionCode),
-            stage.tunnels,
-            stage.ipCount,
-        )
+        is ConnectionStage.CheckingCacheIps -> {
+            val base = String.format(strings.stageCheckingCache, stage.ipCount)
+            if (stage.bgScoutThreads > 0) "$base • +${stage.bgScoutThreads}T" else base
+        }
+        is ConnectionStage.ConnectingCached -> {
+            val base = String.format(
+                strings.stageConnectingCached,
+                formatRegionLabel(stage.regionCode),
+                stage.tunnels,
+                stage.ipCount,
+            )
+            if (stage.bgScoutFound > 0) "$base • +${stage.bgScoutFound} IP" else base
+        }
         is ConnectionStage.CacheFallbackToAuto -> strings.stageCacheFallback
         is ConnectionStage.ScanningAkamai -> String.format(
             strings.stageScanningAkamai,
