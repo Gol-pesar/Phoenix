@@ -192,15 +192,17 @@ object FrontingIpScanner {
         val startMs = System.currentTimeMillis()
         var tcpSocket: Socket? = null
         var sslSocket: SSLSocket? = null
+        val tcpTimeoutMs = config.timeoutMs.coerceIn(350, 650)
+        val ioTimeoutMs = config.timeoutMs.coerceIn(450, 1_100)
         return try {
             tcpSocket = Socket()
             tcpSocket.tcpNoDelay = true
-            tcpSocket.connect(InetSocketAddress(ip, 443), config.timeoutMs)
-            tcpSocket.soTimeout = config.timeoutMs
+            tcpSocket.connect(InetSocketAddress(ip, 443), tcpTimeoutMs)
+            tcpSocket.soTimeout = ioTimeoutMs
 
             val sniHost = if (config.emptySni) "" else config.sniDomain.trim().ifBlank { config.provider.defaultSni }
             sslSocket = sslFactory.createSocket(tcpSocket, sniHost.ifBlank { ip }, 443, true) as SSLSocket
-            sslSocket.soTimeout = config.timeoutMs
+            sslSocket.soTimeout = ioTimeoutMs
 
             val params = sslSocket.sslParameters
             params.serverNames = if (sniHost.isNotBlank()) {
@@ -221,15 +223,16 @@ object FrontingIpScanner {
             sslSocket.outputStream.write(request.toByteArray(Charsets.US_ASCII))
             sslSocket.outputStream.flush()
 
-            val reader = BufferedReader(InputStreamReader(sslSocket.inputStream, Charsets.ISO_8859_1), 2048)
+            val reader = BufferedReader(InputStreamReader(sslSocket.inputStream, Charsets.ISO_8859_1), 1024)
             val statusLine = reader.readLine() ?: return null
             val latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
 
             val statusCode = parseHttpStatus(statusLine) ?: return null
             var serverHeader = ""
-            var isAkamaiInvalidUrl = statusLine.contains("Invalid URL", ignoreCase = true)
+            var isAkamaiInvalidUrl = statusLine.contains("Invalid URL", ignoreCase = true) ||
+                statusCode == 421
             var linesRead = 0
-            while (linesRead < 16) {
+            while (linesRead < 12) {
                 val headerLine = reader.readLine() ?: break
                 if (headerLine.isEmpty()) break
                 if (headerLine.startsWith("Server:", ignoreCase = true)) {
@@ -241,9 +244,14 @@ object FrontingIpScanner {
                 linesRead++
             }
 
+            // Reject Akamai 421 Misdirected Request (SNI/Host mismatch) immediately
+            if (config.provider == FrontingCdnProvider.AKAMAI && statusCode == 421) {
+                return null
+            }
+
             val isClusterMatch = when (config.provider) {
                 FrontingCdnProvider.AKAMAI -> {
-                    (statusCode in setOf(200, 301, 302, 403, 404) && !isAkamaiInvalidUrl) ||
+                    (statusCode in setOf(200, 301, 302, 403, 404, 405, 502, 503) && !isAkamaiInvalidUrl) ||
                         serverHeader.contains("Akamai", ignoreCase = true)
                 }
                 FrontingCdnProvider.FASTLY -> {

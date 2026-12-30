@@ -103,9 +103,9 @@ enum class TunnelProtocolPreset(
     FRONTED_MEEK(
         "FRONTED-MEEK",
         listOf(
-            "FRONTED-MEEK-QUIC-OSSH",
             "FRONTED-MEEK-OSSH",
             "FRONTED-MEEK-HTTP-OSSH",
+            "FRONTED-MEEK-QUIC-OSSH",
         ),
     ),
     UNFRONTED_MEEK(
@@ -159,8 +159,8 @@ enum class FrontingCdnProvider(
 ) {
     AKAMAI(
         label = "Akamai",
-        defaultSni = "www.apple.com",
-        sniPresets = listOf("www.apple.com", "www.adobe.com", "www.microsoft.com"),
+        defaultSni = "a248.e.akamai.net",
+        sniPresets = listOf("a248.e.akamai.net", "www.apple.com", "www.adobe.com", "www.microsoft.com"),
         priorityCidrs = AkamaiIpRanges.PRIORITY_CIDRS,
         allCidrs = AkamaiIpRanges.ALL_CIDRS,
     ),
@@ -503,6 +503,7 @@ sealed class ConnectionStage {
         val total: Int,
         val cleanFound: Int,
         val threads: Int,
+        val bestLatencyMs: Long = 0L,
     ) : ConnectionStage()
     data class SelectingBestRoute(
         val cleanFound: Int,

@@ -1278,13 +1278,16 @@ private fun ConnectionStageBanner(
             if (stage.bgScoutFound > 0) "$base • +${stage.bgScoutFound} IP" else base
         }
         is ConnectionStage.CacheFallbackToAuto -> strings.stageCacheFallback
-        is ConnectionStage.ScanningAkamai -> String.format(
-            strings.stageScanningAkamai,
-            stage.threads,
-            stage.scanned,
-            stage.total,
-            stage.cleanFound,
-        )
+        is ConnectionStage.ScanningAkamai -> {
+            val base = String.format(
+                strings.stageScanningAkamai,
+                stage.threads,
+                stage.scanned,
+                stage.total,
+                stage.cleanFound,
+            )
+            if (stage.bestLatencyMs > 0L) "$base • ${stage.bestLatencyMs}ms" else base
+        }
         is ConnectionStage.SelectingBestRoute -> String.format(
             strings.stageSelectingRoute,
             stage.cleanFound,
