@@ -9,7 +9,6 @@ import com.example.model.ScannedIpResult
 import com.example.model.TlsProfilePreset
 import com.example.model.TunnelProtocolPreset
 import kotlinx.coroutines.asCoroutineDispatcher
-import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -44,20 +43,23 @@ data class DeviceCapabilityProfile(
 
 /**
  * Ultra-high-concurrency hardware-aware Auto Mode discovery engine.
- * - Spawns a dedicated high-concurrency daemon thread pool (128–256 true simultaneous threads)
- *   scaled to device CPU cores and RAM so Akamai IP probing finishes rapidly without stalling the user.
- * - Streams every discovered clean IP immediately into a thread-safe queue (never discarding hits
- *   when slow/blocked IPs time out) and exits early as soon as enough fast clean IPs are found.
+ * - Spawns 256–512 true concurrent background daemon threads (low OS priority so UI stays 100% fluid)
+ *   scaled to device CPU cores and RAM so Akamai IP probing finishes in ~1.2–2.8 seconds.
+ * - Streams every discovered clean IP live into a thread-safe queue (never discarding hits on timeout)
+ *   and exits early as soon as enough fast clean IPs are collected.
+ * - Provides sub-second parallel liveness validation of cached clean IPs so cached reconnect either
+ *   connects immediately with verified live IPs or fails fast into a fresh 512-thread Akamai scan.
  * - Always enables BOTH Domain Fronting + IP Fronting and Multi-Connection scaled to the maximum
- *   number of discovered clean IPs supported by the device's hardware profile (4–12 parallel tunnels).
+ *   number of discovered clean IPs supported by the device (up to 6 / 12 / 16 parallel tunnels).
  */
 object AutoModeOptimizer {
 
-    private const val FALLBACK_PER_CDN_CANDIDATES = 24
-    private const val PROBE_TIMEOUT_MS = 1_800
-    private const val AKAMAI_SWEEP_BUDGET_MS = 3_200L
-    private const val AKAMAI_EARLY_EXIT_MIN_MS = 1_250L
-    private const val FALLBACK_SWEEP_BUDGET_MS = 2_800L
+    private const val FALLBACK_PER_CDN_CANDIDATES = 32
+    private const val PROBE_TIMEOUT_MS = 1_650
+    private const val AKAMAI_SWEEP_BUDGET_MS = 2_900L
+    private const val AKAMAI_EARLY_EXIT_MIN_MS = 1_150L
+    private const val FALLBACK_SWEEP_BUDGET_MS = 2_500L
+    private const val CACHE_VERIFY_TIMEOUT_MS = 1_050
 
     private data class DirectProbeResult(
         val reachable: Boolean,
@@ -90,66 +92,138 @@ object AutoModeOptimizer {
             cpuCores >= 8 && totalRamMb >= 5_500L -> DeviceCapabilityProfile(
                 cpuCores = cpuCores,
                 totalRamMb = totalRamMb,
-                probeThreads = 256,
-                akamaiSampleCount = 256,
-                maxParallelTunnels = 12,
-                maxCleanIpsInPool = 24,
+                probeThreads = 512,
+                akamaiSampleCount = 512,
+                maxParallelTunnels = 16,
+                maxCleanIpsInPool = 32,
             )
             cpuCores >= 6 || totalRamMb >= 3_500L -> DeviceCapabilityProfile(
                 cpuCores = cpuCores,
                 totalRamMb = totalRamMb,
-                probeThreads = 192,
-                akamaiSampleCount = 192,
-                maxParallelTunnels = 8,
-                maxCleanIpsInPool = 16,
+                probeThreads = 384,
+                akamaiSampleCount = 384,
+                maxParallelTunnels = 12,
+                maxCleanIpsInPool = 24,
             )
             else -> DeviceCapabilityProfile(
                 cpuCores = cpuCores,
                 totalRamMb = totalRamMb,
-                probeThreads = 128,
-                akamaiSampleCount = 128,
-                maxParallelTunnels = 4,
-                maxCleanIpsInPool = 10,
+                probeThreads = 256,
+                akamaiSampleCount = 256,
+                maxParallelTunnels = 6,
+                maxCleanIpsInPool = 16,
             )
         }
+    }
+
+    /**
+     * Verifies all cached clean IPs simultaneously in parallel (~300–1050ms total) and returns
+     * the live responsive ones sorted by current lowest latency.
+     */
+    suspend fun probeCachedIpsFast(
+        ips: List<String>,
+        provider: FrontingCdnProvider,
+        sniDomain: String,
+        emptySni: Boolean,
+    ): List<ScannedIpResult> {
+        val distinctIps = ips.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (distinctIps.isEmpty()) return emptyList()
+
+        val workerCount = distinctIps.size.coerceIn(1, 64)
+        val executor = Executors.newFixedThreadPool(workerCount) { runnable ->
+            Thread(runnable, "phoenix-cache-probe").apply {
+                isDaemon = true
+                priority = Thread.MIN_PRIORITY + 1
+            }
+        }
+        val dispatcher = executor.asCoroutineDispatcher()
+        val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
+        val config = FrontingScanConfig(
+            provider = provider,
+            cidrs = emptyList(),
+            sniDomain = sniDomain.ifBlank { provider.defaultSni },
+            emptySni = emptySni,
+            meekFrontingHost = "",
+            maxTargets = distinctIps.size,
+            timeoutMs = CACHE_VERIFY_TIMEOUT_MS,
+            concurrency = workerCount,
+        )
+        val liveHits = ConcurrentLinkedQueue<ScannedIpResult>()
+
+        try {
+            withTimeoutOrNull(CACHE_VERIFY_TIMEOUT_MS + 250L) {
+                coroutineScope {
+                    distinctIps.forEach { ip ->
+                        launch(dispatcher) {
+                            coroutineContext.ensureActive()
+                            val hit = FrontingIpScanner.probeFrontingIp(
+                                ip = ip,
+                                cidr = "cached",
+                                config = config,
+                                sslFactory = sslFactory,
+                            )
+                            if (hit != null) {
+                                liveHits.add(hit)
+                            }
+                        }
+                    }
+                }
+            }
+        } finally {
+            runCatching { dispatcher.close() }
+            runCatching { executor.shutdownNow() }
+        }
+
+        return liveHits
+            .distinctBy { it.ip }
+            .sortedWith(
+                compareByDescending<ScannedIpResult> { it.isClusterMatch }
+                    .thenBy { it.latencyMs },
+            )
     }
 
     suspend fun discoverRankedStrategies(
         context: Context,
         baseSettings: PhoenixSettings,
+        onScanProgress: ((scanned: Int, total: Int, cleanFound: Int, threads: Int) -> Unit)? = null,
     ): List<AutoModeStrategy> {
         val profile = detectDeviceProfile(context)
         val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
 
         val executor = Executors.newFixedThreadPool(profile.probeThreads) { runnable ->
-            Thread(runnable, "phoenix-auto-probe").apply { isDaemon = true }
+            Thread(runnable, "phoenix-auto-probe").apply {
+                isDaemon = true
+                priority = Thread.MIN_PRIORITY + 1
+            }
         }
         val probeDispatcher = executor.asCoroutineDispatcher()
 
         try {
-            // Phase 1 (Exclusive Top Priority): Massive parallel burst across user's 266 Akamai IP ranges
+            // Phase 1 (Exclusive Top Priority): Massive 256–512 thread parallel burst across user's 266 Akamai IP ranges
             val akamaiCidrsShuffled = (AkamaiIpRanges.PRIORITY_CIDRS + AkamaiIpRanges.ALL_CIDRS.shuffled())
                 .distinct()
             val akamaiSamples = FrontingIpScanner.sampleIpsPer24(
                 cidrs = akamaiCidrsShuffled,
                 maxTargets = profile.akamaiSampleCount,
             )
+            val totalTargets = akamaiSamples.size
             val akamaiConfig = FrontingScanConfig(
                 provider = FrontingCdnProvider.AKAMAI,
                 cidrs = akamaiCidrsShuffled,
                 sniDomain = FrontingCdnProvider.AKAMAI.defaultSni,
                 emptySni = false,
                 meekFrontingHost = "",
-                maxTargets = profile.akamaiSampleCount,
+                maxTargets = totalTargets,
                 timeoutMs = PROBE_TIMEOUT_MS,
                 concurrency = profile.probeThreads,
             )
 
-            // Collect hits live in a thread-safe queue so timeout/early-exit NEVER discards found IPs
+            onScanProgress?.invoke(0, totalTargets, 0, profile.probeThreads)
+
             val liveAkamaiHits = ConcurrentLinkedQueue<ScannedIpResult>()
             val completedAkamaiProbes = AtomicInteger(0)
             val sweepStartMs = System.currentTimeMillis()
-            val earlyExitTarget = (profile.maxCleanIpsInPool * 2).coerceAtLeast(16)
+            val earlyExitTarget = (profile.maxCleanIpsInPool * 2).coerceAtLeast(24)
 
             withTimeoutOrNull(AKAMAI_SWEEP_BUDGET_MS) {
                 coroutineScope {
@@ -169,13 +243,16 @@ object AutoModeOptimizer {
                         }
                     }
 
-                    // Smart early-exit watcher: once we have plenty of fast clean Akamai IPs and
-                    // waited past the minimum grace window, stop waiting on blocked/dead IPs immediately.
+                    // Live progress reporter + fast early-exit watcher (100ms cadence, zero UI stutter)
                     val watcher = launch {
-                        while (completedAkamaiProbes.get() < akamaiSamples.size) {
-                            delay(120L)
+                        while (completedAkamaiProbes.get() < totalTargets) {
+                            delay(100L)
+                            val done = completedAkamaiProbes.get()
+                            val found = liveAkamaiHits.size
+                            onScanProgress?.invoke(done, totalTargets, found, profile.probeThreads)
+
                             val elapsed = System.currentTimeMillis() - sweepStartMs
-                            if (elapsed >= AKAMAI_EARLY_EXIT_MIN_MS && liveAkamaiHits.size >= earlyExitTarget) {
+                            if (elapsed >= AKAMAI_EARLY_EXIT_MIN_MS && found >= earlyExitTarget) {
                                 workerJobs.forEach { it.cancel() }
                                 break
                             }
@@ -185,6 +262,13 @@ object AutoModeOptimizer {
                     watcher.cancel()
                 }
             }
+
+            onScanProgress?.invoke(
+                completedAkamaiProbes.get().coerceAtMost(totalTargets),
+                totalTargets,
+                liveAkamaiHits.size,
+                profile.probeThreads,
+            )
 
             val akamaiHits = liveAkamaiHits
                 .distinctBy { it.ip }
@@ -198,8 +282,6 @@ object AutoModeOptimizer {
             }
 
             // Phase 2 (Fallback only if Akamai yielded zero reachable IPs):
-            // High-concurrency sweep across remaining CDN providers + direct reachability check,
-            // also streaming live into thread-safe queues so zero hits are ever lost on timeout.
             val fallbackMatrix = listOf(
                 Triple(FrontingCdnProvider.FASTLY, FrontingCdnProvider.FASTLY.defaultSni, false),
                 Triple(FrontingCdnProvider.FASTLY, "", true),
@@ -387,17 +469,16 @@ object AutoModeOptimizer {
 
         strategies.addAll(cdnStrategies)
 
-        // Final resilient dual-front fallback using Akamai domain + Psiphon built-in discovery
         strategies.add(
             AutoModeStrategy(
-                name = "Akamai Dual-Front Adaptive ${profile.maxParallelTunnels.coerceAtMost(6)}x",
+                name = "Akamai Dual-Front Adaptive ${profile.maxParallelTunnels.coerceAtMost(8)}x",
                 scoreMs = if (directProbe.reachable) directProbe.latencyMs else 2_000L,
                 discoveredCleanIps = 0,
                 settings = baseSettings.copy(
                     domainFrontingEnabled = true,
                     ipFrontingEnabled = true,
                     multiConnectionEnabled = true,
-                    multiConnectionCount = profile.maxParallelTunnels.coerceAtMost(6),
+                    multiConnectionCount = profile.maxParallelTunnels.coerceAtMost(8),
                     frontingCdnProvider = FrontingCdnProvider.AKAMAI,
                     frontingSniDomain = FrontingCdnProvider.AKAMAI.defaultSni,
                     frontingEmptySni = false,

@@ -37,6 +37,9 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
     companion object {
         const val ACTION_START = "com.example.vpn.ACTION_START"
         const val ACTION_STOP = "com.example.vpn.ACTION_STOP"
+        const val ACTION_PAUSE_VPN = "com.example.vpn.ACTION_PAUSE_VPN"
+        const val ACTION_RESUME_VPN = "com.example.vpn.ACTION_RESUME_VPN"
+        const val ACTION_KILL_SERVER = "com.example.vpn.ACTION_KILL_SERVER"
         const val ACTION_RECONNECT = "com.example.vpn.ACTION_RECONNECT"
         const val ACTION_REQUEST_STATE = "com.example.vpn.ACTION_REQUEST_STATE"
 
@@ -56,6 +59,7 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
         val egressRegion: String = "",
         val upstreamEnabled: Boolean = false,
         val frontingSummary: String = "Fronting=OFF",
+        val attemptId: Long = 0L,
     )
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -70,6 +74,7 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
     private val isRunning = AtomicBoolean(false)
     private val isRestarting = AtomicBoolean(false)
     private val isConnected = AtomicBoolean(false)
+    private val isGhostStandby = AtomicBoolean(false)
     private val listeningHttpPort = AtomicInteger(0)
 
     override fun onCreate() {
@@ -83,7 +88,15 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
                 broadcastTelemetry()
                 return if (isRunning.get()) START_STICKY else START_NOT_STICKY
             }
-            ACTION_STOP -> {
+            ACTION_PAUSE_VPN -> {
+                pauseVpnForGhostMode()
+                return START_STICKY
+            }
+            ACTION_RESUME_VPN -> {
+                resumeVpnFromGhostMode()
+                return START_STICKY
+            }
+            ACTION_KILL_SERVER, ACTION_STOP -> {
                 stopTunnelAndSelf()
                 return START_NOT_STICKY
             }
@@ -100,7 +113,7 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
             }
             else -> {
                 val params = extractRunParams(intent)
-                promoteToForeground(isConnected = false)
+                promoteToForeground(isConnected = false, isGhost = false)
                 startTunnelAsync(params)
                 return START_STICKY
             }
@@ -121,6 +134,7 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
             egressRegion = intent.getStringExtra(PhoenixVpnIpc.EXTRA_EGRESS_REGION).orEmpty(),
             upstreamEnabled = intent.getBooleanExtra(PhoenixVpnIpc.EXTRA_UPSTREAM_ENABLED, false),
             frontingSummary = intent.getStringExtra(PhoenixVpnIpc.EXTRA_FRONTING_SUMMARY) ?: "Fronting=OFF",
+            attemptId = PhoenixVpnIpc.readAttemptId(intent),
         )
     }
 
@@ -145,6 +159,7 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
 
                 isRunning.set(true)
                 isRestarting.set(false)
+                isGhostStandby.set(false)
                 activeParams = params
                 isConnected.set(false)
                 listeningHttpPort.set(0)
@@ -266,10 +281,81 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
         }
     }
 
+    private fun pauseVpnForGhostMode() {
+        serviceScope.launch {
+            tunnelLifecycleMutex.lock()
+            try {
+                if (!isRunning.get() || psiphonTunnel == null) {
+                    isGhostStandby.set(false)
+                    stopTunnelCoreOnly()
+                    TunnelStateHolder.updateStatus(TunnelStatus.DISCONNECTED)
+                    broadcastTelemetry()
+                    stopForegroundCompat()
+                    stopSelf()
+                    return@launch
+                }
+                isGhostStandby.set(true)
+                closeVpnInterface()
+                TunnelStateHolder.updateStatus(TunnelStatus.GHOST_STANDBY)
+                broadcastTelemetry()
+                updateNotification(isConnected = false, isGhost = true)
+                emitLog(
+                    LogLevel.TUNNEL,
+                    "Ghost Mode active: Android VPN disabled while Psiphon core stays alive in standby.",
+                )
+            } finally {
+                tunnelLifecycleMutex.unlock()
+            }
+        }
+    }
+
+    private fun resumeVpnFromGhostMode() {
+        serviceScope.launch {
+            tunnelLifecycleMutex.lock()
+            try {
+                if (!isRunning.get() || psiphonTunnel == null) {
+                    isGhostStandby.set(false)
+                    TunnelStateHolder.updateStatus(TunnelStatus.DISCONNECTED)
+                    broadcastTelemetry()
+                    stopForegroundCompat()
+                    stopSelf()
+                    return@launch
+                }
+                isGhostStandby.set(false)
+                if (isConnected.get()) {
+                    val httpPort = listeningHttpPort.get().takeIf { it > 0 } ?: activeParams.httpPort
+                    try {
+                        ensureVpnInterfaceActive(activeParams, httpPort)
+                        TunnelStateHolder.updateStatus(TunnelStatus.CONNECTED)
+                        broadcastTelemetry()
+                        updateNotification(isConnected = true, isGhost = false)
+                        emitLog(
+                            LogLevel.TUNNEL,
+                            "Resumed from Ghost Mode: live Psiphon tunnel attached to VPN instantly.",
+                        )
+                    } catch (e: Exception) {
+                        val msg = e.message ?: e.javaClass.simpleName
+                        emitLog(LogLevel.ERROR, "Failed to resume VPN from Ghost Mode: $msg")
+                        TunnelStateHolder.updateStatus(TunnelStatus.ERROR, msg)
+                        broadcastTelemetry()
+                    }
+                } else {
+                    TunnelStateHolder.updateStatus(TunnelStatus.CONNECTING)
+                    broadcastTelemetry()
+                    updateNotification(isConnected = false, isGhost = false)
+                    emitLog(LogLevel.INFO, "Resuming from Ghost Mode: awaiting live Psiphon core…")
+                }
+            } finally {
+                tunnelLifecycleMutex.unlock()
+            }
+        }
+    }
+
     private fun stopTunnelCoreOnly() {
         // Flip isRunning BEFORE calling psiphonTunnel.stop() so onExiting() never emits a spurious DISCONNECTED during restarts
         isRunning.set(false)
         isConnected.set(false)
+        isGhostStandby.set(false)
         listeningHttpPort.set(0)
         val existing = psiphonTunnel
         psiphonTunnel = null
@@ -278,9 +364,10 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
     }
 
     private fun stopTunnelAndSelf() {
+        isGhostStandby.set(false)
         TunnelStateHolder.updateStatus(TunnelStatus.STOPPING)
         broadcastTelemetry()
-        emitLog(LogLevel.INFO, "Stopping Phoenix tunnel…")
+        emitLog(LogLevel.INFO, "Stopping Phoenix server & tunnel…")
         serviceScope.launch {
             tunnelLifecycleMutex.lock()
             try {
@@ -288,7 +375,7 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
                 stopTunnelCoreOnly()
                 TunnelStateHolder.updateStatus(TunnelStatus.DISCONNECTED)
                 broadcastTelemetry()
-                emitLog(LogLevel.INFO, "Tunnel disconnected cleanly.")
+                emitLog(LogLevel.INFO, "Server killed and tunnel disconnected cleanly.")
                 stopForegroundCompat()
                 stopSelf()
             } finally {
@@ -306,6 +393,11 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
     }
 
     override fun onRevoke() {
+        if (isGhostStandby.get()) {
+            // VPN interface is intentionally paused in Ghost Mode; keep Psiphon core alive.
+            super.onRevoke()
+            return
+        }
         emitLog(LogLevel.WARN, "VPN permission revoked by system.")
         stopTunnelAndSelf()
         super.onRevoke()
@@ -321,7 +413,7 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
 
     private fun broadcastTelemetry() {
         val intent = Intent(PhoenixVpnIpc.ACTION_TELEMETRY_UPDATE).setPackage(packageName)
-        PhoenixVpnIpc.putTelemetryExtras(intent, TunnelStateHolder.telemetry.value)
+        PhoenixVpnIpc.putTelemetryExtras(intent, TunnelStateHolder.telemetry.value, activeParams.attemptId)
         sendBroadcast(intent)
     }
 
@@ -389,7 +481,7 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
         broadcastTelemetry()
         val iface = if (activeParams.lanProxyEnabled) TunnelStateHolder.telemetry.value.lanIpAddress.ifBlank { "0.0.0.0" } else "127.0.0.1"
         emitLog(LogLevel.TUNNEL, "HTTP proxy listening on $iface:$port")
-        if (isConnected.get() && isRunning.get()) {
+        if (isConnected.get() && isRunning.get() && !isGhostStandby.get()) {
             serviceScope.launch {
                 runCatching { ensureVpnInterfaceActive(activeParams, port) }
                     .onFailure { e -> emitLog(LogLevel.WARN, "Could not bind VPN HTTP proxy: ${e.message}") }
@@ -405,18 +497,32 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
 
     override fun onConnecting() {
         isConnected.set(false)
+        if (isGhostStandby.get()) {
+            TunnelStateHolder.updateStatus(TunnelStatus.GHOST_STANDBY)
+            broadcastTelemetry()
+            emitLog(LogLevel.INFO, "Ghost Mode: refreshing background Psiphon core…")
+            updateNotification(isConnected = false, isGhost = true)
+            return
+        }
         TunnelStateHolder.updateStatus(TunnelStatus.CONNECTING)
         broadcastTelemetry()
         emitLog(LogLevel.TUNNEL, "Connecting to Psiphon network…")
-        updateNotification(isConnected = false)
+        updateNotification(isConnected = false, isGhost = false)
     }
 
     override fun onConnected() {
         isConnected.set(true)
+        if (isGhostStandby.get()) {
+            TunnelStateHolder.updateStatus(TunnelStatus.GHOST_STANDBY)
+            broadcastTelemetry()
+            emitLog(LogLevel.TUNNEL, "Ghost Mode: background Psiphon core ready (VPN paused).")
+            updateNotification(isConnected = false, isGhost = true)
+            return
+        }
         TunnelStateHolder.updateStatus(TunnelStatus.CONNECTED)
         broadcastTelemetry()
         emitLog(LogLevel.TUNNEL, "Psiphon tunnel CONNECTED.")
-        updateNotification(isConnected = true)
+        updateNotification(isConnected = true, isGhost = false)
         val httpPort = listeningHttpPort.get().takeIf { it > 0 } ?: activeParams.httpPort
         if (isRunning.get() && httpPort > 0) {
             serviceScope.launch {
@@ -430,7 +536,8 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
         TunnelStateHolder.updateRegions(connectedRegion = region)
         broadcastTelemetry()
         emitLog(LogLevel.TUNNEL, "Connected exit region: $region")
-        updateNotification(isConnected = true)
+        val ghost = isGhostStandby.get()
+        updateNotification(isConnected = !ghost, isGhost = ghost)
     }
 
     override fun onClientRegion(region: String) {
@@ -449,14 +556,18 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
     }
 
     override fun onStartedWaitingForNetworkConnectivity() {
-        TunnelStateHolder.updateStatus(TunnelStatus.WAITING_FOR_NETWORK)
-        broadcastTelemetry()
+        if (!isGhostStandby.get()) {
+            TunnelStateHolder.updateStatus(TunnelStatus.WAITING_FOR_NETWORK)
+            broadcastTelemetry()
+        }
         emitLog(LogLevel.WARN, "Waiting for network connectivity…")
     }
 
     override fun onStoppedWaitingForNetworkConnectivity() {
-        TunnelStateHolder.updateStatus(TunnelStatus.CONNECTING)
-        broadcastTelemetry()
+        if (!isGhostStandby.get()) {
+            TunnelStateHolder.updateStatus(TunnelStatus.CONNECTING)
+            broadcastTelemetry()
+        }
         emitLog(LogLevel.INFO, "Network connectivity restored.")
     }
 
@@ -465,6 +576,7 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
         if (isRunning.get() && !isRestarting.get()) {
             isRunning.set(false)
             isConnected.set(false)
+            isGhostStandby.set(false)
             TunnelStateHolder.updateStatus(TunnelStatus.DISCONNECTED)
             broadcastTelemetry()
         }
@@ -487,7 +599,7 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
         }
     }
 
-    private fun buildNotification(isConnected: Boolean): Notification {
+    private fun buildNotification(isConnected: Boolean, isGhost: Boolean = false): Notification {
         val openIntent = PendingIntent.getActivity(
             this,
             0,
@@ -497,19 +609,25 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
-        val stopIntent = PendingIntent.getService(
+        val killIntent = PendingIntent.getService(
             this,
             1,
-            Intent(this, PhoenixVpnService::class.java).apply { action = ACTION_STOP },
+            Intent(this, PhoenixVpnService::class.java).apply { action = ACTION_KILL_SERVER },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
         val telemetry = TunnelStateHolder.telemetry.value
-        val title = if (isConnected) {
-            val regionSuffix = telemetry.connectedRegion.takeIf { it.isNotBlank() }?.let { " • $it" } ?: ""
-            getString(R.string.vpn_notification_connected) + regionSuffix
+        val regionSuffix = telemetry.connectedRegion.takeIf { it.isNotBlank() }?.let { " • $it" } ?: ""
+        val title = when {
+            isGhost -> getString(R.string.vpn_notification_ghost) + regionSuffix
+            isConnected -> getString(R.string.vpn_notification_connected) + regionSuffix
+            else -> getString(R.string.vpn_notification_connecting)
+        }
+
+        val actionLabel = if (isGhost) {
+            getString(R.string.vpn_notification_kill_action)
         } else {
-            getString(R.string.vpn_notification_connecting)
+            getString(R.string.vpn_notification_disconnect_action)
         }
 
         val contentText = buildString {
@@ -536,14 +654,14 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(openIntent)
-            .addAction(0, getString(R.string.vpn_notification_disconnect_action), stopIntent)
+            .addAction(0, actionLabel, killIntent)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .build()
     }
 
-    private fun promoteToForeground(isConnected: Boolean) {
-        val notification = buildNotification(isConnected)
+    private fun promoteToForeground(isConnected: Boolean, isGhost: Boolean = false) {
+        val notification = buildNotification(isConnected, isGhost)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(
                 NOTIFICATION_ID,
@@ -555,9 +673,9 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
         }
     }
 
-    private fun updateNotification(isConnected: Boolean) {
+    private fun updateNotification(isConnected: Boolean, isGhost: Boolean = false) {
         val nm = getSystemService(NotificationManager::class.java)
-        nm?.notify(NOTIFICATION_ID, buildNotification(isConnected))
+        nm?.notify(NOTIFICATION_ID, buildNotification(isConnected, isGhost))
     }
 
     private fun stopForegroundCompat() {

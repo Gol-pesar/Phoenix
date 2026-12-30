@@ -23,6 +23,7 @@ object PhoenixVpnIpc {
     const val EXTRA_EGRESS_REGION = "extra_egress_region"
     const val EXTRA_UPSTREAM_ENABLED = "extra_upstream_enabled"
     const val EXTRA_FRONTING_SUMMARY = "extra_fronting_summary"
+    const val EXTRA_ATTEMPT_ID = "extra_attempt_id"
 
     // Telemetry broadcast extras (:vpn process -> UI process)
     const val EXTRA_STATUS = "extra_status"
@@ -45,8 +46,9 @@ object PhoenixVpnIpc {
     const val EXTRA_LOG_LEVEL = "extra_log_level"
     const val EXTRA_LOG_MESSAGE = "extra_log_message"
 
-    fun putTelemetryExtras(intent: Intent, telemetry: TunnelTelemetry): Intent {
+    fun putTelemetryExtras(intent: Intent, telemetry: TunnelTelemetry, attemptId: Long = 0L): Intent {
         return intent.apply {
+            putExtra(EXTRA_ATTEMPT_ID, attemptId)
             putExtra(EXTRA_STATUS, telemetry.status.name)
             putExtra(EXTRA_CONNECTED_REGION, telemetry.connectedRegion)
             putExtra(EXTRA_CLIENT_REGION, telemetry.clientRegion)
@@ -64,6 +66,8 @@ object PhoenixVpnIpc {
             putExtra(EXTRA_SPEED_HISTORY, telemetry.speedHistory.toFloatArray())
         }
     }
+
+    fun readAttemptId(intent: Intent): Long = intent.getLongExtra(EXTRA_ATTEMPT_ID, 0L)
 
     fun readTelemetryExtras(intent: Intent): TunnelTelemetry {
         val statusName = intent.getStringExtra(EXTRA_STATUS) ?: TunnelStatus.DISCONNECTED.name

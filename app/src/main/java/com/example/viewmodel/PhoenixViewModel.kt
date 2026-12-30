@@ -17,6 +17,7 @@ import com.example.data.NetworkUtils
 import com.example.data.ProxyTestResult
 import com.example.data.SettingsRepository
 import com.example.model.CachedAutoStrategy
+import com.example.model.ConnectionStage
 import com.example.model.FrontingCdnProvider
 import com.example.model.InstalledAppInfo
 import com.example.model.IpScanProgress
@@ -26,6 +27,7 @@ import com.example.model.LogLevel
 import com.example.model.PerAppMode
 import com.example.model.PhoenixColorPalette
 import com.example.model.PhoenixSettings
+import com.example.model.RealDelayState
 import com.example.model.ThemeMode
 import com.example.model.TlsProfilePreset
 import com.example.model.TunnelProtocolPreset
@@ -53,6 +55,7 @@ import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.atomic.AtomicLong
 import java.util.zip.GZIPInputStream
 
 sealed class UpstreamTestState {
@@ -104,9 +107,24 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
     )
     val bootstrapStatus: StateFlow<BootstrapConfigStatus> = _bootstrapStatus.asStateFlow()
 
+    private val _connectionStage = MutableStateFlow<ConnectionStage>(ConnectionStage.Idle)
+    val connectionStage: StateFlow<ConnectionStage> = _connectionStage.asStateFlow()
+
+    private val _realDelayState = MutableStateFlow<RealDelayState>(RealDelayState.Idle)
+    val realDelayState: StateFlow<RealDelayState> = _realDelayState.asStateFlow()
+
     private var scanJob: Job? = null
     private var uploadBatchJob: Job? = null
     private var autoConnectJob: Job? = null
+    private var realDelayJob: Job? = null
+
+    private val attemptIdCounter = AtomicLong(0L)
+
+    @Volatile
+    private var activeAttemptId: Long = 0L
+
+    @Volatile
+    private var lastConnectedFromCache: Boolean = false
 
     @Volatile
     private var userCancelledConnect: Boolean = false
@@ -115,6 +133,12 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
                 PhoenixVpnIpc.ACTION_TELEMETRY_UPDATE -> {
+                    val broadcastAttemptId = PhoenixVpnIpc.readAttemptId(intent)
+                    val currentAttempt = activeAttemptId
+                    if (broadcastAttemptId > 0L && currentAttempt > 0L && broadcastAttemptId < currentAttempt) {
+                        // Ignore stale telemetry from superseded VPN strategy attempts
+                        return
+                    }
                     TunnelStateHolder.applySnapshot(PhoenixVpnIpc.readTelemetryExtras(intent))
                 }
                 PhoenixVpnIpc.ACTION_LOG_APPEND -> {
@@ -145,9 +169,39 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
             var lastSavedRegion = ""
             telemetry.collect { state ->
                 val region = state.connectedRegion.trim().uppercase()
-                if (state.status == TunnelStatus.CONNECTED && region.isNotBlank() && region != lastSavedRegion) {
-                    lastSavedRegion = region
-                    settingsRepository.saveLastConnectedRegion(region)
+                when (state.status) {
+                    TunnelStatus.CONNECTED -> {
+                        if (region.isNotBlank() && region != lastSavedRegion) {
+                            lastSavedRegion = region
+                            settingsRepository.saveLastConnectedRegion(region)
+                        }
+                        val s = settings.value
+                        val tunnels = if (s.multiConnectionEnabled) s.multiConnectionCount else 1
+                        _connectionStage.value = ConnectionStage.Connected(
+                            regionCode = region,
+                            tunnels = tunnels,
+                            fromCache = lastConnectedFromCache,
+                        )
+                    }
+                    TunnelStatus.GHOST_STANDBY -> {
+                        val s = settings.value
+                        val tunnels = if (s.multiConnectionEnabled) s.multiConnectionCount else 1
+                        _connectionStage.value = ConnectionStage.GhostStandby(
+                            regionCode = region,
+                            tunnels = tunnels,
+                        )
+                    }
+                    TunnelStatus.DISCONNECTED, TunnelStatus.ERROR -> {
+                        _realDelayState.value = RealDelayState.Idle
+                        if (autoConnectJob?.isActive != true) {
+                            _connectionStage.value = ConnectionStage.Idle
+                        }
+                    }
+                    TunnelStatus.STOPPING -> {
+                        _realDelayState.value = RealDelayState.Idle
+                        _connectionStage.value = ConnectionStage.Disconnecting
+                    }
+                    else -> Unit
                 }
             }
         }
@@ -190,6 +244,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
         scanJob?.cancel()
         uploadBatchJob?.cancel()
         autoConnectJob?.cancel()
+        realDelayJob?.cancel()
         super.onCleared()
     }
 
@@ -197,7 +252,8 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             while (true) {
                 val state = telemetry.value
-                _elapsedSeconds.value = if (state.status == TunnelStatus.CONNECTED && state.connectedSinceMs > 0L) {
+                val isCoreAlive = state.status == TunnelStatus.CONNECTED || state.status == TunnelStatus.GHOST_STANDBY
+                _elapsedSeconds.value = if (isCoreAlive && state.connectedSinceMs > 0L) {
                     ((System.currentTimeMillis() - state.connectedSinceMs) / 1000L).coerceAtLeast(0L)
                 } else {
                     0L
@@ -236,6 +292,9 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
         TunnelStateHolder.updateStatus(TunnelStatus.CONNECTING)
 
         if (!currentSettings.autoModeEnabled) {
+            lastConnectedFromCache = false
+            val manualTunnels = if (currentSettings.multiConnectionEnabled) currentSettings.multiConnectionCount else 1
+            val manualIpCount = currentSettings.parsedCleanFrontingIps().size
             autoConnectJob = viewModelScope.launch(Dispatchers.IO) {
                 try {
                     val lastRegion = settingsRepository.getLastConnectedRegion()
@@ -243,6 +302,11 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                         .ifBlank { lastRegion }
 
                     if (preferredRegion.isNotBlank() && currentSettings.egressRegion.isBlank()) {
+                        _connectionStage.value = ConnectionStage.ConnectingRegion(
+                            regionCode = preferredRegion,
+                            tunnels = manualTunnels,
+                            ipCount = manualIpCount,
+                        )
                         TunnelStateHolder.appendLog(
                             LogLevel.INFO,
                             "Preferring previous exit country ($preferredRegion) with 9s fallback…",
@@ -256,6 +320,13 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                         if (outcome == AutoAttemptOutcome.CONNECTED || outcome == AutoAttemptOutcome.CANCELLED) {
                             return@launch
                         }
+                        _connectionStage.value = ConnectionStage.SwitchingCountry(preferredRegion)
+                        delay(250L)
+                        _connectionStage.value = ConnectionStage.ConnectingRegion(
+                            regionCode = "",
+                            tunnels = manualTunnels,
+                            ipCount = manualIpCount,
+                        )
                         TunnelStateHolder.appendLog(
                             LogLevel.INFO,
                             "Previous country ($preferredRegion) unreachable; selecting best available country…",
@@ -266,6 +337,11 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                             autoStrategyTag = null,
                         )
                     } else {
+                        _connectionStage.value = ConnectionStage.ConnectingRegion(
+                            regionCode = currentSettings.egressRegion.trim().uppercase(),
+                            tunnels = manualTunnels,
+                            ipCount = manualIpCount,
+                        )
                         launchVpnWithSettings(ctx, currentSettings, autoStrategyTag = null)
                     }
                 } catch (_: CancellationException) {
@@ -276,75 +352,185 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
         }
 
         // Auto Mode:
-        // 1. Try the cached last-successful config immediately (preferring the previous exit country)
-        //    with a strict 9-second timeout (8–10s window).
-        // 2. If cached route fails/times out (or none cached), run ultra-high-concurrency Akamai IP probing
-        //    (128–256 threads), turn BOTH Domain + IP Fronting ON, activate Multi-Connection scaled to the
-        //    maximum discovered clean IPs supported by device CPU/RAM, try preferred previous country first
-        //    (9s timeout), then seamlessly fall back to any reachable country if needed.
+        // 1. Sub-second parallel health probe of cached clean IPs -> if alive, reconnect within a strict
+        //    9-second budget (preferred previous country first for 5s, then same verified cached IPs on
+        //    any country for 4s) while keeping fronted BoltDB warm whenever IPs are unchanged.
+        // 2. If cached IPs are dead or the 9-second cached window times out, run ultra-high-concurrency
+        //    Akamai IP discovery (256–512 low-priority daemon threads), turn BOTH Domain + IP Fronting ON,
+        //    scale Multi-Connection up to 6/12/16 parallel tunnels + up to 96 Psiphon connection workers,
+        //    prefer previous exit country first, and fall back seamlessly to any available country.
         autoConnectJob = viewModelScope.launch(Dispatchers.IO) {
             try {
+                val profile = AutoModeOptimizer.detectDeviceProfile(ctx)
                 val cached = settingsRepository.getLastSuccessfulAutoStrategy()
                 val storedLastRegion = settingsRepository.getLastConnectedRegion()
                 val preferredRegion = currentSettings.egressRegion.trim().uppercase()
                     .ifBlank { cached?.lastConnectedRegion.orEmpty().trim().uppercase() }
                     .ifBlank { storedLastRegion }
 
-                // Step 1: Instant cached route attempt (9s timeout)
-                if (!bypassAutoCache && cached != null && isActive) {
-                    val regionLabel = preferredRegion.ifBlank { "AUTO" }
+                // Step 1: Fast, verified cached route restoration (total cached budget: 9 seconds)
+                val cachedIps = cached?.frontingCleanIp
+                    ?.split(',', '\n', ';', ' ')
+                    ?.map { it.trim() }
+                    ?.filter { it.isNotEmpty() }
+                    ?.distinct()
+                    .orEmpty()
+
+                if (!bypassAutoCache && cached != null && cachedIps.isNotEmpty() && isActive) {
+                    _connectionStage.value = ConnectionStage.CheckingCacheIps(cachedIps.size)
                     TunnelStateHolder.appendLog(
                         LogLevel.INFO,
-                        "Auto Mode: trying cached route (${cached.name} | Country=$regionLabel | 9s timeout)…",
-                    )
-                    val cachedSettings = cached.applyTo(
-                        baseSettings = currentSettings,
-                        regionOverride = preferredRegion,
-                    )
-                    settingsRepository.syncWinningAutoStrategyToSettings(
-                        cached.copy(lastConnectedRegion = preferredRegion),
-                    )
-                    TunnelStateHolder.updateStatus(TunnelStatus.CONNECTING)
-                    launchVpnWithSettings(
-                        ctx = ctx,
-                        effectiveSettings = cachedSettings,
-                        autoStrategyTag = "Cached:${cached.name}",
+                        "Auto Mode: verifying ${cachedIps.size} cached ${cached.frontingCdnProvider.label} IPs in parallel…",
                     )
 
-                    val outcome = awaitAutoAttemptOutcome(timeoutMs = 9_000L)
-                    when (outcome) {
-                        AutoAttemptOutcome.CONNECTED -> {
-                            val liveRegion = telemetry.value.connectedRegion.trim().uppercase().ifBlank { preferredRegion }
-                            if (liveRegion.isNotBlank()) {
-                                settingsRepository.saveLastConnectedRegion(liveRegion)
+                    val liveCachedHits = AutoModeOptimizer.probeCachedIpsFast(
+                        ips = cachedIps,
+                        provider = cached.frontingCdnProvider,
+                        sniDomain = cached.frontingSniDomain,
+                        emptySni = cached.frontingEmptySni,
+                    )
+                    if (!isActive) return@launch
+
+                    if (liveCachedHits.isNotEmpty()) {
+                        val liveIpList = liveCachedHits.map { it.ip }
+                        // Keep exact IP order if all cached IPs are still alive so fronted BoltDB stays 100% warm
+                        val effectiveCachedIps = if (
+                            liveIpList.size == cachedIps.size &&
+                            liveIpList.toSet() == cachedIps.toSet()
+                        ) {
+                            cachedIps
+                        } else {
+                            liveIpList
+                        }
+                        val cachedTunnels = effectiveCachedIps.size.coerceIn(2, profile.maxParallelTunnels)
+                        val refinedCached = cached.copy(
+                            domainFrontingEnabled = true,
+                            ipFrontingEnabled = true,
+                            multiConnectionEnabled = true,
+                            multiConnectionCount = cachedTunnels,
+                            frontingCleanIp = effectiveCachedIps.joinToString("\n"),
+                        )
+
+                        settingsRepository.syncWinningAutoStrategyToSettings(
+                            refinedCached.copy(lastConnectedRegion = preferredRegion),
+                        )
+
+                        // Phase 1A + 1B inside 9s cached window: preferred previous country (5s) -> any country (4s)
+                        val cachedPhases: List<Pair<String, Long>> = if (preferredRegion.isNotBlank()) {
+                            listOf(preferredRegion to 5_000L, "" to 4_000L)
+                        } else {
+                            listOf("" to 9_000L)
+                        }
+
+                        var remainingSec = 9
+                        for ((phaseIdx, phase) in cachedPhases.withIndex()) {
+                            if (!isActive) return@launch
+                            val (targetRegion, phaseTimeoutMs) = phase
+                            if (phaseIdx > 0 && preferredRegion.isNotBlank()) {
+                                _connectionStage.value = ConnectionStage.SwitchingCountry(preferredRegion)
+                                delay(220L)
                             }
-                            return@launch
-                        }
-                        AutoAttemptOutcome.CANCELLED -> {
-                            return@launch
-                        }
-                        AutoAttemptOutcome.FAILED_OR_TIMEOUT -> {
+                            _connectionStage.value = ConnectionStage.ConnectingCached(
+                                regionCode = targetRegion,
+                                ipCount = effectiveCachedIps.size,
+                                tunnels = cachedTunnels,
+                                timeoutSec = remainingSec,
+                            )
+                            val regionLabel = targetRegion.ifBlank { "ANY" }
                             TunnelStateHolder.appendLog(
                                 LogLevel.INFO,
-                                "Auto Mode: cached route timed out (9s); starting high-thread Akamai scan…",
+                                "Auto Mode: fast cached connect (${effectiveCachedIps.size}/${cachedIps.size} live IPs | ${cachedTunnels}x | Country=$regionLabel | ${phaseTimeoutMs / 1000}s)…",
                             )
+                            val cachedSettings = refinedCached.applyTo(
+                                baseSettings = currentSettings,
+                                regionOverride = targetRegion,
+                            )
+                            TunnelStateHolder.updateStatus(TunnelStatus.CONNECTING)
+                            launchVpnWithSettings(
+                                ctx = ctx,
+                                effectiveSettings = cachedSettings,
+                                autoStrategyTag = "Cached:${refinedCached.name}[$regionLabel]",
+                            )
+
+                            when (awaitAutoAttemptOutcome(timeoutMs = phaseTimeoutMs)) {
+                                AutoAttemptOutcome.CONNECTED -> {
+                                    lastConnectedFromCache = true
+                                    val liveRegion = telemetry.value.connectedRegion.trim().uppercase()
+                                        .ifBlank { targetRegion }
+                                    val refreshedCache = refinedCached.copy(lastConnectedRegion = liveRegion)
+                                    settingsRepository.saveLastSuccessfulAutoStrategy(refreshedCache)
+                                    if (liveRegion.isNotBlank()) {
+                                        settingsRepository.saveLastConnectedRegion(liveRegion)
+                                    }
+                                    _connectionStage.value = ConnectionStage.Connected(
+                                        regionCode = liveRegion,
+                                        tunnels = cachedTunnels,
+                                        fromCache = true,
+                                    )
+                                    TunnelStateHolder.appendLog(
+                                        LogLevel.TUNNEL,
+                                        "Auto Mode: restored from cache (${effectiveCachedIps.size} live IPs | ${cachedTunnels}x | Country=${liveRegion.ifBlank { "AUTO" }}).",
+                                    )
+                                    return@launch
+                                }
+                                AutoAttemptOutcome.CANCELLED -> {
+                                    return@launch
+                                }
+                                AutoAttemptOutcome.FAILED_OR_TIMEOUT -> {
+                                    remainingSec = (remainingSec - (phaseTimeoutMs / 1000L).toInt()).coerceAtLeast(1)
+                                }
+                            }
                         }
+
+                        _connectionStage.value = ConnectionStage.CacheFallbackToAuto
+                        TunnelStateHolder.appendLog(
+                            LogLevel.INFO,
+                            "Auto Mode: cached route timed out (9s); starting ${profile.probeThreads}-thread Akamai scan…",
+                        )
+                    } else {
+                        _connectionStage.value = ConnectionStage.CacheFallbackToAuto
+                        TunnelStateHolder.appendLog(
+                            LogLevel.INFO,
+                            "Auto Mode: cached IPs unreachable on current network; immediately starting ${profile.probeThreads}-thread Akamai scan…",
+                        )
                     }
                 }
 
                 if (!isActive) return@launch
+                lastConnectedFromCache = false
 
-                // Step 2: Ultra-high-concurrency Akamai discovery (128–256 threads)
-                val profile = AutoModeOptimizer.detectDeviceProfile(ctx)
+                // Step 2: Ultra-high-concurrency Akamai discovery (256–512 low-priority threads)
+                _connectionStage.value = ConnectionStage.ScanningAkamai(
+                    scanned = 0,
+                    total = profile.akamaiSampleCount,
+                    cleanFound = 0,
+                    threads = profile.probeThreads,
+                )
                 TunnelStateHolder.appendLog(
                     LogLevel.INFO,
                     "Auto Mode: scanning ${profile.akamaiSampleCount} Akamai IPs on ${profile.probeThreads} threads (CPU=${profile.cpuCores}, RAM=${profile.totalRamMb}MB, MaxMultiConn=${profile.maxParallelTunnels}x)…",
                 )
-                val strategies = AutoModeOptimizer.discoverRankedStrategies(ctx, currentSettings)
+                val strategies = AutoModeOptimizer.discoverRankedStrategies(
+                    context = ctx,
+                    baseSettings = currentSettings,
+                    onScanProgress = { scanned, total, cleanFound, threads ->
+                        _connectionStage.value = ConnectionStage.ScanningAkamai(
+                            scanned = scanned,
+                            total = total,
+                            cleanFound = cleanFound,
+                            threads = threads,
+                        )
+                    },
+                )
                 if (!isActive) return@launch
 
                 // Immediately reflect the top discovered Akamai Dual-Front + Max Multi-Conn settings in UI/Settings
                 strategies.firstOrNull()?.let { top ->
+                    _connectionStage.value = ConnectionStage.SelectingBestRoute(
+                        cleanFound = top.discoveredCleanIps,
+                        tunnels = top.settings.multiConnectionCount,
+                        bestLatencyMs = top.scoreMs,
+                    )
                     val topCached = CachedAutoStrategy.fromSettings(
                         name = top.name,
                         s = top.settings,
@@ -361,7 +547,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                     if (!isActive) return@launch
                     val isLastStrategy = index == strategies.lastIndex
 
-                    // Prefer previous exit country first (9s timeout); if unavailable, fall back to any best country ("")
+                    // Prefer previous exit country first; if unavailable, fall back to any best country ("")
                     val regionAttempts = if (preferredRegion.isNotBlank()) {
                         listOf(preferredRegion, "")
                     } else {
@@ -373,6 +559,16 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                         val isFinalAttempt = isLastStrategy && regIdx == regionAttempts.lastIndex
                         val attemptSettings = strategy.settings.copy(egressRegion = targetRegion)
                         val regionTag = targetRegion.ifBlank { "ANY" }
+
+                        if (regIdx > 0 && preferredRegion.isNotBlank()) {
+                            _connectionStage.value = ConnectionStage.SwitchingCountry(preferredRegion)
+                            delay(220L)
+                        }
+                        _connectionStage.value = ConnectionStage.ConnectingRegion(
+                            regionCode = targetRegion,
+                            tunnels = attemptSettings.multiConnectionCount,
+                            ipCount = attemptSettings.parsedCleanFrontingIps().size,
+                        )
 
                         TunnelStateHolder.appendLog(
                             LogLevel.INFO,
@@ -387,12 +583,13 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
 
                         val attemptTimeoutMs = when {
                             isFinalAttempt -> Long.MAX_VALUE
-                            targetRegion.isNotBlank() -> 9_000L
-                            else -> 13_000L
+                            targetRegion.isNotBlank() -> 7_500L
+                            else -> 12_000L
                         }
 
                         when (awaitAutoAttemptOutcome(timeoutMs = attemptTimeoutMs)) {
                             AutoAttemptOutcome.CONNECTED -> {
+                                lastConnectedFromCache = false
                                 val actualRegion = telemetry.value.connectedRegion.trim().uppercase()
                                     .ifBlank { targetRegion }
                                 val winningCache = CachedAutoStrategy.fromSettings(
@@ -402,6 +599,11 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                                 )
                                 settingsRepository.saveLastSuccessfulAutoStrategy(winningCache)
                                 settingsRepository.syncWinningAutoStrategyToSettings(winningCache)
+                                _connectionStage.value = ConnectionStage.Connected(
+                                    regionCode = actualRegion,
+                                    tunnels = attemptSettings.multiConnectionCount,
+                                    fromCache = false,
+                                )
                                 TunnelStateHolder.appendLog(
                                     LogLevel.TUNNEL,
                                     "Auto Mode: connected & cached (${strategy.name} | Country=${actualRegion.ifBlank { "AUTO" }}).",
@@ -415,7 +617,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                                 if (targetRegion.isNotBlank()) {
                                     TunnelStateHolder.appendLog(
                                         LogLevel.INFO,
-                                        "Auto Mode: country $targetRegion unavailable within 9s; switching to best available country…",
+                                        "Auto Mode: country $targetRegion unavailable; switching to best available country…",
                                     )
                                 }
                                 if (isFinalAttempt) return@launch
@@ -429,6 +631,11 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                 TunnelStateHolder.appendLog(
                     LogLevel.WARN,
                     "Auto Mode fallback to default config: ${e.message}",
+                )
+                _connectionStage.value = ConnectionStage.ConnectingRegion(
+                    regionCode = currentSettings.egressRegion.trim().uppercase(),
+                    tunnels = if (currentSettings.multiConnectionEnabled) currentSettings.multiConnectionCount else 1,
+                    ipCount = currentSettings.parsedCleanFrontingIps().size,
                 )
                 launchVpnWithSettings(ctx, currentSettings, autoStrategyTag = "Fallback")
             }
@@ -502,6 +709,9 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
             }
         }
 
+        val attemptId = attemptIdCounter.incrementAndGet()
+        activeAttemptId = attemptId
+
         val intent = Intent(ctx, PhoenixVpnService::class.java).apply {
             action = PhoenixVpnService.ACTION_START
             putExtra(PhoenixVpnIpc.EXTRA_CONFIG_FILE_PATH, ipcPaths.configFilePath)
@@ -518,6 +728,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
             putExtra(PhoenixVpnIpc.EXTRA_EGRESS_REGION, effectiveSettings.egressRegion)
             putExtra(PhoenixVpnIpc.EXTRA_UPSTREAM_ENABLED, effectiveSettings.upstreamProxyEnabled)
             putExtra(PhoenixVpnIpc.EXTRA_FRONTING_SUMMARY, frontingSummary)
+            putExtra(PhoenixVpnIpc.EXTRA_ATTEMPT_ID, attemptId)
         }
         withContext(Dispatchers.Main) {
             ContextCompat.startForegroundService(ctx, intent)
@@ -525,18 +736,84 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun stopVpnService() {
+        // When Ghost Mode is enabled and Psiphon is already CONNECTED, turning Off pauses ONLY
+        // the Android VPN interface while keeping the live Psiphon core alive in standby.
+        if (settings.value.ghostModeEnabled && telemetry.value.status == TunnelStatus.CONNECTED) {
+            pauseVpnForGhostMode()
+            return
+        }
+        killVpnServer()
+    }
+
+    fun pauseVpnForGhostMode() {
+        val ctx = getApplication<Application>()
+        val intent = Intent(ctx, PhoenixVpnService::class.java).apply {
+            action = PhoenixVpnService.ACTION_PAUSE_VPN
+        }
+        ctx.startService(intent)
+    }
+
+    fun resumeFromGhostMode() {
+        val ctx = getApplication<Application>()
+        val intent = Intent(ctx, PhoenixVpnService::class.java).apply {
+            action = PhoenixVpnService.ACTION_RESUME_VPN
+        }
+        ctx.startService(intent)
+        // Safety fallback: if Android reclaimed the background service while in Ghost Standby, start cleanly
+        viewModelScope.launch {
+            delay(1_200L)
+            val st = telemetry.value.status
+            if (st == TunnelStatus.DISCONNECTED || st == TunnelStatus.ERROR) {
+                startVpnService()
+            }
+        }
+    }
+
+    fun killVpnServer() {
         userCancelledConnect = true
         val wasAutoProbing = autoConnectJob?.isActive == true
         autoConnectJob?.cancel()
         autoConnectJob = null
+        realDelayJob?.cancel()
+        realDelayJob = null
+        _realDelayState.value = RealDelayState.Idle
         if (wasAutoProbing && telemetry.value.status == TunnelStatus.CONNECTING) {
             TunnelStateHolder.updateStatus(TunnelStatus.DISCONNECTED)
+            _connectionStage.value = ConnectionStage.Idle
+        } else {
+            _connectionStage.value = ConnectionStage.Disconnecting
         }
         val ctx = getApplication<Application>()
         val intent = Intent(ctx, PhoenixVpnService::class.java).apply {
-            action = PhoenixVpnService.ACTION_STOP
+            action = PhoenixVpnService.ACTION_KILL_SERVER
         }
         ctx.startService(intent)
+    }
+
+    fun testRealDelay() {
+        val state = telemetry.value
+        val coreAlive = state.status == TunnelStatus.CONNECTED || state.status == TunnelStatus.GHOST_STANDBY
+        if (!coreAlive) {
+            _realDelayState.value = RealDelayState.Failure("Not connected")
+            return
+        }
+        realDelayJob?.cancel()
+        val httpPort = state.activeHttpPort.takeIf { it > 0 } ?: settings.value.localHttpPort
+        val socksPort = state.activeSocksPort.takeIf { it > 0 } ?: settings.value.localSocksPort
+        realDelayJob = viewModelScope.launch {
+            _realDelayState.value = RealDelayState.Testing
+            val result = NetworkUtils.measureRealTunnelDelay(httpPort = httpPort, socksPort = socksPort)
+            _realDelayState.value = when (result) {
+                is ProxyTestResult.Reachable -> {
+                    TunnelStateHolder.appendLog(LogLevel.TUNNEL, "Real Delay: ${result.latencyMs} ms")
+                    RealDelayState.Success(result.latencyMs)
+                }
+                is ProxyTestResult.Unreachable -> {
+                    TunnelStateHolder.appendLog(LogLevel.WARN, "Real Delay failed: ${result.reason}")
+                    RealDelayState.Failure(result.reason)
+                }
+            }
+        }
     }
 
     fun reconnectVpnService() {
@@ -560,6 +837,15 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                 null
             }
             settingsRepository.setAutoModeEnabled(enabled, deviceMax)
+        }
+    }
+
+    fun setGhostModeEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsRepository.setGhostModeEnabled(enabled)
+            if (!enabled && telemetry.value.status == TunnelStatus.GHOST_STANDBY) {
+                killVpnServer()
+            }
         }
     }
 

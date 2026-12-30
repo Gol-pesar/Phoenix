@@ -816,4 +816,46 @@ object PhoenixIcons {
             }
         }
     }
+
+    val Ghost: ImageVector by lazy {
+        icon("Ghost") {
+            path(stroke = FillBrush, strokeLineWidth = 1.9f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                // Classic friendly ghost body silhouette with scalloped bottom
+                moveTo(5f, 19.5f)
+                verticalLineTo(10.5f)
+                curveTo(5f, 6.35f, 8.13f, 3f, 12f, 3f)
+                curveTo(15.87f, 3f, 19f, 6.35f, 19f, 10.5f)
+                verticalLineTo(19.5f)
+                lineTo(16.7f, 17.5f)
+                lineTo(14.3f, 19.5f)
+                lineTo(12f, 17.5f)
+                lineTo(9.7f, 19.5f)
+                lineTo(7.3f, 17.5f)
+                close()
+            }
+            path(fill = FillBrush) {
+                // Left eye
+                moveTo(9.5f, 9.8f)
+                arcTo(1.25f, 1.25f, 0f, true, true, 9.49f, 9.8f)
+                close()
+                // Right eye
+                moveTo(14.5f, 9.8f)
+                arcTo(1.25f, 1.25f, 0f, true, true, 14.49f, 9.8f)
+                close()
+            }
+        }
+    }
+
+    val PowerOff: ImageVector by lazy {
+        icon("PowerOff") {
+            path(stroke = FillBrush, strokeLineWidth = 2.1f, strokeLineCap = StrokeCap.Round) {
+                moveTo(12f, 3f)
+                verticalLineTo(10.5f)
+                moveTo(17.6f, 6.4f)
+                arcTo(8f, 8f, 0f, true, true, 6.4f, 6.4f)
+                moveTo(4f, 4f)
+                lineTo(20f, 20f)
+            }
+        }
+    }
 }

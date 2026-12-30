@@ -27,6 +27,8 @@ object PsiphonConfigBuilder {
     private const val DEFAULT_PROPAGATION_CHANNEL_ID = "FFFFFFFFFFFFFFFF"
     private const val DEFAULT_SPONSOR_ID = "FFFFFFFFFFFFFFFF"
     private const val PSIPHON_DATA_DIR_NAME = "psiphon_core"
+    private const val PSIPHON_FRONTED_DATA_DIR_NAME = "psiphon_fronted_cache"
+    private const val FRONTING_FINGERPRINT_FILE = ".fronting_fingerprint"
     private const val IPC_DIR_NAME = "phoenix_ipc"
 
     private const val BUNDLED_CONFIG_ASSET_JSON = "psiphon_config.json"
@@ -117,7 +119,15 @@ object PsiphonConfigBuilder {
             root.put("SponsorId", DEFAULT_SPONSOR_ID)
         }
 
-        val dataDir = File(context.filesDir, PSIPHON_DATA_DIR_NAME).apply { mkdirs() }
+        val hasExplicitFrontingPatch = (settings.domainFrontingEnabled &&
+            (settings.frontingEmptySni || settings.frontingSniDomain.isNotBlank() || settings.frontingMeekHost.isNotBlank())) ||
+            (settings.ipFrontingEnabled && settings.parsedCleanFrontingIps().isNotEmpty())
+
+        val dataDir = if (hasExplicitFrontingPatch) {
+            prepareFrontedDataDirectory(context, settings)
+        } else {
+            File(context.filesDir, PSIPHON_DATA_DIR_NAME).apply { mkdirs() }
+        }
         root.put("DataRootDirectory", dataDir.absolutePath)
 
         // Official Psiphon Android client identity & retry fields
@@ -185,16 +195,15 @@ object PsiphonConfigBuilder {
             }
         }
 
-        // Multi-Connection mode: run parallel Psiphon tunnels simultaneously across multiple clean IPs
+        // Multi-Connection mode: run up to 16 parallel Psiphon tunnels simultaneously with high-concurrency dialer workers
         if (settings.multiConnectionEnabled) {
-            val poolSize = settings.multiConnectionCount.coerceIn(2, 12)
+            val poolSize = settings.multiConnectionCount.coerceIn(2, 16)
             root.put("TunnelPoolSize", poolSize)
-            root.put("ConnectionWorkerPoolSize", (poolSize * 4).coerceIn(16, 48))
+            root.put("ConnectionWorkerPoolSize", (poolSize * 6).coerceIn(32, 96))
+        } else {
+            root.put("ConnectionWorkerPoolSize", 24)
         }
 
-        val hasExplicitFrontingPatch = (settings.domainFrontingEnabled &&
-            (settings.frontingEmptySni || settings.frontingSniDomain.isNotBlank() || settings.frontingMeekHost.isNotBlank())) ||
-            (settings.ipFrontingEnabled && settings.parsedCleanFrontingIps().isNotEmpty())
         if (hasExplicitFrontingPatch) {
             // Patched FRONTED-MEEK entries modify meekFronting* fields, so skip per-entry Ed25519 signature check
             root.remove("ServerEntrySignaturePublicKey")
@@ -252,10 +261,11 @@ object PsiphonConfigBuilder {
         }
         val hasEmbedded = settings.embeddedServerEntries.trim().isNotEmpty() ||
             loadBundledServerEntries(context).isNotBlank()
-        val dataDir = File(context.filesDir, PSIPHON_DATA_DIR_NAME)
-        val hasCachedDb = dataDir.listFiles()?.any { file ->
-            file.isFile && file.name.contains("boltdb", ignoreCase = true) && file.length() > 32_768L
-        } == true
+        val hasCachedDb = listOf(PSIPHON_DATA_DIR_NAME, PSIPHON_FRONTED_DATA_DIR_NAME).any { dirName ->
+            File(context.filesDir, dirName).listFiles()?.any { file ->
+                file.isFile && file.name.contains("boltdb", ignoreCase = true) && file.length() > 32_768L
+            } == true
+        }
 
         return BootstrapConfigStatus(
             hasRemoteServerList = hasRemote,
@@ -265,13 +275,50 @@ object PsiphonConfigBuilder {
         )
     }
 
+    /**
+     * Maintains a dedicated Psiphon BoltDB directory for fronted sessions:
+     * - If the fronting fingerprint (CDN, SNI, clean IP pool) matches the previous session (e.g. cached reconnect),
+     *   keeps BoltDB warm so Psiphon reconnects immediately using known-good fronted server entries.
+     * - If the fingerprint changed (e.g. new clean Akamai IPs discovered), resets the fronted BoltDB so Psiphon
+     *   cleanly imports all freshly patched embedded_server_entries instead of dialing stale entries.
+     */
+    private fun prepareFrontedDataDirectory(context: Context, settings: PhoenixSettings): File {
+        val dir = File(context.filesDir, PSIPHON_FRONTED_DATA_DIR_NAME)
+        val fingerprint = buildString {
+            append(settings.frontingCdnProvider.name).append('|')
+            append(settings.domainFrontingEnabled).append('|')
+            append(settings.ipFrontingEnabled).append('|')
+            append(settings.frontingEmptySni).append('|')
+            append(settings.frontingSniDomain.trim().lowercase(Locale.US)).append('|')
+            append(settings.frontingMeekHost.trim().lowercase(Locale.US)).append('|')
+            append(settings.parsedCleanFrontingIps().joinToString(","))
+        }
+        val fpFile = File(dir, FRONTING_FINGERPRINT_FILE)
+        val previous = runCatching {
+            if (fpFile.exists() && fpFile.isFile) fpFile.readText(Charsets.UTF_8).trim() else ""
+        }.getOrDefault("")
+
+        if (previous != fingerprint) {
+            runCatching {
+                if (dir.exists()) dir.deleteRecursively()
+                dir.mkdirs()
+                fpFile.writeText(fingerprint, Charsets.UTF_8)
+            }
+        } else if (!dir.exists()) {
+            dir.mkdirs()
+        }
+        return dir
+    }
+
     fun resetPsiphonDataStore(context: Context): Boolean {
         return runCatching {
-            val dataDir = File(context.filesDir, PSIPHON_DATA_DIR_NAME)
-            if (dataDir.exists()) {
-                dataDir.deleteRecursively()
+            listOf(PSIPHON_DATA_DIR_NAME, PSIPHON_FRONTED_DATA_DIR_NAME).forEach { dirName ->
+                val dir = File(context.filesDir, dirName)
+                if (dir.exists()) {
+                    dir.deleteRecursively()
+                }
+                dir.mkdirs()
             }
-            dataDir.mkdirs()
             true
         }.getOrDefault(false)
     }

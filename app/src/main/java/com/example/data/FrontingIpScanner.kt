@@ -103,9 +103,13 @@ object FrontingIpScanner {
         val scanned = AtomicInteger(0)
         val foundLock = Any()
         val foundList = mutableListOf<ScannedIpResult>()
-        val workerCount = config.concurrency.coerceIn(1, 256).coerceAtMost(total)
+        val lastEmitMs = java.util.concurrent.atomic.AtomicLong(0L)
+        val workerCount = config.concurrency.coerceIn(1, 512).coerceAtMost(total)
         val executor = Executors.newFixedThreadPool(workerCount) { runnable ->
-            Thread(runnable, "phoenix-ip-scan").apply { isDaemon = true }
+            Thread(runnable, "phoenix-ip-scan").apply {
+                isDaemon = true
+                priority = Thread.MIN_PRIORITY + 1
+            }
         }
         val scanDispatcher = executor.asCoroutineDispatcher()
         val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
@@ -133,6 +137,8 @@ object FrontingIpScanner {
                             sslFactory = sslFactory,
                         )
                         val done = scanned.incrementAndGet()
+                        val now = System.currentTimeMillis()
+                        val shouldEmit = probed != null || done == total || (now - lastEmitMs.get()) >= 80L
                         val snapshot = synchronized(foundLock) {
                             if (probed != null) {
                                 foundList.add(probed)
@@ -141,18 +147,21 @@ object FrontingIpScanner {
                                         .thenBy { it.latencyMs },
                                 )
                             }
-                            foundList.toList()
+                            if (shouldEmit) foundList.toList() else null
                         }
-                        send(
-                            IpScanProgress(
-                                isScanning = done < total,
-                                scannedCount = done,
-                                totalCount = total,
-                                cleanCount = snapshot.size,
-                                currentIp = ip,
-                                results = snapshot,
-                            ),
-                        )
+                        if (snapshot != null) {
+                            lastEmitMs.set(now)
+                            send(
+                                IpScanProgress(
+                                    isScanning = done < total,
+                                    scannedCount = done,
+                                    totalCount = total,
+                                    cleanCount = snapshot.size,
+                                    currentIp = ip,
+                                    results = snapshot,
+                                ),
+                            )
+                        }
                     }
                 }.awaitAll()
             }

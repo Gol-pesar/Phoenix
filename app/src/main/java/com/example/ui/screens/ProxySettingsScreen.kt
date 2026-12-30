@@ -112,6 +112,7 @@ fun ProxySettingsScreen(
     lanIp: String,
     upstreamTestState: UpstreamTestState,
     scanProgress: IpScanProgress,
+    onToggleGhostMode: (Boolean) -> Unit,
     onRefreshLanIp: () -> Unit,
     onSaveLanProxy: (enabled: Boolean, socksPort: Int, httpPort: Int) -> Unit,
     onSaveUpstreamProxy: (
@@ -297,6 +298,60 @@ fun ProxySettingsScreen(
                     }
 
                     SettingsCategory.NETWORK -> {
+                        // Ghost Mode Card (Default ON — keeps Psiphon core alive when VPN is turned off)
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = MaterialTheme.shapes.large,
+                            color = cs.surfaceContainer,
+                            border = BorderStroke(
+                                1.dp,
+                                if (settings.ghostModeEnabled) cs.secondary.copy(alpha = 0.55f) else cs.outline.copy(alpha = 0.4f),
+                            ),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(16.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(40.dp)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(if (settings.ghostModeEnabled) cs.secondary.copy(alpha = 0.18f) else cs.surfaceContainerHigh),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        imageVector = PhoenixIcons.Ghost,
+                                        contentDescription = strings.ghostModeTitle,
+                                        tint = if (settings.ghostModeEnabled) cs.secondary else cs.onSurfaceVariant,
+                                        modifier = Modifier.size(22.dp),
+                                    )
+                                }
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Text(
+                                        text = strings.ghostModeTitle,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = cs.onSurface,
+                                    )
+                                    Text(
+                                        text = strings.ghostModeSubtitle,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = cs.onSurfaceVariant,
+                                    )
+                                }
+                                Switch(
+                                    checked = settings.ghostModeEnabled,
+                                    onCheckedChange = onToggleGhostMode,
+                                    modifier = Modifier.testTag("ghost_mode_switch"),
+                                )
+                            }
+                        }
+
                         // LAN Proxy Card
                         Surface(
                             modifier = Modifier.fillMaxWidth(),

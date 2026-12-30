@@ -30,6 +30,7 @@ class SettingsRepository(private val context: Context) {
 
     private object Keys {
         val AUTO_MODE_ENABLED = booleanPreferencesKey("auto_mode_enabled")
+        val GHOST_MODE_ENABLED = booleanPreferencesKey("ghost_mode_enabled")
         val LAST_SUCCESSFUL_AUTO_STRATEGY_JSON = stringPreferencesKey("last_successful_auto_strategy_json")
         val LAST_CONNECTED_REGION = stringPreferencesKey("last_connected_region")
         val LANGUAGE_PREF = stringPreferencesKey("language_preference")
@@ -74,6 +75,7 @@ class SettingsRepository(private val context: Context) {
         val storedRegion = (prefs[Keys.LAST_CONNECTED_REGION] ?: cachedStrategy?.lastConnectedRegion ?: "").trim().uppercase()
         PhoenixSettings(
             autoModeEnabled = autoMode,
+            ghostModeEnabled = prefs[Keys.GHOST_MODE_ENABLED] ?: true,
             lastConnectedRegion = storedRegion,
             languagePreference = LanguagePreference.fromCode(prefs[Keys.LANGUAGE_PREF]),
             themeMode = ThemeMode.fromKey(prefs[Keys.THEME_MODE]),
@@ -107,7 +109,7 @@ class SettingsRepository(private val context: Context) {
             domainFrontingEnabled = if (autoMode) true else (prefs[Keys.DOMAIN_FRONTING_ENABLED] ?: false),
             ipFrontingEnabled = if (autoMode) true else (prefs[Keys.IP_FRONTING_ENABLED] ?: false),
             multiConnectionEnabled = if (autoMode) true else (prefs[Keys.MULTI_CONNECTION_ENABLED] ?: false),
-            multiConnectionCount = (prefs[Keys.MULTI_CONNECTION_COUNT] ?: cachedStrategy?.multiConnectionCount ?: 6).coerceIn(2, 12),
+            multiConnectionCount = (prefs[Keys.MULTI_CONNECTION_COUNT] ?: cachedStrategy?.multiConnectionCount ?: 8).coerceIn(2, 16),
             frontingCdnProvider = cdn,
             frontingSniDomain = prefs[Keys.FRONTING_SNI_DOMAIN] ?: cdn.defaultSni,
             frontingEmptySni = prefs[Keys.FRONTING_EMPTY_SNI] ?: false,
@@ -138,9 +140,15 @@ class SettingsRepository(private val context: Context) {
                 prefs[Keys.MULTI_CONNECTION_ENABLED] = true
                 prefs[Keys.FRONTING_CDN_PROVIDER] = FrontingCdnProvider.AKAMAI.name
                 if (deviceMaxTunnels != null) {
-                    prefs[Keys.MULTI_CONNECTION_COUNT] = deviceMaxTunnels.coerceIn(2, 12)
+                    prefs[Keys.MULTI_CONNECTION_COUNT] = deviceMaxTunnels.coerceIn(2, 16)
                 }
             }
+        }
+    }
+
+    suspend fun setGhostModeEnabled(enabled: Boolean) {
+        context.phoenixDataStore.edit { prefs ->
+            prefs[Keys.GHOST_MODE_ENABLED] = enabled
         }
     }
 
@@ -163,7 +171,7 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.DOMAIN_FRONTING_ENABLED] = strategy.domainFrontingEnabled
             prefs[Keys.IP_FRONTING_ENABLED] = strategy.ipFrontingEnabled
             prefs[Keys.MULTI_CONNECTION_ENABLED] = strategy.multiConnectionEnabled
-            prefs[Keys.MULTI_CONNECTION_COUNT] = strategy.multiConnectionCount.coerceIn(2, 12)
+            prefs[Keys.MULTI_CONNECTION_COUNT] = strategy.multiConnectionCount.coerceIn(2, 16)
             prefs[Keys.FRONTING_CDN_PROVIDER] = strategy.frontingCdnProvider.name
             prefs[Keys.FRONTING_SNI_DOMAIN] = strategy.frontingSniDomain
             prefs[Keys.FRONTING_EMPTY_SNI] = strategy.frontingEmptySni
@@ -299,7 +307,7 @@ class SettingsRepository(private val context: Context) {
     suspend fun updateMultiConnection(enabled: Boolean, count: Int) {
         context.phoenixDataStore.edit { prefs ->
             prefs[Keys.MULTI_CONNECTION_ENABLED] = enabled
-            prefs[Keys.MULTI_CONNECTION_COUNT] = count.coerceIn(2, 12)
+            prefs[Keys.MULTI_CONNECTION_COUNT] = count.coerceIn(2, 16)
         }
     }
 

@@ -42,11 +42,15 @@ object TunnelStateHolder {
             current.copy(
                 status = status,
                 connectedSinceMs = connectedSince,
-                lastError = error ?: if (status == TunnelStatus.CONNECTED || status == TunnelStatus.CONNECTING) null else current.lastError,
+                lastError = error ?: if (
+                    status == TunnelStatus.CONNECTED ||
+                    status == TunnelStatus.CONNECTING ||
+                    status == TunnelStatus.GHOST_STANDBY
+                ) null else current.lastError,
                 activeSocksPort = if (status == TunnelStatus.DISCONNECTED) 0 else current.activeSocksPort,
                 activeHttpPort = if (status == TunnelStatus.DISCONNECTED) 0 else current.activeHttpPort,
-                speedUpBps = if (status == TunnelStatus.DISCONNECTED) 0L else current.speedUpBps,
-                speedDownBps = if (status == TunnelStatus.DISCONNECTED) 0L else current.speedDownBps,
+                speedUpBps = if (status == TunnelStatus.DISCONNECTED || status == TunnelStatus.GHOST_STANDBY) 0L else current.speedUpBps,
+                speedDownBps = if (status == TunnelStatus.DISCONNECTED || status == TunnelStatus.GHOST_STANDBY) 0L else current.speedDownBps,
                 speedHistory = if (status == TunnelStatus.DISCONNECTED) List(24) { 0f } else current.speedHistory,
             )
         }

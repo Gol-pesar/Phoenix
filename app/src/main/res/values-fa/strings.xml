@@ -4,5 +4,7 @@
     <string name="vpn_notification_channel_desc">نمایش وضعیت اتصال تونل سایفون و آدرس‌های پراکسی</string>
     <string name="vpn_notification_connected">ققنوس متصل است</string>
     <string name="vpn_notification_connecting">در حال اتصال از طریق سایفون…</string>
+    <string name="vpn_notification_ghost">حالت روح ققنوس (سرور زنده است)</string>
     <string name="vpn_notification_disconnect_action">قطع اتصال</string>
+    <string name="vpn_notification_kill_action">خاموش کامل سرور</string>
 </resources>

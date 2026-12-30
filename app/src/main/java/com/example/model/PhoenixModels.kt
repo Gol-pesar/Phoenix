@@ -290,6 +290,7 @@ enum class TunnelStatus {
     DISCONNECTED,
     CONNECTING,
     CONNECTED,
+    GHOST_STANDBY,
     WAITING_FOR_NETWORK,
     STOPPING,
     ERROR,
@@ -317,6 +318,7 @@ data class InstalledAppInfo(
 
 data class PhoenixSettings(
     val autoModeEnabled: Boolean = true,
+    val ghostModeEnabled: Boolean = true,
     val lastConnectedRegion: String = "",
     val languagePreference: LanguagePreference = LanguagePreference.SYSTEM,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
@@ -404,7 +406,7 @@ data class CachedAutoStrategy(
         domainFrontingEnabled = domainFrontingEnabled,
         ipFrontingEnabled = ipFrontingEnabled,
         multiConnectionEnabled = multiConnectionEnabled,
-        multiConnectionCount = multiConnectionCount.coerceIn(2, 12),
+        multiConnectionCount = multiConnectionCount.coerceIn(2, 16),
         frontingCdnProvider = frontingCdnProvider,
         frontingSniDomain = frontingSniDomain,
         frontingEmptySni = frontingEmptySni,
@@ -442,7 +444,7 @@ data class CachedAutoStrategy(
             domainFrontingEnabled = s.domainFrontingEnabled,
             ipFrontingEnabled = s.ipFrontingEnabled,
             multiConnectionEnabled = s.multiConnectionEnabled,
-            multiConnectionCount = s.multiConnectionCount.coerceIn(2, 12),
+            multiConnectionCount = s.multiConnectionCount.coerceIn(2, 16),
             frontingCdnProvider = s.frontingCdnProvider,
             frontingSniDomain = s.frontingSniDomain,
             frontingEmptySni = s.frontingEmptySni,
@@ -464,7 +466,7 @@ data class CachedAutoStrategy(
                     domainFrontingEnabled = obj.optBoolean("domainFrontingEnabled", true),
                     ipFrontingEnabled = obj.optBoolean("ipFrontingEnabled", true),
                     multiConnectionEnabled = obj.optBoolean("multiConnectionEnabled", true),
-                    multiConnectionCount = obj.optInt("multiConnectionCount", 6).coerceIn(2, 12),
+                    multiConnectionCount = obj.optInt("multiConnectionCount", 8).coerceIn(2, 16),
                     frontingCdnProvider = cdn,
                     frontingSniDomain = obj.optString("frontingSniDomain", cdn.defaultSni),
                     frontingEmptySni = obj.optBoolean("frontingEmptySni", false),
@@ -478,6 +480,52 @@ data class CachedAutoStrategy(
             }.getOrNull()
         }
     }
+}
+
+sealed class ConnectionStage {
+    data object Idle : ConnectionStage()
+    data class CheckingCacheIps(val ipCount: Int) : ConnectionStage()
+    data class ConnectingCached(
+        val regionCode: String,
+        val ipCount: Int,
+        val tunnels: Int,
+        val timeoutSec: Int,
+    ) : ConnectionStage()
+    data object CacheFallbackToAuto : ConnectionStage()
+    data class ScanningAkamai(
+        val scanned: Int,
+        val total: Int,
+        val cleanFound: Int,
+        val threads: Int,
+    ) : ConnectionStage()
+    data class SelectingBestRoute(
+        val cleanFound: Int,
+        val tunnels: Int,
+        val bestLatencyMs: Long,
+    ) : ConnectionStage()
+    data class ConnectingRegion(
+        val regionCode: String,
+        val tunnels: Int,
+        val ipCount: Int,
+    ) : ConnectionStage()
+    data class SwitchingCountry(val failedRegion: String) : ConnectionStage()
+    data class Connected(
+        val regionCode: String,
+        val tunnels: Int,
+        val fromCache: Boolean,
+    ) : ConnectionStage()
+    data class GhostStandby(
+        val regionCode: String,
+        val tunnels: Int,
+    ) : ConnectionStage()
+    data object Disconnecting : ConnectionStage()
+}
+
+sealed class RealDelayState {
+    data object Idle : RealDelayState()
+    data object Testing : RealDelayState()
+    data class Success(val latencyMs: Long) : RealDelayState()
+    data class Failure(val reason: String) : RealDelayState()
 }
 
 data class TunnelTelemetry(

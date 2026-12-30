@@ -121,6 +121,8 @@ fun PhoenixApp(
     val upstreamTestState by viewModel.upstreamTestState.collectAsStateWithLifecycle()
     val scanProgress by viewModel.scanProgress.collectAsStateWithLifecycle()
     val bootstrapStatus by viewModel.bootstrapStatus.collectAsStateWithLifecycle()
+    val connectionStage by viewModel.connectionStage.collectAsStateWithLifecycle()
+    val realDelayState by viewModel.realDelayState.collectAsStateWithLifecycle()
 
     val resolvedLanguage = settings.language
     val strings = remember(resolvedLanguage) { AppStringsProvider.get(resolvedLanguage) }
@@ -140,11 +142,19 @@ fun PhoenixApp(
     val navBackStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = navBackStackEntry?.destination?.route ?: ROUTE_TUNNEL
 
+    var pendingGhostResume by remember { mutableStateOf(false) }
+
     val vpnPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult(),
     ) { result ->
+        val resumeGhost = pendingGhostResume
+        pendingGhostResume = false
         if (result.resultCode == Activity.RESULT_OK) {
-            viewModel.startVpnService()
+            if (resumeGhost) {
+                viewModel.resumeFromGhostMode()
+            } else {
+                viewModel.startVpnService()
+            }
         } else {
             coroutineScope.launch {
                 snackbarHostState.showSnackbar(strings.vpnPermissionDenied)
@@ -152,10 +162,13 @@ fun PhoenixApp(
         }
     }
 
-    val startVpnWithPermissionCheck: () -> Unit = {
+    val startVpnWithPermissionCheck: (Boolean) -> Unit = { resumeGhost ->
         val prepareIntent = VpnService.prepare(context)
         if (prepareIntent != null) {
+            pendingGhostResume = resumeGhost
             vpnPermissionLauncher.launch(prepareIntent)
+        } else if (resumeGhost) {
+            viewModel.resumeFromGhostMode()
         } else {
             viewModel.startVpnService()
         }
@@ -164,22 +177,29 @@ fun PhoenixApp(
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
     ) { _ ->
-        startVpnWithPermissionCheck()
+        startVpnWithPermissionCheck(false)
     }
 
     val handleToggleConnection: () -> Unit = {
-        val isActiveOrBusy = telemetry.status == TunnelStatus.CONNECTED ||
-            telemetry.status == TunnelStatus.CONNECTING ||
-            telemetry.status == TunnelStatus.WAITING_FOR_NETWORK
-        if (isActiveOrBusy) {
-            viewModel.stopVpnService()
-        } else {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-            ) {
-                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-            } else {
-                startVpnWithPermissionCheck()
+        when (telemetry.status) {
+            TunnelStatus.GHOST_STANDBY -> {
+                startVpnWithPermissionCheck(true)
+            }
+            TunnelStatus.CONNECTED -> {
+                // Enters Ghost Mode if enabled, or kills server if Ghost Mode is disabled
+                viewModel.stopVpnService()
+            }
+            TunnelStatus.CONNECTING, TunnelStatus.WAITING_FOR_NETWORK -> {
+                viewModel.killVpnServer()
+            }
+            else -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                ) {
+                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                } else {
+                    startVpnWithPermissionCheck(false)
+                }
             }
         }
     }
@@ -445,11 +465,15 @@ fun PhoenixApp(
                                 TunnelDashboardScreen(
                                     settings = settings,
                                     telemetry = telemetry,
+                                    connectionStage = connectionStage,
+                                    realDelayState = realDelayState,
                                     bootstrapStatus = bootstrapStatus,
                                     lanIp = lanIp,
                                     elapsedSeconds = elapsedSeconds,
                                     onToggleConnection = handleToggleConnection,
                                     onReconnect = { viewModel.reconnectVpnService() },
+                                    onKillServer = { viewModel.killVpnServer() },
+                                    onTestRealDelay = { viewModel.testRealDelay() },
                                     onToggleAutoMode = { enabled -> viewModel.setAutoModeEnabled(enabled) },
                                     onSelectRegion = { code -> viewModel.setEgressRegion(code) },
                                     onOpenSettingsTab = { navigateToTab(ROUTE_SETTINGS) },
@@ -464,6 +488,7 @@ fun PhoenixApp(
                                     lanIp = lanIp,
                                     upstreamTestState = upstreamTestState,
                                     scanProgress = scanProgress,
+                                    onToggleGhostMode = { enabled -> viewModel.setGhostModeEnabled(enabled) },
                                     onRefreshLanIp = { viewModel.refreshLanIp() },
                                     onSaveLanProxy = { enabled, socks, http ->
                                         viewModel.updateLanProxy(enabled, socks, http)

@@ -4,5 +4,7 @@
     <string name="vpn_notification_channel_desc">Показывает состояние подключения Psiphon и адреса прокси</string>
     <string name="vpn_notification_connected">Phoenix подключён</string>
     <string name="vpn_notification_connecting">Подключение через Psiphon…</string>
+    <string name="vpn_notification_ghost">Режим призрака (Ядро активно)</string>
     <string name="vpn_notification_disconnect_action">Отключить</string>
+    <string name="vpn_notification_kill_action">Убить сервер</string>
 </resources>

@@ -2,10 +2,13 @@ package com.example.data
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
+import java.net.Proxy
 import java.net.Socket
+import java.net.URL
 import java.util.Locale
 
 sealed class ProxyTestResult {
@@ -56,6 +59,66 @@ object NetworkUtils {
                 ProxyTestResult.Unreachable(e.message ?: e.javaClass.simpleName)
             }
         }
+
+    /**
+     * Measures true end-to-end round-trip latency ("Real Delay") through the live Psiphon tunnel's
+     * local HTTP or SOCKS5 proxy by fetching lightweight 204 endpoints. Works in both Connected
+     * and Ghost Standby modes because Psiphon's local proxy remains active in Ghost Mode.
+     */
+    suspend fun measureRealTunnelDelay(
+        httpPort: Int,
+        socksPort: Int,
+        timeoutMs: Int = 5_500,
+    ): ProxyTestResult = withContext(Dispatchers.IO) {
+        val proxies = buildList {
+            if (httpPort in 1..65535) {
+                add(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", httpPort)))
+            }
+            if (socksPort in 1..65535) {
+                add(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", socksPort)))
+            }
+        }
+        if (proxies.isEmpty()) {
+            return@withContext ProxyTestResult.Unreachable("Proxy port unavailable")
+        }
+
+        val endpoints = listOf(
+            "https://www.gstatic.com/generate_204",
+            "http://cp.cloudflare.com/generate_204",
+            "http://connectivitycheck.gstatic.com/generate_204",
+        )
+
+        var lastError = "Timeout"
+        for (proxy in proxies) {
+            for (endpoint in endpoints) {
+                var conn: HttpURLConnection? = null
+                try {
+                    val startNs = System.nanoTime()
+                    conn = (URL(endpoint).openConnection(proxy) as HttpURLConnection).apply {
+                        requestMethod = "GET"
+                        connectTimeout = timeoutMs
+                        readTimeout = timeoutMs
+                        useCaches = false
+                        instanceFollowRedirects = false
+                        setRequestProperty("Connection", "close")
+                        setRequestProperty("User-Agent", "Phoenix/1.0")
+                    }
+                    conn.connect()
+                    val code = conn.responseCode
+                    val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+                    if (code in 100..499) {
+                        return@withContext ProxyTestResult.Reachable(elapsedMs)
+                    }
+                    lastError = "HTTP $code"
+                } catch (e: Exception) {
+                    lastError = e.message ?: e.javaClass.simpleName
+                } finally {
+                    runCatching { conn?.disconnect() }
+                }
+            }
+        }
+        ProxyTestResult.Unreachable(lastError)
+    }
 
     fun formatBytes(bytes: Long): String {
         val value = bytes.coerceAtLeast(0L)

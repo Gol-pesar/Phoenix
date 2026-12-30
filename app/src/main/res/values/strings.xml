@@ -4,5 +4,7 @@
     <string name="vpn_notification_channel_desc">Shows active Psiphon tunnel connection status and proxy endpoints</string>
     <string name="vpn_notification_connected">Phoenix Connected</string>
     <string name="vpn_notification_connecting">Connecting via Psiphon…</string>
+    <string name="vpn_notification_ghost">Phoenix Ghost Mode (Core Alive)</string>
     <string name="vpn_notification_disconnect_action">Disconnect</string>
+    <string name="vpn_notification_kill_action">Kill Server</string>
 </resources>

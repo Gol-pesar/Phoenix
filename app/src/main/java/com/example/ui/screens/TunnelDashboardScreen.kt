@@ -36,13 +36,17 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -69,10 +73,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.NetworkUtils
 import com.example.i18n.LocalAppStrings
+import com.example.model.AppLanguage
+import com.example.model.ConnectionStage
 import com.example.model.EgressRegionItem
 import com.example.model.EgressRegions
 import com.example.model.PerAppMode
 import com.example.model.PhoenixSettings
+import com.example.model.RealDelayState
 import com.example.model.TunnelStatus
 import com.example.model.TunnelTelemetry
 import com.example.ui.theme.MonoFontFamily
@@ -84,11 +91,15 @@ import com.example.vpn.BootstrapConfigStatus
 fun TunnelDashboardScreen(
     settings: PhoenixSettings,
     telemetry: TunnelTelemetry,
+    connectionStage: ConnectionStage,
+    realDelayState: RealDelayState,
     bootstrapStatus: BootstrapConfigStatus,
     lanIp: String,
     elapsedSeconds: Long,
     onToggleConnection: () -> Unit,
     onReconnect: () -> Unit,
+    onKillServer: () -> Unit,
+    onTestRealDelay: () -> Unit,
     onToggleAutoMode: (Boolean) -> Unit,
     onSelectRegion: (String) -> Unit,
     onOpenSettingsTab: () -> Unit,
@@ -103,6 +114,7 @@ fun TunnelDashboardScreen(
     val activeAccent by animateColorAsState(
         targetValue = when (telemetry.status) {
             TunnelStatus.CONNECTED -> cs.tertiary
+            TunnelStatus.GHOST_STANDBY -> cs.secondary
             TunnelStatus.CONNECTING, TunnelStatus.WAITING_FOR_NETWORK, TunnelStatus.STOPPING -> cs.secondary
             TunnelStatus.ERROR -> cs.error
             TunnelStatus.DISCONNECTED -> cs.primary
@@ -115,14 +127,25 @@ fun TunnelDashboardScreen(
         TunnelStatus.DISCONNECTED -> strings.statusDisconnected
         TunnelStatus.CONNECTING -> strings.statusConnecting
         TunnelStatus.CONNECTED -> strings.statusConnected
+        TunnelStatus.GHOST_STANDBY -> strings.statusGhostStandby
         TunnelStatus.WAITING_FOR_NETWORK -> strings.statusWaitingNetwork
         TunnelStatus.STOPPING -> strings.statusStopping
         TunnelStatus.ERROR -> strings.statusError
     }
 
-    val isActiveOrBusy = telemetry.status == TunnelStatus.CONNECTED ||
+    val isCoreAlive = telemetry.status == TunnelStatus.CONNECTED ||
+        telemetry.status == TunnelStatus.GHOST_STANDBY
+
+    val isActiveOrBusy = isCoreAlive ||
         telemetry.status == TunnelStatus.CONNECTING ||
         telemetry.status == TunnelStatus.WAITING_FOR_NETWORK
+
+    val orbActionHint = when (telemetry.status) {
+        TunnelStatus.CONNECTED -> if (settings.ghostModeEnabled) strings.tapToPauseGhost else strings.tapToDisconnect
+        TunnelStatus.GHOST_STANDBY -> strings.tapToResumeGhost
+        TunnelStatus.CONNECTING, TunnelStatus.WAITING_FOR_NETWORK -> strings.tapToDisconnect
+        else -> strings.tapToConnect
+    }
 
     val selectedRegionItem = remember(settings.egressRegion) {
         EgressRegions.findByCode(settings.egressRegion)
@@ -277,28 +300,85 @@ fun TunnelDashboardScreen(
                 status = telemetry.status,
                 accentColor = activeAccent,
                 secondaryGlow = cs.secondary,
-                actionHint = if (isActiveOrBusy) strings.tapToDisconnect else strings.tapToConnect,
+                actionHint = orbActionHint,
                 connectedRegionCode = telemetry.connectedRegion,
                 onClick = onToggleConnection,
             )
 
-            // Quick Reconnect Pill while active
+            // Live step-by-step connection stage indicator right below the Connect button
+            AnimatedVisibility(visible = connectionStage !is ConnectionStage.Idle) {
+                ConnectionStageBanner(
+                    stage = connectionStage,
+                    language = settings.language,
+                    accentColor = activeAccent,
+                )
+            }
+
+            // Active Tunnel Controls: Kill Server + Reconnect (visible whenever server is running or in Ghost Standby)
             AnimatedVisibility(visible = isActiveOrBusy) {
-                FilledTonalButton(
-                    onClick = onReconnect,
-                    modifier = Modifier.testTag("reconnect_button"),
-                    shape = RoundedCornerShape(50),
-                    contentPadding = PaddingValues(horizontal = 22.dp, vertical = 11.dp),
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Refresh,
-                        contentDescription = strings.reconnect,
-                        modifier = Modifier.size(18.dp),
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Text(text = strings.reconnect, style = MaterialTheme.typography.labelLarge)
+                    FilledTonalButton(
+                        onClick = onReconnect,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("reconnect_button"),
+                        shape = RoundedCornerShape(50),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = strings.reconnect,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = strings.reconnect,
+                            style = MaterialTheme.typography.labelLarge,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = onKillServer,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("kill_server_button"),
+                        shape = RoundedCornerShape(50),
+                        border = BorderStroke(1.2.dp, cs.error.copy(alpha = 0.7f)),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = cs.errorContainer.copy(alpha = 0.35f),
+                            contentColor = cs.error,
+                        ),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+                    ) {
+                        Icon(
+                            imageVector = PhoenixIcons.PowerOff,
+                            contentDescription = strings.killServerBtn,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = strings.killServerBtn,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
+
+            // Real Delay Interactive Card right on the main screen
+            RealDelayDashboardCard(
+                realDelayState = realDelayState,
+                isCoreAlive = isCoreAlive,
+                onTestRealDelay = onTestRealDelay,
+            )
 
             // Error banner
             AnimatedVisibility(visible = !telemetry.lastError.isNullOrBlank()) {
@@ -866,6 +946,7 @@ private fun PhoenixConnectOrb(
     val cs = MaterialTheme.colorScheme
     val isConnecting = status == TunnelStatus.CONNECTING || status == TunnelStatus.WAITING_FOR_NETWORK || status == TunnelStatus.STOPPING
     val isConnected = status == TunnelStatus.CONNECTED
+    val isGhost = status == TunnelStatus.GHOST_STANDBY
 
     val infiniteTransition = rememberInfiniteTransition(label = "orb_anim")
     val sweepAngle by infiniteTransition.animateFloat(
@@ -903,12 +984,12 @@ private fun PhoenixConnectOrb(
                 drawCircle(
                     brush = Brush.radialGradient(
                         colors = listOf(
-                            accentColor.copy(alpha = if (isConnected || isConnecting) 0.30f else 0.16f),
-                            secondaryGlow.copy(alpha = if (isConnected) 0.10f else 0.05f),
+                            accentColor.copy(alpha = if (isConnected || isConnecting || isGhost) 0.30f else 0.16f),
+                            secondaryGlow.copy(alpha = if (isConnected || isGhost) 0.12f else 0.05f),
                             Color.Transparent,
                         ),
                         center = center,
-                        radius = maxR * (if (isConnected || isConnecting) pulseRadius else 0.92f),
+                        radius = maxR * (if (isConnected || isConnecting || isGhost) pulseRadius else 0.92f),
                     ),
                     radius = maxR,
                     center = center,
@@ -931,7 +1012,7 @@ private fun PhoenixConnectOrb(
                 )
 
                 // Active animated gradient sweep arc
-                if (isConnecting || isConnected) {
+                if (isConnecting || isConnected || isGhost) {
                     val ringRadius = maxR * 0.85f
                     val arcTopLeft = Offset(center.x - ringRadius, center.y - ringRadius)
                     val arcSize = Size(ringRadius * 2f, ringRadius * 2f)
@@ -941,7 +1022,11 @@ private fun PhoenixConnectOrb(
                             center = center,
                         ),
                         startAngle = sweepAngle,
-                        sweepAngle = if (isConnecting) 125f else 360f,
+                        sweepAngle = when {
+                            isConnecting -> 125f
+                            isGhost -> 210f
+                            else -> 360f
+                        },
                         useCenter = false,
                         topLeft = arcTopLeft,
                         size = arcSize,
@@ -977,7 +1062,7 @@ private fun PhoenixConnectOrb(
                         .background(
                             Brush.radialGradient(
                                 colors = listOf(
-                                    accentColor.copy(alpha = if (isConnected) 0.26f else 0.13f),
+                                    accentColor.copy(alpha = if (isConnected || isGhost) 0.26f else 0.13f),
                                     Color.Transparent,
                                 ),
                             ),
@@ -989,12 +1074,12 @@ private fun PhoenixConnectOrb(
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         Icon(
-                            imageVector = PhoenixIcons.PowerSettingsNew,
+                            imageVector = if (isGhost) PhoenixIcons.Ghost else PhoenixIcons.PowerSettingsNew,
                             contentDescription = actionHint,
                             tint = accentColor,
                             modifier = Modifier.size(54.dp),
                         )
-                        if (isConnected && connectedRegionCode.isNotBlank()) {
+                        if ((isConnected || isGhost) && connectedRegionCode.isNotBlank()) {
                             Text(
                                 text = "${EgressRegions.flagForCode(connectedRegionCode)} ${connectedRegionCode.uppercase()}",
                                 fontFamily = MonoFontFamily,
@@ -1013,6 +1098,307 @@ private fun PhoenixConnectOrb(
             style = MaterialTheme.typography.bodyMedium,
             color = cs.onSurfaceVariant,
         )
+    }
+}
+
+@Composable
+private fun ConnectionStageBanner(
+    stage: ConnectionStage,
+    language: AppLanguage,
+    accentColor: Color,
+    modifier: Modifier = Modifier,
+) {
+    val strings = LocalAppStrings.current
+    val cs = MaterialTheme.colorScheme
+
+    fun formatRegionLabel(code: String): String {
+        val clean = code.trim().uppercase()
+        if (clean.isBlank()) return strings.stageAnyCountry
+        val item = EgressRegions.findByCode(clean)
+        return "${item.flag} ${item.displayName(language)}"
+    }
+
+    val stageMessage = when (stage) {
+        is ConnectionStage.Idle -> ""
+        is ConnectionStage.CheckingCacheIps -> String.format(strings.stageCheckingCache, stage.ipCount)
+        is ConnectionStage.ConnectingCached -> String.format(
+            strings.stageConnectingCached,
+            formatRegionLabel(stage.regionCode),
+            stage.tunnels,
+            stage.ipCount,
+        )
+        is ConnectionStage.CacheFallbackToAuto -> strings.stageCacheFallback
+        is ConnectionStage.ScanningAkamai -> String.format(
+            strings.stageScanningAkamai,
+            stage.threads,
+            stage.scanned,
+            stage.total,
+            stage.cleanFound,
+        )
+        is ConnectionStage.SelectingBestRoute -> String.format(
+            strings.stageSelectingRoute,
+            stage.cleanFound,
+            stage.tunnels,
+            stage.bestLatencyMs,
+        )
+        is ConnectionStage.ConnectingRegion -> String.format(
+            strings.stageConnectingRegion,
+            formatRegionLabel(stage.regionCode),
+            stage.tunnels,
+            stage.ipCount,
+        )
+        is ConnectionStage.SwitchingCountry -> String.format(
+            strings.stageSwitchingCountry,
+            formatRegionLabel(stage.failedRegion),
+        )
+        is ConnectionStage.Connected -> String.format(
+            strings.stageConnectedSummary,
+            formatRegionLabel(stage.regionCode),
+            stage.tunnels,
+            if (stage.fromCache) strings.stageSourceCache else strings.stageSourceAuto,
+        )
+        is ConnectionStage.GhostStandby -> String.format(
+            strings.stageGhostStandby,
+            formatRegionLabel(stage.regionCode),
+            stage.tunnels,
+        )
+        is ConnectionStage.Disconnecting -> strings.stageDisconnecting
+    }
+
+    val currentStepIndex = when (stage) {
+        is ConnectionStage.CheckingCacheIps -> 1
+        is ConnectionStage.ConnectingCached -> 2
+        is ConnectionStage.CacheFallbackToAuto, is ConnectionStage.ScanningAkamai -> 3
+        is ConnectionStage.SelectingBestRoute -> 4
+        is ConnectionStage.ConnectingRegion, is ConnectionStage.SwitchingCountry -> 5
+        is ConnectionStage.Connected, is ConnectionStage.GhostStandby -> 5
+        else -> 0
+    }
+
+    val isDone = stage is ConnectionStage.Connected
+    val isGhost = stage is ConnectionStage.GhostStandby
+    val bannerTint = when {
+        isDone -> cs.tertiary
+        isGhost -> cs.secondary
+        else -> accentColor
+    }
+
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("connection_stage_banner"),
+        shape = MaterialTheme.shapes.medium,
+        color = bannerTint.copy(alpha = 0.11f),
+        border = BorderStroke(1.dp, bannerTint.copy(alpha = 0.36f)),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 11.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                when {
+                    isDone -> {
+                        Icon(
+                            imageVector = Icons.Rounded.CheckCircle,
+                            contentDescription = null,
+                            tint = cs.tertiary,
+                            modifier = Modifier.size(19.dp),
+                        )
+                    }
+                    isGhost -> {
+                        Icon(
+                            imageVector = PhoenixIcons.Ghost,
+                            contentDescription = null,
+                            tint = cs.secondary,
+                            modifier = Modifier.size(19.dp),
+                        )
+                    }
+                    else -> {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(17.dp),
+                            strokeWidth = 2.2.dp,
+                            color = bannerTint,
+                        )
+                    }
+                }
+                Text(
+                    text = stageMessage,
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = cs.onSurface,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+
+            if (stage is ConnectionStage.ScanningAkamai && stage.total > 0) {
+                val fraction = (stage.scanned.toFloat() / stage.total.toFloat()).coerceIn(0f, 1f)
+                LinearProgressIndicator(
+                    progress = { fraction },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(5.dp)
+                        .clip(RoundedCornerShape(50)),
+                    color = bannerTint,
+                    trackColor = bannerTint.copy(alpha = 0.18f),
+                )
+            } else if (currentStepIndex in 1..5 && !isDone && !isGhost) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    for (step in 1..5) {
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(3.5.dp)
+                                .clip(RoundedCornerShape(50))
+                                .background(
+                                    if (step <= currentStepIndex) bannerTint else bannerTint.copy(alpha = 0.18f),
+                                ),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RealDelayDashboardCard(
+    realDelayState: RealDelayState,
+    isCoreAlive: Boolean,
+    onTestRealDelay: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val strings = LocalAppStrings.current
+    val cs = MaterialTheme.colorScheme
+
+    val badgeColor = when (realDelayState) {
+        is RealDelayState.Success -> when {
+            realDelayState.latencyMs <= 450L -> cs.tertiary
+            realDelayState.latencyMs <= 950L -> cs.secondary
+            else -> cs.error
+        }
+        is RealDelayState.Failure -> cs.error
+        is RealDelayState.Testing -> cs.secondary
+        is RealDelayState.Idle -> if (isCoreAlive) cs.primary else cs.onSurfaceVariant
+    }
+
+    val subtitleText = when (realDelayState) {
+        is RealDelayState.Testing -> strings.realDelayTesting
+        is RealDelayState.Success -> strings.realDelayTapHint
+        is RealDelayState.Failure -> if (isCoreAlive) strings.realDelayFailed else strings.realDelayNeedConnect
+        is RealDelayState.Idle -> if (isCoreAlive) strings.realDelayTapHint else strings.realDelayNeedConnect
+    }
+
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("real_delay_card")
+            .clip(MaterialTheme.shapes.large)
+            .clickable(enabled = realDelayState !is RealDelayState.Testing) { onTestRealDelay() },
+        shape = MaterialTheme.shapes.large,
+        color = cs.surfaceContainer,
+        border = BorderStroke(
+            1.dp,
+            if (isCoreAlive) badgeColor.copy(alpha = 0.45f) else cs.outline.copy(alpha = 0.35f),
+        ),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(42.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(badgeColor.copy(alpha = if (isCoreAlive) 0.16f else 0.08f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = PhoenixIcons.NetworkCheck,
+                    contentDescription = strings.realDelayTitle,
+                    tint = badgeColor,
+                    modifier = Modifier.size(22.dp),
+                )
+            }
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = strings.realDelayTitle,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = cs.onSurface,
+                )
+                Text(
+                    text = subtitleText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = cs.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = badgeColor.copy(alpha = 0.15f),
+                border = BorderStroke(1.dp, badgeColor.copy(alpha = 0.35f)),
+            ) {
+                Box(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    when (realDelayState) {
+                        is RealDelayState.Testing -> {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = badgeColor,
+                            )
+                        }
+                        is RealDelayState.Success -> {
+                            Text(
+                                text = "${realDelayState.latencyMs} ms",
+                                fontFamily = MonoFontFamily,
+                                fontWeight = FontWeight.ExtraBold,
+                                fontSize = 13.sp,
+                                color = badgeColor,
+                            )
+                        }
+                        is RealDelayState.Failure -> {
+                            Text(
+                                text = "ERR",
+                                fontFamily = MonoFontFamily,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp,
+                                color = cs.error,
+                            )
+                        }
+                        is RealDelayState.Idle -> {
+                            Text(
+                                text = if (isCoreAlive) "TEST" else "-- ms",
+                                fontFamily = MonoFontFamily,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp,
+                                color = badgeColor,
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
