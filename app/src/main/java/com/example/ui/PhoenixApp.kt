@@ -475,6 +475,7 @@ fun PhoenixApp(
                                     onKillServer = { viewModel.killVpnServer() },
                                     onTestRealDelay = { viewModel.testRealDelay() },
                                     onToggleAutoMode = { enabled -> viewModel.setAutoModeEnabled(enabled) },
+                                    onTogglePsiphonInPsiphon = { enabled -> viewModel.setPsiphonInPsiphonEnabled(enabled) },
                                     onSelectRegion = { code -> viewModel.setEgressRegion(code) },
                                     onOpenSettingsTab = { navigateToTab(ROUTE_SETTINGS) },
                                     onOpenAppsTab = { navigateToTab(ROUTE_APPS) },

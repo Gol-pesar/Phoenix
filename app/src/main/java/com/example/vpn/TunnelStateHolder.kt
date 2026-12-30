@@ -71,6 +71,7 @@ object TunnelStateHolder {
 
     fun updateRegions(
         connectedRegion: String? = null,
+        hop1Region: String? = null,
         clientRegion: String? = null,
         clientAddress: String? = null,
         availableRegions: List<String>? = null,
@@ -78,11 +79,16 @@ object TunnelStateHolder {
         _telemetry.update { current ->
             current.copy(
                 connectedRegion = connectedRegion ?: current.connectedRegion,
+                hop1Region = hop1Region ?: current.hop1Region,
                 clientRegion = clientRegion ?: current.clientRegion,
                 clientAddress = clientAddress ?: current.clientAddress,
                 availableRegions = availableRegions ?: current.availableRegions,
             )
         }
+    }
+
+    fun updateHop2Connecting(connecting: Boolean) {
+        _telemetry.update { it.copy(hop2Connecting = connecting) }
     }
 
     fun updateBytesTransferred(sentDelta: Long, receivedDelta: Long) {
@@ -119,6 +125,8 @@ object TunnelStateHolder {
                 speedUpBps = 0L,
                 speedDownBps = 0L,
                 connectedRegion = "",
+                hop1Region = "",
+                hop2Connecting = false,
                 clientAddress = "",
                 speedHistory = List(24) { 0f },
             )

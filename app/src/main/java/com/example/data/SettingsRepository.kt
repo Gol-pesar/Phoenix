@@ -30,6 +30,7 @@ class SettingsRepository(private val context: Context) {
 
     private object Keys {
         val AUTO_MODE_ENABLED = booleanPreferencesKey("auto_mode_enabled")
+        val PSIPHON_IN_PSIPHON_ENABLED = booleanPreferencesKey("psiphon_in_psiphon_enabled")
         val GHOST_MODE_ENABLED = booleanPreferencesKey("ghost_mode_enabled")
         val LAST_SUCCESSFUL_AUTO_STRATEGY_JSON = stringPreferencesKey("last_successful_auto_strategy_json")
         val LAST_CONNECTED_REGION = stringPreferencesKey("last_connected_region")
@@ -75,6 +76,7 @@ class SettingsRepository(private val context: Context) {
         val storedRegion = (prefs[Keys.LAST_CONNECTED_REGION] ?: cachedStrategy?.lastConnectedRegion ?: "").trim().uppercase()
         PhoenixSettings(
             autoModeEnabled = autoMode,
+            psiphonInPsiphonEnabled = prefs[Keys.PSIPHON_IN_PSIPHON_ENABLED] ?: false,
             ghostModeEnabled = prefs[Keys.GHOST_MODE_ENABLED] ?: true,
             lastConnectedRegion = storedRegion,
             languagePreference = LanguagePreference.fromCode(prefs[Keys.LANGUAGE_PREF]),
@@ -149,6 +151,12 @@ class SettingsRepository(private val context: Context) {
     suspend fun setGhostModeEnabled(enabled: Boolean) {
         context.phoenixDataStore.edit { prefs ->
             prefs[Keys.GHOST_MODE_ENABLED] = enabled
+        }
+    }
+
+    suspend fun setPsiphonInPsiphonEnabled(enabled: Boolean) {
+        context.phoenixDataStore.edit { prefs ->
+            prefs[Keys.PSIPHON_IN_PSIPHON_ENABLED] = enabled
         }
     }
 

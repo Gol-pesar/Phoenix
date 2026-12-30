@@ -101,6 +101,7 @@ fun TunnelDashboardScreen(
     onKillServer: () -> Unit,
     onTestRealDelay: () -> Unit,
     onToggleAutoMode: (Boolean) -> Unit,
+    onTogglePsiphonInPsiphon: (Boolean) -> Unit,
     onSelectRegion: (String) -> Unit,
     onOpenSettingsTab: () -> Unit,
     onOpenAppsTab: () -> Unit,
@@ -239,6 +240,34 @@ fun TunnelDashboardScreen(
                         }
                     }
 
+                    if (settings.psiphonInPsiphonEnabled) {
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = cs.tertiaryContainer.copy(alpha = 0.78f),
+                            border = BorderStroke(1.dp, cs.tertiary.copy(alpha = 0.5f)),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Icon(
+                                    imageVector = PhoenixIcons.DoubleHop,
+                                    contentDescription = strings.psiphonInPsiphonTitle,
+                                    tint = cs.tertiary,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                                Text(
+                                    text = strings.psiphonInPsiphonBadge,
+                                    fontFamily = MonoFontFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 11.sp,
+                                    color = cs.onTertiaryContainer,
+                                )
+                            }
+                        }
+                    }
+
                     if (settings.multiConnectionEnabled) {
                         Surface(
                             shape = RoundedCornerShape(50),
@@ -302,6 +331,7 @@ fun TunnelDashboardScreen(
                 secondaryGlow = cs.secondary,
                 actionHint = orbActionHint,
                 connectedRegionCode = telemetry.connectedRegion,
+                hop1RegionCode = telemetry.hop1Region,
                 onClick = onToggleConnection,
             )
 
@@ -311,6 +341,7 @@ fun TunnelDashboardScreen(
                     stage = connectionStage,
                     language = settings.language,
                     accentColor = activeAccent,
+                    isDoubleHopEnabled = settings.psiphonInPsiphonEnabled,
                 )
             }
 
@@ -523,6 +554,104 @@ fun TunnelDashboardScreen(
                         checked = settings.autoModeEnabled,
                         onCheckedChange = onToggleAutoMode,
                         modifier = Modifier.testTag("auto_mode_switch"),
+                    )
+                }
+            }
+
+            // Psiphon in Psiphon (Double-Hop Sanctions Bypass) Card — right beneath Auto Mode
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("psiphon_in_psiphon_card")
+                    .clip(MaterialTheme.shapes.large)
+                    .clickable { onTogglePsiphonInPsiphon(!settings.psiphonInPsiphonEnabled) },
+                shape = MaterialTheme.shapes.large,
+                color = if (settings.psiphonInPsiphonEnabled) cs.tertiaryContainer.copy(alpha = 0.45f) else cs.surfaceContainer,
+                border = BorderStroke(
+                    1.dp,
+                    if (settings.psiphonInPsiphonEnabled) cs.tertiary.copy(alpha = 0.6f) else cs.outline.copy(alpha = 0.4f),
+                ),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 13.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(RoundedCornerShape(13.dp))
+                            .background(
+                                if (settings.psiphonInPsiphonEnabled) {
+                                    Brush.linearGradient(
+                                        colors = listOf(
+                                            cs.tertiary.copy(alpha = 0.28f),
+                                            cs.primary.copy(alpha = 0.22f),
+                                        ),
+                                    )
+                                } else {
+                                    Brush.linearGradient(
+                                        colors = listOf(cs.surfaceContainerHigh, cs.surfaceContainerHigh),
+                                    )
+                                },
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = PhoenixIcons.DoubleHop,
+                            contentDescription = strings.psiphonInPsiphonTitle,
+                            tint = if (settings.psiphonInPsiphonEnabled) cs.tertiary else cs.onSurfaceVariant,
+                            modifier = Modifier.size(23.dp),
+                        )
+                    }
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = strings.psiphonInPsiphonTitle,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = cs.onSurface,
+                            )
+                            if (settings.psiphonInPsiphonEnabled) {
+                                Surface(
+                                    shape = RoundedCornerShape(50),
+                                    color = cs.tertiary.copy(alpha = 0.18f),
+                                ) {
+                                    Text(
+                                        text = strings.psiphonInPsiphonBadge,
+                                        fontFamily = MonoFontFamily,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 10.sp,
+                                        color = cs.tertiary,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                                    )
+                                }
+                            }
+                        }
+                        Text(
+                            text = if (settings.psiphonInPsiphonEnabled) {
+                                strings.psiphonInPsiphonSubtitleOn
+                            } else {
+                                strings.psiphonInPsiphonSubtitleOff
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = cs.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Switch(
+                        checked = settings.psiphonInPsiphonEnabled,
+                        onCheckedChange = onTogglePsiphonInPsiphon,
+                        modifier = Modifier.testTag("psiphon_in_psiphon_switch"),
                     )
                 }
             }
@@ -941,6 +1070,7 @@ private fun PhoenixConnectOrb(
     secondaryGlow: Color,
     actionHint: String,
     connectedRegionCode: String,
+    hop1RegionCode: String = "",
     onClick: () -> Unit,
 ) {
     val cs = MaterialTheme.colorScheme
@@ -1080,10 +1210,15 @@ private fun PhoenixConnectOrb(
                             modifier = Modifier.size(54.dp),
                         )
                         if ((isConnected || isGhost) && connectedRegionCode.isNotBlank()) {
+                            val badgeText = if (hop1RegionCode.isNotBlank()) {
+                                "${EgressRegions.flagForCode(hop1RegionCode)}→${EgressRegions.flagForCode(connectedRegionCode)} ${connectedRegionCode.uppercase()}"
+                            } else {
+                                "${EgressRegions.flagForCode(connectedRegionCode)} ${connectedRegionCode.uppercase()}"
+                            }
                             Text(
-                                text = "${EgressRegions.flagForCode(connectedRegionCode)} ${connectedRegionCode.uppercase()}",
+                                text = badgeText,
                                 fontFamily = MonoFontFamily,
-                                fontSize = 12.sp,
+                                fontSize = if (hop1RegionCode.isNotBlank()) 11.sp else 12.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = accentColor,
                             )
@@ -1106,6 +1241,7 @@ private fun ConnectionStageBanner(
     stage: ConnectionStage,
     language: AppLanguage,
     accentColor: Color,
+    isDoubleHopEnabled: Boolean,
     modifier: Modifier = Modifier,
 ) {
     val strings = LocalAppStrings.current
@@ -1116,6 +1252,14 @@ private fun ConnectionStageBanner(
         if (clean.isBlank()) return strings.stageAnyCountry
         val item = EgressRegions.findByCode(clean)
         return "${item.flag} ${item.displayName(language)}"
+    }
+
+    fun formatChainLabel(hop1: String, hop2: String): String {
+        return if (hop1.isNotBlank()) {
+            "${formatRegionLabel(hop1)} → ${formatRegionLabel(hop2)}"
+        } else {
+            formatRegionLabel(hop2)
+        }
     }
 
     val stageMessage = when (stage) {
@@ -1153,23 +1297,30 @@ private fun ConnectionStageBanner(
             stage.tunnels,
             stage.ipCount,
         )
+        is ConnectionStage.ConnectingHop2 -> String.format(
+            strings.stageConnectingHop2,
+            formatRegionLabel(stage.targetRegion),
+            formatRegionLabel(stage.hop1Region),
+        )
         is ConnectionStage.SwitchingCountry -> String.format(
             strings.stageSwitchingCountry,
             formatRegionLabel(stage.failedRegion),
         )
         is ConnectionStage.Connected -> String.format(
             strings.stageConnectedSummary,
-            formatRegionLabel(stage.regionCode),
+            formatChainLabel(stage.hop1Region, stage.regionCode),
             stage.tunnels,
             if (stage.fromCache) strings.stageSourceCache else strings.stageSourceAuto,
         )
         is ConnectionStage.GhostStandby -> String.format(
             strings.stageGhostStandby,
-            formatRegionLabel(stage.regionCode),
+            formatChainLabel(stage.hop1Region, stage.regionCode),
             stage.tunnels,
         )
         is ConnectionStage.Disconnecting -> strings.stageDisconnecting
     }
+
+    val totalSteps = if (isDoubleHopEnabled || stage is ConnectionStage.ConnectingHop2) 6 else 5
 
     val currentStepIndex = when (stage) {
         is ConnectionStage.CheckingCacheIps -> 1
@@ -1177,7 +1328,8 @@ private fun ConnectionStageBanner(
         is ConnectionStage.CacheFallbackToAuto, is ConnectionStage.ScanningAkamai -> 3
         is ConnectionStage.SelectingBestRoute -> 4
         is ConnectionStage.ConnectingRegion, is ConnectionStage.SwitchingCountry -> 5
-        is ConnectionStage.Connected, is ConnectionStage.GhostStandby -> 5
+        is ConnectionStage.ConnectingHop2 -> 6
+        is ConnectionStage.Connected, is ConnectionStage.GhostStandby -> totalSteps
         else -> 0
     }
 
@@ -1255,12 +1407,12 @@ private fun ConnectionStageBanner(
                     color = bannerTint,
                     trackColor = bannerTint.copy(alpha = 0.18f),
                 )
-            } else if (currentStepIndex in 1..5 && !isDone && !isGhost) {
+            } else if (currentStepIndex in 1..totalSteps && !isDone && !isGhost) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    for (step in 1..5) {
+                    for (step in 1..totalSteps) {
                         Box(
                             modifier = Modifier
                                 .weight(1f)

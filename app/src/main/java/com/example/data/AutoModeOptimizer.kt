@@ -56,12 +56,12 @@ data class DeviceCapabilityProfile(
  */
 object AutoModeOptimizer {
 
-    private const val FALLBACK_PER_CDN_CANDIDATES = 48
-    private const val PROBE_TIMEOUT_MS = 1_100
-    private const val AKAMAI_SWEEP_BUDGET_MS = 1_850L
-    private const val AKAMAI_EARLY_EXIT_MIN_MS = 650L
-    private const val FALLBACK_SWEEP_BUDGET_MS = 1_800L
-    private const val CACHE_VERIFY_TIMEOUT_MS = 750
+    private const val FALLBACK_PER_CDN_CANDIDATES = 64
+    private const val PROBE_TIMEOUT_MS = 850
+    private const val AKAMAI_SWEEP_BUDGET_MS = 1_350L
+    private const val AKAMAI_EARLY_EXIT_MIN_MS = 450L
+    private const val FALLBACK_SWEEP_BUDGET_MS = 1_350L
+    private const val CACHE_VERIFY_TIMEOUT_MS = 600
 
     private data class DirectProbeResult(
         val reachable: Boolean,
@@ -97,7 +97,7 @@ object AutoModeOptimizer {
             }
         }.getOrNull() ?: 4_096
         // Reserve 384 FDs for ART, Binder, Compose, DataStore, and active Psiphon tunnels
-        return (softLimit - 384).coerceIn(320, 1_280)
+        return (softLimit - 384).coerceIn(512, 2_048)
     }
 
     fun detectDeviceProfile(context: Context): DeviceCapabilityProfile {
@@ -112,7 +112,7 @@ object AutoModeOptimizer {
 
         return when {
             cpuCores >= 8 && totalRamMb >= 5_500L -> {
-                val threads = 1_024.coerceAtMost(fdCeiling)
+                val threads = 2_048.coerceAtMost(fdCeiling)
                 DeviceCapabilityProfile(
                     cpuCores = cpuCores,
                     totalRamMb = totalRamMb,
@@ -123,7 +123,7 @@ object AutoModeOptimizer {
                 )
             }
             cpuCores >= 6 || totalRamMb >= 3_500L -> {
-                val threads = 768.coerceAtMost(fdCeiling)
+                val threads = 1_536.coerceAtMost(fdCeiling)
                 DeviceCapabilityProfile(
                     cpuCores = cpuCores,
                     totalRamMb = totalRamMb,
@@ -134,13 +134,13 @@ object AutoModeOptimizer {
                 )
             }
             else -> {
-                val threads = 512.coerceAtMost(fdCeiling)
+                val threads = 1_024.coerceAtMost(fdCeiling)
                 DeviceCapabilityProfile(
                     cpuCores = cpuCores,
                     totalRamMb = totalRamMb,
                     probeThreads = threads,
                     akamaiSampleCount = threads,
-                    maxParallelTunnels = 10,
+                    maxParallelTunnels = 12,
                     maxCleanIpsInPool = 32,
                 )
             }
@@ -149,7 +149,7 @@ object AutoModeOptimizer {
 
     /**
      * Dedicated Pool A ("phoenix-cache-verify-*"): verifies all cached clean IPs simultaneously
-     * in <= 750 ms so cached reconnection runs completely isolated from fresh Akamai scouting.
+     * in <= 600 ms so cached reconnection runs completely isolated from fresh Akamai scouting.
      */
     suspend fun probeCachedIpsFast(
         ips: List<String>,
@@ -160,7 +160,7 @@ object AutoModeOptimizer {
         val distinctIps = ips.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
         if (distinctIps.isEmpty()) return emptyList()
 
-        val workerCount = distinctIps.size.coerceIn(1, 128)
+        val workerCount = distinctIps.size.coerceIn(1, 256)
         val threadSeq = AtomicInteger(0)
         val executor = Executors.newFixedThreadPool(workerCount) { runnable ->
             Thread(runnable, "phoenix-cache-verify-${threadSeq.incrementAndGet()}").apply {
@@ -280,10 +280,10 @@ object AutoModeOptimizer {
                         }
                     }
 
-                    // Live progress reporter + fast early-exit watcher (80ms cadence, zero UI jank)
+                    // Live progress reporter + fast early-exit watcher (50ms cadence, zero UI jank)
                     val watcher = launch {
                         while (completedAkamaiProbes.get() < totalTargets) {
-                            delay(80L)
+                            delay(50L)
                             val done = completedAkamaiProbes.get()
                             val found = liveAkamaiHits.size
                             onScanProgress?.invoke(done, totalTargets, found, profile.probeThreads)

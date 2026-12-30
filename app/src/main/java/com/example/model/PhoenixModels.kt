@@ -318,6 +318,7 @@ data class InstalledAppInfo(
 
 data class PhoenixSettings(
     val autoModeEnabled: Boolean = true,
+    val psiphonInPsiphonEnabled: Boolean = false,
     val ghostModeEnabled: Boolean = true,
     val lastConnectedRegion: String = "",
     val languagePreference: LanguagePreference = LanguagePreference.SYSTEM,
@@ -514,14 +515,20 @@ sealed class ConnectionStage {
         val ipCount: Int,
     ) : ConnectionStage()
     data class SwitchingCountry(val failedRegion: String) : ConnectionStage()
+    data class ConnectingHop2(
+        val hop1Region: String,
+        val targetRegion: String,
+    ) : ConnectionStage()
     data class Connected(
         val regionCode: String,
         val tunnels: Int,
         val fromCache: Boolean,
+        val hop1Region: String = "",
     ) : ConnectionStage()
     data class GhostStandby(
         val regionCode: String,
         val tunnels: Int,
+        val hop1Region: String = "",
     ) : ConnectionStage()
     data object Disconnecting : ConnectionStage()
 }
@@ -536,6 +543,8 @@ sealed class RealDelayState {
 data class TunnelTelemetry(
     val status: TunnelStatus = TunnelStatus.DISCONNECTED,
     val connectedRegion: String = "",
+    val hop1Region: String = "",
+    val hop2Connecting: Boolean = false,
     val clientRegion: String = "",
     val clientAddress: String = "",
     val activeSocksPort: Int = 0,

@@ -858,4 +858,25 @@ object PhoenixIcons {
             }
         }
     }
+
+    val DoubleHop: ImageVector by lazy {
+        icon("DoubleHop") {
+            path(stroke = FillBrush, strokeLineWidth = 1.95f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                // Top diamond layer (Hop 2)
+                moveTo(12f, 2.8f)
+                lineTo(20.5f, 7.6f)
+                lineTo(12f, 12.4f)
+                lineTo(3.5f, 7.6f)
+                close()
+                // Middle layer (Hop 1)
+                moveTo(3.5f, 12.2f)
+                lineTo(12f, 17f)
+                lineTo(20.5f, 12.2f)
+                // Base tunnel layer
+                moveTo(3.5f, 16.4f)
+                lineTo(12f, 21.2f)
+                lineTo(20.5f, 16.4f)
+            }
+        }
+    }
 }

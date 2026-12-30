@@ -104,7 +104,7 @@ object FrontingIpScanner {
         val foundLock = Any()
         val foundList = mutableListOf<ScannedIpResult>()
         val lastEmitMs = java.util.concurrent.atomic.AtomicLong(0L)
-        val workerCount = config.concurrency.coerceIn(1, 1280).coerceAtMost(total)
+        val workerCount = config.concurrency.coerceIn(1, 2048).coerceAtMost(total)
         val executor = Executors.newFixedThreadPool(workerCount) { runnable ->
             Thread(runnable, "phoenix-ip-scan").apply {
                 isDaemon = true

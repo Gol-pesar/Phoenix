@@ -172,6 +172,14 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
             telemetry.collect { state ->
                 val region = state.connectedRegion.trim().uppercase()
                 when (state.status) {
+                    TunnelStatus.CONNECTING -> {
+                        if (state.hop2Connecting) {
+                            _connectionStage.value = ConnectionStage.ConnectingHop2(
+                                hop1Region = state.hop1Region.trim().uppercase(),
+                                targetRegion = settings.value.egressRegion.trim().uppercase(),
+                            )
+                        }
+                    }
                     TunnelStatus.CONNECTED -> {
                         if (region.isNotBlank() && region != lastSavedRegion) {
                             lastSavedRegion = region
@@ -183,6 +191,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                             regionCode = region,
                             tunnels = tunnels,
                             fromCache = lastConnectedFromCache,
+                            hop1Region = state.hop1Region.trim().uppercase(),
                         )
                     }
                     TunnelStatus.GHOST_STANDBY -> {
@@ -191,6 +200,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                         _connectionStage.value = ConnectionStage.GhostStandby(
                             regionCode = region,
                             tunnels = tunnels,
+                            hop1Region = state.hop1Region.trim().uppercase(),
                         )
                     }
                     TunnelStatus.DISCONNECTED, TunnelStatus.ERROR -> {
@@ -453,24 +463,26 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                             networkLatencyMultiplier = 1.0f,
                         )
 
-                        settingsRepository.syncWinningAutoStrategyToSettings(
-                            refinedCached.copy(lastConnectedRegion = preferredRegion),
-                        )
-
-                        // Phase 1A + 1B inside 8s cached window: preferred previous country (4.5s) -> any country (3.5s)
-                        val cachedPhases: List<Pair<String, Long>> = if (preferredRegion.isNotBlank()) {
-                            listOf(preferredRegion to 4_500L, "" to 3_500L)
-                        } else {
-                            listOf("" to 8_000L)
+                        // Fire-and-forget DataStore sync so flash I/O never slows down stage transitions
+                        viewModelScope.launch(Dispatchers.IO) {
+                            settingsRepository.syncWinningAutoStrategyToSettings(
+                                refinedCached.copy(lastConnectedRegion = preferredRegion),
+                            )
                         }
 
-                        var remainingSec = 8
+                        // Ultra-fast cached window: preferred previous country (3.5s) -> any country (2.5s)
+                        val cachedPhases: List<Pair<String, Long>> = if (preferredRegion.isNotBlank()) {
+                            listOf(preferredRegion to 3_500L, "" to 2_500L)
+                        } else {
+                            listOf("" to 6_000L)
+                        }
+
+                        var remainingSec = 6
                         for ((phaseIdx, phase) in cachedPhases.withIndex()) {
                             if (!isActive) return@launch
                             val (targetRegion, phaseTimeoutMs) = phase
                             if (phaseIdx > 0 && preferredRegion.isNotBlank()) {
                                 _connectionStage.value = ConnectionStage.SwitchingCountry(preferredRegion)
-                                delay(50L)
                             }
                             _connectionStage.value = ConnectionStage.ConnectingCached(
                                 regionCode = targetRegion,
@@ -563,7 +575,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                 val strategies = freshScoutDeferred.await()
                 if (!isActive) return@launch
 
-                // Immediately reflect the top discovered Akamai MUX + Dual-Front + All-Clean-IP settings
+                // Immediately reflect top discovered Akamai MUX + All-Clean-IP settings (non-blocking disk sync!)
                 strategies.firstOrNull()?.let { top ->
                     _connectionStage.value = ConnectionStage.SelectingBestRoute(
                         cleanFound = top.discoveredCleanIps,
@@ -575,7 +587,9 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                         s = top.settings,
                         connectedRegion = preferredRegion,
                     )
-                    settingsRepository.syncWinningAutoStrategyToSettings(topCached)
+                    viewModelScope.launch(Dispatchers.IO) {
+                        settingsRepository.syncWinningAutoStrategyToSettings(topCached)
+                    }
                     TunnelStateHolder.appendLog(
                         LogLevel.TUNNEL,
                         "Auto Mode [Pool B] ready: ${top.name} | Domain+IP Fronting=ON | MUX=${top.settings.multiConnectionCount}x | CleanIPs=${top.discoveredCleanIps} | Best=${top.scoreMs}ms",
@@ -586,11 +600,10 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                     if (!isActive) return@launch
                     val isLastStrategy = index == strategies.lastIndex
 
-                    // Prefer previous exit country first; if unavailable, fall back quickly to any best country ("")
-                    val regionAttempts = if (preferredRegion.isNotBlank()) {
+                    val regionAttempts = if (preferredRegion.isNotBlank() && !currentSettings.psiphonInPsiphonEnabled) {
                         listOf(preferredRegion, "")
                     } else {
-                        listOf("")
+                        listOf(currentSettings.egressRegion.trim().uppercase())
                     }
 
                     for ((regIdx, targetRegion) in regionAttempts.withIndex()) {
@@ -601,7 +614,6 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
 
                         if (regIdx > 0 && preferredRegion.isNotBlank()) {
                             _connectionStage.value = ConnectionStage.SwitchingCountry(preferredRegion)
-                            delay(50L)
                         }
                         _connectionStage.value = ConnectionStage.ConnectingRegion(
                             regionCode = targetRegion,
@@ -622,8 +634,8 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
 
                         val attemptTimeoutMs = when {
                             isFinalAttempt -> Long.MAX_VALUE
-                            targetRegion.isNotBlank() -> 5_500L
-                            else -> 8_500L
+                            targetRegion.isNotBlank() -> 4_000L
+                            else -> 6_500L
                         }
 
                         when (awaitAutoAttemptOutcome(timeoutMs = attemptTimeoutMs)) {
@@ -636,12 +648,15 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                                     s = attemptSettings,
                                     connectedRegion = actualRegion,
                                 )
-                                settingsRepository.saveLastSuccessfulAutoStrategy(winningCache)
-                                settingsRepository.syncWinningAutoStrategyToSettings(winningCache)
+                                viewModelScope.launch(Dispatchers.IO) {
+                                    settingsRepository.saveLastSuccessfulAutoStrategy(winningCache)
+                                    settingsRepository.syncWinningAutoStrategyToSettings(winningCache)
+                                }
                                 _connectionStage.value = ConnectionStage.Connected(
                                     regionCode = actualRegion,
                                     tunnels = attemptSettings.multiConnectionCount,
                                     fromCache = false,
+                                    hop1Region = telemetry.value.hop1Region.trim().uppercase(),
                                 )
                                 TunnelStateHolder.appendLog(
                                     LogLevel.TUNNEL,
@@ -691,19 +706,26 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
 
     private suspend fun awaitAutoAttemptOutcome(timeoutMs: Long): AutoAttemptOutcome {
         var waitedMs = 0L
-        val stepMs = 100L
-        while (kotlin.coroutines.coroutineContext.isActive && waitedMs < timeoutMs) {
+        var hop2BonusUsed = false
+        var effectiveTimeout = timeoutMs
+        val stepMs = 50L
+        while (kotlin.coroutines.coroutineContext.isActive && waitedMs < effectiveTimeout) {
             delay(stepMs)
             if (userCancelledConnect) return AutoAttemptOutcome.CANCELLED
-            if (timeoutMs != Long.MAX_VALUE) {
+            if (effectiveTimeout != Long.MAX_VALUE) {
                 waitedMs += stepMs
             }
-            when (telemetry.value.status) {
+            val snap = telemetry.value
+            // When Hop 1 succeeds and Hop 2 starts chaining in Psiphon-in-Psiphon mode, grant Hop 2 a full 12s window
+            if (snap.hop2Connecting && !hop2BonusUsed && effectiveTimeout != Long.MAX_VALUE) {
+                hop2BonusUsed = true
+                effectiveTimeout = waitedMs + 12_000L
+            }
+            when (snap.status) {
                 TunnelStatus.CONNECTED -> return AutoAttemptOutcome.CONNECTED
                 TunnelStatus.DISCONNECTED, TunnelStatus.STOPPING -> {
                     if (userCancelledConnect) return AutoAttemptOutcome.CANCELLED
-                    // Ignore transient stop/restart emissions during first 700ms of strategy switch
-                    if (waitedMs >= 700L) return AutoAttemptOutcome.FAILED_OR_TIMEOUT
+                    if (waitedMs >= 650L) return AutoAttemptOutcome.FAILED_OR_TIMEOUT
                 }
                 TunnelStatus.ERROR -> return AutoAttemptOutcome.FAILED_OR_TIMEOUT
                 else -> Unit
@@ -721,12 +743,33 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
         effectiveSettings: PhoenixSettings,
         autoStrategyTag: String?,
     ) {
-        val bootstrap = PsiphonConfigBuilder.analyzeBootstrapReadiness(ctx, effectiveSettings)
+        // Build config JSON, parallel-patched server entries, and raw Hop-2 entries concurrently across CPU cores
+        val (bootstrap, ipcPaths) = kotlinx.coroutines.coroutineScope {
+            val bootstrapDef = async(Dispatchers.Default) {
+                PsiphonConfigBuilder.analyzeBootstrapReadiness(ctx, effectiveSettings)
+            }
+            val configDef = async(Dispatchers.Default) {
+                PsiphonConfigBuilder.buildConfigJson(ctx, effectiveSettings)
+            }
+            val entriesDef = async(Dispatchers.Default) {
+                PsiphonConfigBuilder.resolveEffectiveServerEntries(ctx, effectiveSettings)
+            }
+            val hop2EntriesDef = async(Dispatchers.Default) {
+                if (effectiveSettings.psiphonInPsiphonEnabled) {
+                    PsiphonConfigBuilder.resolveRawUnfrontedServerEntries(ctx, effectiveSettings)
+                } else {
+                    ""
+                }
+            }
+            val paths = PsiphonConfigBuilder.writeIpcPayloadFiles(
+                context = ctx,
+                configJson = configDef.await(),
+                serverEntries = entriesDef.await(),
+                hop2Entries = hop2EntriesDef.await(),
+            )
+            bootstrapDef.await() to paths
+        }
         _bootstrapStatus.value = bootstrap
-
-        val configJson = PsiphonConfigBuilder.buildConfigJson(ctx, effectiveSettings)
-        val serverEntries = PsiphonConfigBuilder.resolveEffectiveServerEntries(ctx, effectiveSettings)
-        val ipcPaths = PsiphonConfigBuilder.writeIpcPayloadFiles(ctx, configJson, serverEntries)
 
         val frontingSummary = buildString {
             if (!autoStrategyTag.isNullOrBlank()) {
@@ -748,6 +791,9 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
             if (effectiveSettings.multiConnectionEnabled) {
                 append(" MultiConn=${effectiveSettings.multiConnectionCount}x")
             }
+            if (effectiveSettings.psiphonInPsiphonEnabled) {
+                append(" 2-Hop=ON")
+            }
         }
 
         val attemptId = attemptIdCounter.incrementAndGet()
@@ -757,6 +803,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
             action = PhoenixVpnService.ACTION_START
             putExtra(PhoenixVpnIpc.EXTRA_CONFIG_FILE_PATH, ipcPaths.configFilePath)
             putExtra(PhoenixVpnIpc.EXTRA_SERVER_ENTRIES_FILE_PATH, ipcPaths.serverEntriesFilePath)
+            putExtra(PhoenixVpnIpc.EXTRA_HOP2_ENTRIES_FILE_PATH, ipcPaths.hop2EntriesFilePath)
             putExtra(PhoenixVpnIpc.EXTRA_HAS_BOOTSTRAP_SERVERS, bootstrap.isReady)
             putExtra(PhoenixVpnIpc.EXTRA_PER_APP_MODE, effectiveSettings.perAppMode.name)
             putStringArrayListExtra(
@@ -768,6 +815,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
             putExtra(PhoenixVpnIpc.EXTRA_HTTP_PORT, effectiveSettings.localHttpPort)
             putExtra(PhoenixVpnIpc.EXTRA_EGRESS_REGION, effectiveSettings.egressRegion)
             putExtra(PhoenixVpnIpc.EXTRA_UPSTREAM_ENABLED, effectiveSettings.upstreamProxyEnabled)
+            putExtra(PhoenixVpnIpc.EXTRA_PSIPHON_IN_PSIPHON, effectiveSettings.psiphonInPsiphonEnabled)
             putExtra(PhoenixVpnIpc.EXTRA_FRONTING_SUMMARY, frontingSummary)
             putExtra(PhoenixVpnIpc.EXTRA_ATTEMPT_ID, attemptId)
         }
@@ -887,6 +935,12 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
             if (!enabled && telemetry.value.status == TunnelStatus.GHOST_STANDBY) {
                 killVpnServer()
             }
+        }
+    }
+
+    fun setPsiphonInPsiphonEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsRepository.setPsiphonInPsiphonEnabled(enabled)
         }
     }
 
