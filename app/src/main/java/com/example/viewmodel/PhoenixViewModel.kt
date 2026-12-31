@@ -230,9 +230,12 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                             currentIp = "",
                             results = discovery.discoveredHits,
                         )
+                        val dpiTag = discovery.optimalDpiProfile?.let {
+                            " • Best DPI: ${it.shortLabel()} (${it.latencyMs}ms)"
+                        }.orEmpty()
                         TunnelStateHolder.appendLog(
                             LogLevel.INFO,
-                            "Auto Mode pre-scan ready: ${discovery.discoveredHits.size} clean Akamai IPs (best ping ${discovery.bestLatencyMs} ms).",
+                            "Auto Mode pre-scan ready: ${discovery.discoveredHits.size} clean Akamai IPs (best ping ${discovery.bestLatencyMs} ms)$dpiTag.",
                         )
                     }
                 }
@@ -751,9 +754,12 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                     viewModelScope.launch(Dispatchers.IO) {
                         settingsRepository.syncWinningAutoStrategyToSettings(topCached)
                     }
+                    val dpiInfo = discovery.optimalDpiProfile?.let {
+                        " | DPI=${it.shortLabel()} (${it.latencyMs}ms)"
+                    }.orEmpty()
                     TunnelStateHolder.appendLog(
                         LogLevel.TUNNEL,
-                        "Auto Mode [Pool B] ready: ${top.name} | CleanIPs=${top.discoveredCleanIps} | BestPing=${top.scoreMs}ms",
+                        "Auto Mode [Pool B] ready: ${top.name} | CleanIPs=${top.discoveredCleanIps} | BestPing=${top.scoreMs}ms$dpiInfo",
                     )
                 }
 
@@ -880,10 +886,10 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                 waitedMs += stepMs
             }
             val snap = telemetry.value
-            // When Hop 1 succeeds and Hop 2 starts chaining in Psiphon-in-Psiphon mode, grant Hop 2 a full 12s window
+            // When Hop 1 succeeds and Hop 2 starts chaining in Psiphon-in-Psiphon mode, grant Hop 2 a full 18s window
             if (snap.hop2Connecting && !hop2BonusUsed && effectiveTimeout != Long.MAX_VALUE) {
                 hop2BonusUsed = true
-                effectiveTimeout = waitedMs + 12_000L
+                effectiveTimeout = waitedMs + 18_000L
             }
             when (snap.status) {
                 TunnelStatus.CONNECTED -> return AutoAttemptOutcome.CONNECTED
@@ -1375,7 +1381,34 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun setEgressRegion(regionCode: String) {
-        viewModelScope.launch { settingsRepository.setEgressRegion(regionCode) }
+        val clean = regionCode.trim().uppercase()
+        viewModelScope.launch(Dispatchers.IO) {
+            settingsRepository.setEgressRegion(clean)
+            val current = settings.value
+            val state = telemetry.value
+            val isAlive = state.status == TunnelStatus.CONNECTED ||
+                state.status == TunnelStatus.GHOST_STANDBY ||
+                (state.status == TunnelStatus.CONNECTING && state.hop2Connecting)
+            if (current.psiphonInPsiphonEnabled && isAlive) {
+                val ctx = getApplication<Application>()
+                val updatedSettings = current.copy(egressRegion = clean)
+                val userSocks = updatedSettings.localSocksPort.takeIf { it in 1024..65535 } ?: 23080
+                val userHttp = updatedSettings.localHttpPort.takeIf { it in 1024..65535 && it != userSocks } ?: (userSocks + 1)
+                val (_, hop1Http) = PsiphonConfigBuilder.resolveHop1InternalPorts(userSocks, userHttp)
+                val h2Config = PsiphonConfigBuilder.buildHop2ConfigJson(ctx, updatedSettings, hop1Http)
+                val h2Entries = PsiphonConfigBuilder.resolveRawUnfrontedServerEntries(ctx, updatedSettings)
+                val hop2Paths = PsiphonConfigBuilder.writeHop2IpcPayloadFiles(ctx, h2Config, h2Entries)
+                val intent = Intent(ctx, PhoenixVpnService::class.java).apply {
+                    action = PhoenixVpnService.ACTION_SWITCH_HOP2_REGION
+                    putExtra(PhoenixVpnIpc.EXTRA_EGRESS_REGION, clean)
+                    putExtra(PhoenixVpnIpc.EXTRA_HOP2_CONFIG_FILE_PATH, hop2Paths.configFilePath)
+                    putExtra(PhoenixVpnIpc.EXTRA_HOP2_ENTRIES_FILE_PATH, hop2Paths.serverEntriesFilePath)
+                }
+                withContext(Dispatchers.Main) {
+                    ctx.startService(intent)
+                }
+            }
+        }
     }
 
     fun setPerAppMode(mode: PerAppMode) {

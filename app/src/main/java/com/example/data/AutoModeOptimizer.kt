@@ -2,12 +2,15 @@ package com.example.data
 
 import android.app.ActivityManager
 import android.content.Context
+import android.net.Network
 import com.example.model.AkamaiIpRanges
+import com.example.model.DpiEvasionMode
 import com.example.model.FrontingCdnProvider
 import com.example.model.PhoenixSettings
 import com.example.model.ScannedIpResult
 import com.example.model.TlsProfilePreset
 import com.example.model.TunnelProtocolPreset
+import com.example.vpn.PhoenixDpiEvasionProxy
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.coroutineScope
@@ -16,7 +19,9 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
+import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
@@ -31,6 +36,19 @@ import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 
+data class OptimalDpiProfile(
+    val mode: DpiEvasionMode,
+    val fragmentSize: Int,
+    val jitterMs: Int,
+    val latencyMs: Long,
+) {
+    fun shortLabel(): String = when (mode) {
+        DpiEvasionMode.OFF -> "OFF (Direct)"
+        DpiEvasionMode.FRAGMENT -> "FRAGMENT ${fragmentSize}B/${jitterMs}ms"
+        DpiEvasionMode.STEALTH -> "STEALTH ${fragmentSize}B/${jitterMs}ms"
+    }
+}
+
 data class AutoModeStrategy(
     val name: String,
     val settings: PhoenixSettings,
@@ -44,6 +62,7 @@ data class AutoDiscoveryResult(
     val bestLatencyMs: Long,
     val scannedCount: Int,
     val totalCount: Int,
+    val optimalDpiProfile: OptimalDpiProfile? = null,
 )
 
 data class DeviceCapabilityProfile(
@@ -444,12 +463,21 @@ object AutoModeOptimizer {
         onScanProgress?.invoke(finalScanned, totalTargets, akamaiHits.size, effectiveThreads, finalBestMs, akamaiHits)
 
         if (akamaiHits.isNotEmpty()) {
+            val bestHit = akamaiHits.first()
+            val optimalDpi = benchmarkOptimalDpiFragment(
+                targetIp = bestHit.ip,
+                sniDomain = FrontingCdnProvider.AKAMAI.defaultSni,
+                emptySni = false,
+                directNetwork = directNetwork,
+                sslFactory = sslFactory,
+            )
             val result = AutoDiscoveryResult(
-                strategies = buildAkamaiPriorityStrategies(baseSettings, akamaiHits, profile),
+                strategies = buildAkamaiPriorityStrategies(baseSettings, akamaiHits, profile, optimalDpi),
                 discoveredHits = akamaiHits,
-                bestLatencyMs = finalBestMs,
+                bestLatencyMs = minOf(finalBestMs, optimalDpi.latencyMs.takeIf { it in 1L..5_000L } ?: finalBestMs),
                 scannedCount = finalScanned,
                 totalCount = totalTargets,
+                optimalDpiProfile = optimalDpi,
             )
             lastPrescanResult = result
             lastPrescanTimestampMs = System.currentTimeMillis()
@@ -530,6 +558,15 @@ object AutoModeOptimizer {
         }
         val allFallbackHits = cdnGroups.flatMap { it.hits }.distinctBy { it.ip }.sortedBy { it.latencyMs }
         val fallbackBestMs = allFallbackHits.firstOrNull()?.latencyMs ?: 0L
+        val optimalFallbackDpi = allFallbackHits.firstOrNull()?.let { bestHit ->
+            benchmarkOptimalDpiFragment(
+                targetIp = bestHit.ip,
+                sniDomain = bestHit.provider.defaultSni,
+                emptySni = false,
+                directNetwork = directNetwork,
+                sslFactory = sslFactory,
+            )
+        }
 
         val result = AutoDiscoveryResult(
             strategies = buildFallbackStrategies(
@@ -537,11 +574,13 @@ object AutoModeOptimizer {
                 directProbe = directResultRef.get(),
                 cdnGroups = cdnGroups,
                 profile = profile,
+                optimalDpi = optimalFallbackDpi,
             ),
             discoveredHits = allFallbackHits,
             bestLatencyMs = fallbackBestMs,
             scannedCount = finalScanned,
             totalCount = totalTargets,
+            optimalDpiProfile = optimalFallbackDpi,
         )
         if (allFallbackHits.isNotEmpty()) {
             lastPrescanResult = result
@@ -582,6 +621,7 @@ object AutoModeOptimizer {
         baseSettings: PhoenixSettings,
         akamaiHits: List<ScannedIpResult>,
         profile: DeviceCapabilityProfile,
+        optimalDpi: OptimalDpiProfile? = null,
     ): List<AutoModeStrategy> {
         val clusterHits = akamaiHits.filter { it.isClusterMatch }
         val rankedPool = if (clusterHits.isNotEmpty()) clusterHits else akamaiHits
@@ -589,8 +629,11 @@ object AutoModeOptimizer {
         val selectedIps = selectLowPingCleanPool(rankedPool, profile)
         val bestMs = rankedPool.first().latencyMs
         val tunnelPoolCount = selectedIps.size.coerceIn(2, profile.maxParallelTunnels)
+        val dpiMode = optimalDpi?.mode ?: baseSettings.dpiEvasionMode
+        val dpiFrag = optimalDpi?.fragmentSize ?: baseSettings.dpiFragmentSize
+        val dpiJitter = optimalDpi?.jitterMs ?: baseSettings.dpiFragmentJitterMs
 
-        // Strategy 1 (Primary Akamai Dual-Front — TCP-first FRONTED-MEEK over verified low-ping Akamai IPs):
+        // Strategy 1 (Primary Akamai Dual-Front — TCP-first FRONTED-MEEK + lowest-latency DPI fragment):
         val akamaiPrimary = AutoModeStrategy(
             name = "Akamai Dual-Front ${tunnelPoolCount}x (${selectedIps.size} IPs)",
             scoreMs = bestMs,
@@ -606,6 +649,9 @@ object AutoModeOptimizer {
                 frontingCleanIp = selectedIps.joinToString("\n"),
                 tunnelProtocolPreset = TunnelProtocolPreset.FRONTED_MEEK,
                 tlsProfilePreset = TlsProfilePreset.RANDOMIZED,
+                dpiEvasionMode = dpiMode,
+                dpiFragmentSize = dpiFrag,
+                dpiFragmentJitterMs = dpiJitter,
                 networkLatencyMultiplier = 1.0f,
                 disableTimeouts = false,
             ),
@@ -616,18 +662,19 @@ object AutoModeOptimizer {
         val altSni1 = altSniPresets.getOrNull(0) ?: "www.adobe.com"
         val altSni2 = altSniPresets.getOrNull(1) ?: "www.microsoft.com"
 
-        // Strategy 2 (Alt Akamai SNI — www.adobe.com):
+        // Strategy 2 (Alt Akamai SNI — www.adobe.com + Stealth TLS Record Split fallback):
         val akamaiAltSni1 = AutoModeStrategy(
             name = "Akamai Dual-Front ($altSni1) ${tunnelPoolCount}x",
             scoreMs = bestMs + 50L,
             discoveredCleanIps = selectedIps.size,
             settings = akamaiPrimary.settings.copy(
                 frontingSniDomain = altSni1,
+                dpiEvasionMode = if (dpiMode == DpiEvasionMode.OFF) DpiEvasionMode.FRAGMENT else dpiMode,
                 networkLatencyMultiplier = 1.1f,
             ),
         )
 
-        // Strategy 3 (Alt SNI + Adaptive All-Protocol Fallback):
+        // Strategy 3 (Alt SNI + Adaptive All-Protocol + Stealth Split Fallback):
         val akamaiAltSni2 = AutoModeStrategy(
             name = "Akamai Adaptive ($altSni2) ${tunnelPoolCount}x",
             scoreMs = bestMs + 100L,
@@ -635,6 +682,9 @@ object AutoModeOptimizer {
             settings = akamaiPrimary.settings.copy(
                 frontingSniDomain = altSni2,
                 tunnelProtocolPreset = TunnelProtocolPreset.AUTO,
+                dpiEvasionMode = DpiEvasionMode.STEALTH,
+                dpiFragmentSize = 8,
+                dpiFragmentJitterMs = 2,
                 networkLatencyMultiplier = 1.3f,
                 disableTimeouts = false,
             ),
@@ -648,8 +698,12 @@ object AutoModeOptimizer {
         directProbe: DirectProbeResult,
         cdnGroups: List<CdnProbeGroup>,
         profile: DeviceCapabilityProfile,
+        optimalDpi: OptimalDpiProfile? = null,
     ): List<AutoModeStrategy> {
         val strategies = mutableListOf<AutoModeStrategy>()
+        val dpiMode = optimalDpi?.mode ?: baseSettings.dpiEvasionMode
+        val dpiFrag = optimalDpi?.fragmentSize ?: baseSettings.dpiFragmentSize
+        val dpiJitter = optimalDpi?.jitterMs ?: baseSettings.dpiFragmentJitterMs
 
         val rankedCdns = cdnGroups.sortedWith(
             compareByDescending<CdnProbeGroup> { it.clusterHits.size >= 2 }
@@ -676,6 +730,9 @@ object AutoModeOptimizer {
                     frontingCleanIp = selectedIps.joinToString("\n"),
                     tunnelProtocolPreset = if (idx == 0) TunnelProtocolPreset.AUTO else TunnelProtocolPreset.FRONTED_MEEK,
                     tlsProfilePreset = TlsProfilePreset.RANDOMIZED,
+                    dpiEvasionMode = dpiMode,
+                    dpiFragmentSize = dpiFrag,
+                    dpiFragmentJitterMs = dpiJitter,
                     networkLatencyMultiplier = 1.0f,
                     disableTimeouts = false,
                 ),
@@ -699,6 +756,9 @@ object AutoModeOptimizer {
                     frontingEmptySni = false,
                     tunnelProtocolPreset = TunnelProtocolPreset.AUTO,
                     tlsProfilePreset = TlsProfilePreset.RANDOMIZED,
+                    dpiEvasionMode = dpiMode,
+                    dpiFragmentSize = dpiFrag,
+                    dpiFragmentJitterMs = dpiJitter,
                     networkLatencyMultiplier = 1.1f,
                     disableTimeouts = false,
                 ),
@@ -706,6 +766,228 @@ object AutoModeOptimizer {
         )
 
         return strategies.distinctBy { it.name }.take(3)
+    }
+
+    /**
+     * Benchmarks 4 real TLS ClientHello delivery profiles concurrently against the best discovered
+     * clean IP and returns the lowest-latency working DPI fragment configuration.
+     * Uses an ephemeral local loopback relay so Android Conscrypt's native SSLSocket truly emits
+     * fragmented TCP / RFC TLS-Record-Split ClientHello packets on the wire.
+     */
+    suspend fun benchmarkOptimalDpiFragment(
+        targetIp: String,
+        sniDomain: String,
+        emptySni: Boolean,
+        directNetwork: Network?,
+        sslFactory: SSLSocketFactory = SSLSocketFactory.getDefault() as SSLSocketFactory,
+    ): OptimalDpiProfile {
+        val candidates = listOf(
+            Triple(DpiEvasionMode.OFF, 12, 0),
+            Triple(DpiEvasionMode.FRAGMENT, 24, 0),
+            Triple(DpiEvasionMode.FRAGMENT, 12, 1),
+            Triple(DpiEvasionMode.STEALTH, 8, 2),
+        )
+        val dispatcher = getCacheVerifyDispatcher()
+        val results = ConcurrentLinkedQueue<OptimalDpiProfile>()
+
+        withTimeoutOrNull(1_050L) {
+            coroutineScope {
+                candidates.map { (mode, fragSize, jitterMs) ->
+                    launch(dispatcher) {
+                        coroutineContext.ensureActive()
+                        val rtt = probeSingleDpiProfile(
+                            targetIp = targetIp,
+                            sniDomain = sniDomain,
+                            emptySni = emptySni,
+                            mode = mode,
+                            fragmentSize = fragSize,
+                            jitterMs = jitterMs,
+                            directNetwork = directNetwork,
+                            sslFactory = sslFactory,
+                        )
+                        if (rtt != null) {
+                            results.add(
+                                OptimalDpiProfile(
+                                    mode = mode,
+                                    fragmentSize = fragSize,
+                                    jitterMs = jitterMs,
+                                    latencyMs = rtt,
+                                ),
+                            )
+                        }
+                    }
+                }.forEach { it.join() }
+            }
+        }
+
+        // Pick the fastest responding profile (if OFF & FRAGMENT tie within 12ms, prefer FRAGMENT for DPI safety)
+        val sorted = results.sortedBy { it.latencyMs }
+        val fastest = sorted.firstOrNull()
+        if (fastest != null) {
+            if (fastest.mode == DpiEvasionMode.OFF) {
+                val closeFrag = sorted.firstOrNull {
+                    it.mode != DpiEvasionMode.OFF && (it.latencyMs - fastest.latencyMs) <= 12L
+                }
+                if (closeFrag != null) return closeFrag
+            }
+            return fastest
+        }
+        return OptimalDpiProfile(
+            mode = DpiEvasionMode.FRAGMENT,
+            fragmentSize = 12,
+            jitterMs = 1,
+            latencyMs = 950L,
+        )
+    }
+
+    private fun probeSingleDpiProfile(
+        targetIp: String,
+        sniDomain: String,
+        emptySni: Boolean,
+        mode: DpiEvasionMode,
+        fragmentSize: Int,
+        jitterMs: Int,
+        directNetwork: Network?,
+        sslFactory: SSLSocketFactory,
+    ): Long? {
+        val timeoutMs = 900
+        if (mode == DpiEvasionMode.OFF) {
+            var tcp: Socket? = null
+            var ssl: SSLSocket? = null
+            return try {
+                val start = System.currentTimeMillis()
+                tcp = directNetwork?.socketFactory?.createSocket() ?: Socket()
+                tcp.tcpNoDelay = true
+                tcp.connect(InetSocketAddress(targetIp, 443), timeoutMs)
+                tcp.soTimeout = timeoutMs
+                val sniHost = if (emptySni) "" else sniDomain.trim()
+                ssl = sslFactory.createSocket(tcp, sniHost.ifEmpty { targetIp }, 443, true) as SSLSocket
+                ssl.soTimeout = timeoutMs
+                val params = ssl.sslParameters
+                if (!emptySni && sniHost.isNotBlank()) {
+                    params.serverNames = listOf(SNIHostName(sniHost))
+                } else {
+                    params.serverNames = emptyList()
+                }
+                ssl.sslParameters = params
+                ssl.startHandshake()
+                (System.currentTimeMillis() - start).coerceAtLeast(1L)
+            } catch (_: Exception) {
+                null
+            } finally {
+                runCatching { ssl?.close() }
+                runCatching { tcp?.close() }
+            }
+        }
+
+        // Ephemeral 1-shot loopback relay so Conscrypt's TLS ClientHello is genuinely fragmented on the wire
+        var server: ServerSocket? = null
+        var localClient: Socket? = null
+        var ssl: SSLSocket? = null
+        var accepted: Socket? = null
+        var remote: Socket? = null
+        var relayThread: Thread? = null
+        return try {
+            server = ServerSocket().apply {
+                reuseAddress = true
+                soTimeout = timeoutMs
+                bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 2)
+            }
+            val localPort = server.localPort
+            val srv = server
+
+            relayThread = Thread({
+                try {
+                    val c = srv.accept()
+                    accepted = c
+                    c.tcpNoDelay = true
+                    c.soTimeout = timeoutMs
+
+                    val r = directNetwork?.socketFactory?.createSocket() ?: Socket()
+                    remote = r
+                    r.tcpNoDelay = true
+                    r.connect(InetSocketAddress(targetIp, 443), timeoutMs)
+                    r.soTimeout = timeoutMs
+
+                    val cin = c.getInputStream()
+                    val cout = c.getOutputStream()
+                    val rin = r.getInputStream()
+                    val rout = r.getOutputStream()
+
+                    val down = Thread({
+                        val buf = ByteArray(8192)
+                        try {
+                            while (true) {
+                                val n = rin.read(buf)
+                                if (n <= 0) break
+                                cout.write(buf, 0, n)
+                                cout.flush()
+                            }
+                        } catch (_: Exception) {
+                        }
+                    }, "phoenix-dpi-bench-down").apply {
+                        isDaemon = true
+                        start()
+                    }
+
+                    val firstBuf = ByteArray(8192)
+                    val firstLen = cin.read(firstBuf)
+                    if (firstLen > 0) {
+                        PhoenixDpiEvasionProxy.writeFirstPacketWithEvasion(
+                            out = rout,
+                            data = firstBuf,
+                            length = firstLen,
+                            mode = mode,
+                            fragmentSize = fragmentSize,
+                            jitterMs = jitterMs,
+                        )
+                        val upBuf = ByteArray(8192)
+                        while (true) {
+                            val n = cin.read(upBuf)
+                            if (n <= 0) break
+                            rout.write(upBuf, 0, n)
+                            rout.flush()
+                        }
+                    }
+                    down.interrupt()
+                } catch (_: Exception) {
+                } finally {
+                    runCatching { remote?.close() }
+                    runCatching { accepted?.close() }
+                }
+            }, "phoenix-dpi-bench-relay").apply {
+                isDaemon = true
+                start()
+            }
+
+            val start = System.currentTimeMillis()
+            localClient = Socket().apply {
+                tcpNoDelay = true
+                connect(InetSocketAddress("127.0.0.1", localPort), timeoutMs)
+                soTimeout = timeoutMs
+            }
+            val sniHost = if (emptySni) "" else sniDomain.trim()
+            ssl = sslFactory.createSocket(localClient, sniHost.ifEmpty { targetIp }, 443, true) as SSLSocket
+            ssl.soTimeout = timeoutMs
+            val params = ssl.sslParameters
+            if (!emptySni && sniHost.isNotBlank()) {
+                params.serverNames = listOf(SNIHostName(sniHost))
+            } else {
+                params.serverNames = emptyList()
+            }
+            ssl.sslParameters = params
+            ssl.startHandshake()
+            (System.currentTimeMillis() - start).coerceAtLeast(1L)
+        } catch (_: Exception) {
+            null
+        } finally {
+            runCatching { ssl?.close() }
+            runCatching { localClient?.close() }
+            runCatching { remote?.close() }
+            runCatching { accepted?.close() }
+            runCatching { server?.close() }
+            runCatching { relayThread?.interrupt() }
+        }
     }
 
     private fun probeDirectNetworkHealth(sslFactory: SSLSocketFactory): DirectProbeResult {

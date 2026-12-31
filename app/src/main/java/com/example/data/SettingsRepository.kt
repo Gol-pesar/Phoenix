@@ -329,6 +329,9 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.TLS_PROFILE_PRESET] = strategy.tlsProfilePreset.name
             prefs[Keys.NETWORK_LATENCY_MULTIPLIER] = strategy.networkLatencyMultiplier.coerceIn(1.0f, 3.0f)
             prefs[Keys.DISABLE_TIMEOUTS] = strategy.disableTimeouts
+            prefs[Keys.DPI_EVASION_MODE] = strategy.dpiEvasionMode.key
+            prefs[Keys.DPI_FRAGMENT_SIZE] = strategy.dpiFragmentSize.coerceIn(4, 32)
+            prefs[Keys.DPI_FRAGMENT_JITTER_MS] = strategy.dpiFragmentJitterMs.coerceIn(0, 10)
             if (strategy.lastConnectedRegion.isNotBlank()) {
                 prefs[Keys.LAST_CONNECTED_REGION] = strategy.lastConnectedRegion.trim().uppercase()
             }

@@ -521,6 +521,9 @@ data class CachedAutoStrategy(
     val networkLatencyMultiplier: Float,
     val disableTimeouts: Boolean,
     val lastConnectedRegion: String = "",
+    val dpiEvasionMode: DpiEvasionMode = DpiEvasionMode.FRAGMENT,
+    val dpiFragmentSize: Int = 12,
+    val dpiFragmentJitterMs: Int = 1,
 ) {
     fun applyTo(
         baseSettings: PhoenixSettings,
@@ -539,6 +542,9 @@ data class CachedAutoStrategy(
         tlsProfilePreset = tlsProfilePreset,
         networkLatencyMultiplier = networkLatencyMultiplier.coerceIn(1.0f, 3.0f),
         disableTimeouts = disableTimeouts,
+        dpiEvasionMode = dpiEvasionMode,
+        dpiFragmentSize = dpiFragmentSize.coerceIn(4, 32),
+        dpiFragmentJitterMs = dpiFragmentJitterMs.coerceIn(0, 10),
     )
 
     fun toJsonString(): String = org.json.JSONObject().apply {
@@ -556,6 +562,9 @@ data class CachedAutoStrategy(
         put("networkLatencyMultiplier", networkLatencyMultiplier.toDouble())
         put("disableTimeouts", disableTimeouts)
         put("lastConnectedRegion", lastConnectedRegion)
+        put("dpiEvasionMode", dpiEvasionMode.key)
+        put("dpiFragmentSize", dpiFragmentSize)
+        put("dpiFragmentJitterMs", dpiFragmentJitterMs)
     }.toString()
 
     companion object {
@@ -578,6 +587,9 @@ data class CachedAutoStrategy(
             networkLatencyMultiplier = s.networkLatencyMultiplier,
             disableTimeouts = s.disableTimeouts,
             lastConnectedRegion = connectedRegion.trim().uppercase(),
+            dpiEvasionMode = s.dpiEvasionMode,
+            dpiFragmentSize = s.dpiFragmentSize.coerceIn(4, 32),
+            dpiFragmentJitterMs = s.dpiFragmentJitterMs.coerceIn(0, 10),
         )
 
         fun fromJsonString(raw: String?): CachedAutoStrategy? {
@@ -600,6 +612,9 @@ data class CachedAutoStrategy(
                     networkLatencyMultiplier = obj.optDouble("networkLatencyMultiplier", 1.0).toFloat().coerceIn(1.0f, 3.0f),
                     disableTimeouts = obj.optBoolean("disableTimeouts", false),
                     lastConnectedRegion = obj.optString("lastConnectedRegion", "").trim().uppercase(),
+                    dpiEvasionMode = DpiEvasionMode.fromKey(obj.optString("dpiEvasionMode", DpiEvasionMode.FRAGMENT.key)),
+                    dpiFragmentSize = obj.optInt("dpiFragmentSize", 12).coerceIn(4, 32),
+                    dpiFragmentJitterMs = obj.optInt("dpiFragmentJitterMs", 1).coerceIn(0, 10),
                 )
             }.getOrNull()
         }

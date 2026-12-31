@@ -40,6 +40,143 @@ class PhoenixDpiEvasionProxy(
     companion object {
         private const val CONNECT_TIMEOUT_MS = 8_000
         private const val RELAY_BUFFER_SIZE = 32 * 1024
+
+        fun writeFirstPacketWithEvasion(
+            out: OutputStream,
+            data: ByteArray,
+            length: Int,
+            mode: DpiEvasionMode,
+            fragmentSize: Int,
+            jitterMs: Int,
+        ) {
+            if (mode == DpiEvasionMode.OFF) {
+                out.write(data, 0, length)
+                out.flush()
+                return
+            }
+
+            val frag = fragmentSize.coerceIn(4, 64)
+            val maxJitter = jitterMs.coerceIn(0, 15)
+
+            // Check if this is a TLS Handshake ClientHello record:
+            // Byte 0 = 0x16 (Handshake), Byte 1 = 0x03 (TLS 1.x), Byte 5 = 0x01 (ClientHello)
+            val isTlsClientHello = length >= 48 &&
+                data[0] == 0x16.toByte() &&
+                data[1] == 0x03.toByte() &&
+                data[5] == 0x01.toByte()
+
+            if (mode == DpiEvasionMode.STEALTH && isTlsClientHello) {
+                val recordLen = ((data[3].toInt() and 0xFF) shl 8) or (data[4].toInt() and 0xFF)
+                if (recordLen in 40..(length - 5)) {
+                    // RFC-valid TLS Record-Layer Split right across the SNI/extensions boundary
+                    val splitPoint = findTlsSniSplitOffset(data, 5, recordLen).coerceIn(16, recordLen - 16)
+                    val part2Len = recordLen - splitPoint
+
+                    val rec1 = ByteArray(5 + splitPoint)
+                    rec1[0] = data[0]
+                    rec1[1] = data[1]
+                    rec1[2] = data[2]
+                    rec1[3] = ((splitPoint ushr 8) and 0xFF).toByte()
+                    rec1[4] = (splitPoint and 0xFF).toByte()
+                    System.arraycopy(data, 5, rec1, 5, splitPoint)
+
+                    val rec2 = ByteArray(5 + part2Len)
+                    rec2[0] = data[0]
+                    rec2[1] = data[1]
+                    rec2[2] = data[2]
+                    rec2[3] = ((part2Len ushr 8) and 0xFF).toByte()
+                    rec2[4] = (part2Len and 0xFF).toByte()
+                    System.arraycopy(data, 5 + splitPoint, rec2, 5, part2Len)
+
+                    // Fragment both TLS records at the TCP layer with micro-jitter
+                    writeTcpFragmented(out, rec1, rec1.size, frag, maxJitter, maxFragments = 12)
+                    if (maxJitter > 0) sleepMicroJitter(maxJitter)
+                    writeTcpFragmented(out, rec2, rec2.size, frag, maxJitter, maxFragments = 12)
+
+                    // Any trailing bytes after the ClientHello record
+                    val consumed = 5 + recordLen
+                    if (length > consumed) {
+                        out.write(data, consumed, length - consumed)
+                        out.flush()
+                    }
+                    return
+                }
+            }
+
+            // Standard FRAGMENT mode (or HTTP/non-TLS handshake): fragment initial header bytes
+            writeTcpFragmented(out, data, length, frag, maxJitter, maxFragments = 16)
+        }
+
+        private fun findTlsSniSplitOffset(data: ByteArray, bodyStart: Int, bodyLen: Int): Int {
+            val fallback = (bodyLen / 2).coerceIn(24, (bodyLen - 16).coerceAtLeast(24))
+            return runCatching {
+                val end = bodyStart + bodyLen
+                var pos = bodyStart + 4 + 2 + 32 // HandshakeHdr(4) + Version(2) + Random(32)
+                if (pos >= end) return fallback
+                val sessionIdLen = data[pos].toInt() and 0xFF
+                pos += 1 + sessionIdLen
+                if (pos + 2 > end) return fallback
+                val cipherSuitesLen = ((data[pos].toInt() and 0xFF) shl 8) or (data[pos + 1].toInt() and 0xFF)
+                pos += 2 + cipherSuitesLen
+                if (pos + 1 > end) return fallback
+                val compLen = data[pos].toInt() and 0xFF
+                pos += 1 + compLen
+                if (pos + 2 > end) return fallback
+                val extTotalLen = ((data[pos].toInt() and 0xFF) shl 8) or (data[pos + 1].toInt() and 0xFF)
+                pos += 2
+                val extEnd = (pos + extTotalLen).coerceAtMost(end)
+                while (pos + 4 <= extEnd) {
+                    val extType = ((data[pos].toInt() and 0xFF) shl 8) or (data[pos + 1].toInt() and 0xFF)
+                    val extLen = ((data[pos + 2].toInt() and 0xFF) shl 8) or (data[pos + 3].toInt() and 0xFF)
+                    if (extType == 0x0000 && extLen > 6 && pos + 4 + extLen <= extEnd) {
+                        val sniMid = (pos + 4 + extLen / 2) - bodyStart
+                        if (sniMid in 16..(bodyLen - 16)) return sniMid
+                    }
+                    pos += 4 + extLen
+                }
+                fallback
+            }.getOrDefault(fallback)
+        }
+
+        private fun writeTcpFragmented(
+            out: OutputStream,
+            data: ByteArray,
+            length: Int,
+            fragSize: Int,
+            maxJitterMs: Int,
+            maxFragments: Int,
+        ) {
+            var offset = 0
+            var count = 0
+            while (offset < length && count < maxFragments) {
+                val step = if (count == 0) {
+                    (fragSize / 2).coerceIn(3, 12).coerceAtMost(length - offset)
+                } else {
+                    val jitteredSize = (fragSize + Random.nextInt(-2, 4)).coerceAtLeast(4)
+                    jitteredSize.coerceAtMost(length - offset)
+                }
+                out.write(data, offset, step)
+                out.flush()
+                offset += step
+                count++
+                if (offset < length && maxJitterMs > 0) {
+                    sleepMicroJitter(maxJitterMs)
+                }
+            }
+            if (offset < length) {
+                out.write(data, offset, length - offset)
+                out.flush()
+            }
+        }
+
+        private fun sleepMicroJitter(maxJitterMs: Int) {
+            val delay = Random.nextInt(1, maxJitterMs.coerceAtLeast(1) + 1).toLong()
+            try {
+                Thread.sleep(delay)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        }
     }
 
     private val running = AtomicBoolean(false)
@@ -204,134 +341,14 @@ class PhoenixDpiEvasionProxy(
     }
 
     private fun writeFirstPacketWithEvasion(out: OutputStream, data: ByteArray, length: Int) {
-        val frag = fragmentSize.coerceIn(4, 64)
-        val maxJitter = jitterMs.coerceIn(0, 15)
-
-        // Check if this is a TLS Handshake ClientHello record:
-        // Byte 0 = 0x16 (Handshake), Byte 1 = 0x03 (TLS 1.x), Byte 5 = 0x01 (ClientHello)
-        val isTlsClientHello = length >= 48 &&
-            data[0] == 0x16.toByte() &&
-            data[1] == 0x03.toByte() &&
-            data[5] == 0x01.toByte()
-
-        if (mode == DpiEvasionMode.STEALTH && isTlsClientHello) {
-            val recordLen = ((data[3].toInt() and 0xFF) shl 8) or (data[4].toInt() and 0xFF)
-            if (recordLen in 40..(length - 5)) {
-                // RFC-valid TLS Record-Layer Split right across the SNI/extensions boundary
-                val splitPoint = findTlsSniSplitOffset(data, 5, recordLen).coerceIn(16, recordLen - 16)
-                val part2Len = recordLen - splitPoint
-
-                val rec1 = ByteArray(5 + splitPoint)
-                rec1[0] = data[0]
-                rec1[1] = data[1]
-                rec1[2] = data[2]
-                rec1[3] = ((splitPoint ushr 8) and 0xFF).toByte()
-                rec1[4] = (splitPoint and 0xFF).toByte()
-                System.arraycopy(data, 5, rec1, 5, splitPoint)
-
-                val rec2 = ByteArray(5 + part2Len)
-                rec2[0] = data[0]
-                rec2[1] = data[1]
-                rec2[2] = data[2]
-                rec2[3] = ((part2Len ushr 8) and 0xFF).toByte()
-                rec2[4] = (part2Len and 0xFF).toByte()
-                System.arraycopy(data, 5 + splitPoint, rec2, 5, part2Len)
-
-                // Fragment both TLS records at the TCP layer with micro-jitter
-                writeTcpFragmented(out, rec1, rec1.size, frag, maxJitter, maxFragments = 12)
-                if (maxJitter > 0) sleepMicroJitter(maxJitter)
-                writeTcpFragmented(out, rec2, rec2.size, frag, maxJitter, maxFragments = 12)
-
-                // Any trailing bytes after the ClientHello record
-                val consumed = 5 + recordLen
-                if (length > consumed) {
-                    out.write(data, consumed, length - consumed)
-                    out.flush()
-                }
-                return
-            }
-        }
-
-        // Standard FRAGMENT mode (or HTTP/non-TLS handshake): fragment initial header bytes
-        writeTcpFragmented(out, data, length, frag, maxJitter, maxFragments = 16)
-    }
-
-    /**
-     * Locates the SNI extension inside a TLS ClientHello so the TLS record split slices right
-     * through the middle of the domain name (defeating SNI DPI signatures cleanly).
-     */
-    private fun findTlsSniSplitOffset(data: ByteArray, bodyStart: Int, bodyLen: Int): Int {
-        // Fallback default near middle of ClientHello
-        val fallback = (bodyLen / 2).coerceIn(24, (bodyLen - 16).coerceAtLeast(24))
-        return runCatching {
-            val end = bodyStart + bodyLen
-            var pos = bodyStart + 4 + 2 + 32 // HandshakeHdr(4) + Version(2) + Random(32)
-            if (pos >= end) return fallback
-            val sessionIdLen = data[pos].toInt() and 0xFF
-            pos += 1 + sessionIdLen
-            if (pos + 2 > end) return fallback
-            val cipherSuitesLen = ((data[pos].toInt() and 0xFF) shl 8) or (data[pos + 1].toInt() and 0xFF)
-            pos += 2 + cipherSuitesLen
-            if (pos + 1 > end) return fallback
-            val compLen = data[pos].toInt() and 0xFF
-            pos += 1 + compLen
-            if (pos + 2 > end) return fallback
-            val extTotalLen = ((data[pos].toInt() and 0xFF) shl 8) or (data[pos + 1].toInt() and 0xFF)
-            pos += 2
-            val extEnd = (pos + extTotalLen).coerceAtMost(end)
-            while (pos + 4 <= extEnd) {
-                val extType = ((data[pos].toInt() and 0xFF) shl 8) or (data[pos + 1].toInt() and 0xFF)
-                val extLen = ((data[pos + 2].toInt() and 0xFF) shl 8) or (data[pos + 3].toInt() and 0xFF)
-                if (extType == 0x0000 && extLen > 6 && pos + 4 + extLen <= extEnd) {
-                    // SNI extension found — slice right through the middle of the hostname!
-                    val sniMid = (pos + 4 + extLen / 2) - bodyStart
-                    if (sniMid in 16..(bodyLen - 16)) return sniMid
-                }
-                pos += 4 + extLen
-            }
-            fallback
-        }.getOrDefault(fallback)
-    }
-
-    private fun writeTcpFragmented(
-        out: OutputStream,
-        data: ByteArray,
-        length: Int,
-        fragSize: Int,
-        maxJitterMs: Int,
-        maxFragments: Int,
-    ) {
-        var offset = 0
-        var count = 0
-        while (offset < length && count < maxFragments) {
-            val step = if (count == 0) {
-                // First micro-slice splits the TLS/HTTP signature header cleanly
-                (fragSize / 2).coerceIn(3, 12).coerceAtMost(length - offset)
-            } else {
-                val jitteredSize = (fragSize + Random.nextInt(-2, 4)).coerceAtLeast(4)
-                jitteredSize.coerceAtMost(length - offset)
-            }
-            out.write(data, offset, step)
-            out.flush()
-            offset += step
-            count++
-            if (offset < length && maxJitterMs > 0) {
-                sleepMicroJitter(maxJitterMs)
-            }
-        }
-        if (offset < length) {
-            out.write(data, offset, length - offset)
-            out.flush()
-        }
-    }
-
-    private fun sleepMicroJitter(maxJitterMs: Int) {
-        val delay = Random.nextInt(1, maxJitterMs.coerceAtLeast(1) + 1).toLong()
-        try {
-            Thread.sleep(delay)
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
-        }
+        Companion.writeFirstPacketWithEvasion(
+            out = out,
+            data = data,
+            length = length,
+            mode = mode,
+            fragmentSize = fragmentSize,
+            jitterMs = jitterMs,
+        )
     }
 
     private fun splitHostPort(authority: String, defaultPort: Int): Pair<String, Int> {

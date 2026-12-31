@@ -12,6 +12,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -47,6 +48,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -54,10 +56,11 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -66,6 +69,7 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.i18n.AppStringsProvider
@@ -74,6 +78,7 @@ import com.example.model.AppLanguage
 import com.example.model.LanguagePreference
 import com.example.model.ThemeMode
 import com.example.model.TunnelStatus
+import com.example.ui.components.WavingFlagBackground
 import com.example.ui.screens.HelpGuideScreen
 import com.example.ui.screens.LogsScreen
 import com.example.ui.screens.PerAppRoutingScreen
@@ -239,19 +244,48 @@ fun PhoenixApp(
             palette = settings.colorPalette,
         ) {
             val cs = MaterialTheme.colorScheme
-            var showLangMenu by remember { mutableStateOf(false) }
+            val view = LocalView.current
+            if (!view.isInEditMode) {
+                SideEffect {
+                    val window = (view.context as? Activity)?.window
+                    if (window != null) {
+                        val insetsController = WindowCompat.getInsetsController(window, view)
+                        insetsController.isAppearanceLightStatusBars = !isDarkTheme
+                        insetsController.isAppearanceLightNavigationBars = !isDarkTheme
+                    }
+                }
+            }
 
-            BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            var showLangMenu by remember { mutableStateOf(false) }
+            val isCoreAlive = telemetry.status == TunnelStatus.CONNECTED || telemetry.status == TunnelStatus.GHOST_STANDBY
+            val showRootFlag = pagerState.currentPage == PAGE_TUNNEL &&
+                settings.wavingFlagBackgroundEnabled &&
+                isCoreAlive &&
+                telemetry.connectedRegion.isNotBlank()
+
+            BoxWithConstraints(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(cs.background),
+            ) {
                 val useNavigationRail = maxWidth >= 600.dp
+
+                // Full-bleed matte waving flag extends seamlessly behind the status bar & transparent header
+                WavingFlagBackground(
+                    regionCode = telemetry.connectedRegion,
+                    visible = showRootFlag,
+                    modifier = Modifier.fillMaxSize(),
+                )
 
                 Scaffold(
                     contentWindowInsets = WindowInsets.safeDrawing,
-                    containerColor = cs.background,
+                    containerColor = Color.Transparent,
                     snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
                     topBar = {
                         TopAppBar(
                             colors = TopAppBarDefaults.topAppBarColors(
-                                containerColor = cs.background,
+                                containerColor = Color.Transparent,
+                                scrolledContainerColor = Color.Transparent,
                                 titleContentColor = cs.onBackground,
                             ),
                             title = {
@@ -259,26 +293,24 @@ fun PhoenixApp(
                                     text = "PHOENIX",
                                     style = TextStyle(
                                         fontFamily = BrandFontFamily,
-                                        fontWeight = FontWeight.ExtraBold,
-                                        fontSize = 23.sp,
-                                        letterSpacing = 3.4.sp,
-                                        brush = Brush.linearGradient(
-                                            colors = listOf(cs.primary, cs.secondary),
-                                        ),
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 21.sp,
+                                        letterSpacing = 2.8.sp,
+                                        color = cs.onBackground,
                                     ),
                                     modifier = Modifier.testTag("brand_wordmark"),
                                 )
                             },
                             actions = {
-                                // Instant Dark / Light Theme Toggle right in the Top Header
+                                // Instant Dark / Light Theme Toggle right in the transparent Top Header
                                 IconButton(
                                     onClick = { viewModel.toggleDarkLightFromHeader(isDarkTheme) },
                                     modifier = Modifier.testTag("top_theme_toggle_button"),
                                 ) {
                                     Surface(
                                         shape = RoundedCornerShape(12.dp),
-                                        color = cs.surfaceContainer,
-                                        border = BorderStroke(1.dp, cs.outline.copy(alpha = 0.45f)),
+                                        color = cs.surfaceContainer.copy(alpha = 0.82f),
+                                        border = BorderStroke(1.dp, cs.outline.copy(alpha = 0.40f)),
                                     ) {
                                         Box(
                                             modifier = Modifier.size(36.dp),
@@ -287,8 +319,8 @@ fun PhoenixApp(
                                             Icon(
                                                 imageVector = if (isDarkTheme) PhoenixIcons.LightMode else PhoenixIcons.DarkMode,
                                                 contentDescription = if (isDarkTheme) strings.themeModeLight else strings.themeModeDark,
-                                                tint = cs.secondary,
-                                                modifier = Modifier.size(19.dp),
+                                                tint = cs.onSurface,
+                                                modifier = Modifier.size(18.dp),
                                             )
                                         }
                                     }
@@ -299,8 +331,8 @@ fun PhoenixApp(
                                     Surface(
                                         onClick = { showLangMenu = true },
                                         shape = RoundedCornerShape(12.dp),
-                                        color = cs.surfaceContainer,
-                                        border = BorderStroke(1.dp, cs.outline.copy(alpha = 0.45f)),
+                                        color = cs.surfaceContainer.copy(alpha = 0.82f),
+                                        border = BorderStroke(1.dp, cs.outline.copy(alpha = 0.40f)),
                                         modifier = Modifier.testTag("top_language_button"),
                                     ) {
                                         Row(
@@ -312,7 +344,7 @@ fun PhoenixApp(
                                                 imageVector = PhoenixIcons.Language,
                                                 contentDescription = strings.languageSectionTitle,
                                                 tint = cs.primary,
-                                                modifier = Modifier.size(17.dp),
+                                                modifier = Modifier.size(16.dp),
                                             )
                                             Text(
                                                 text = resolvedLanguage.shortBadge,
@@ -320,6 +352,8 @@ fun PhoenixApp(
                                                 fontWeight = FontWeight.Bold,
                                                 fontSize = 11.5.sp,
                                                 color = cs.onSurface,
+                                                maxLines = 1,
+                                                softWrap = false,
                                             )
                                         }
                                     }

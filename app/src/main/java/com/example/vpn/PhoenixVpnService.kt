@@ -48,6 +48,7 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
         const val ACTION_RECONNECT = "com.example.vpn.ACTION_RECONNECT"
         const val ACTION_REQUEST_STATE = "com.example.vpn.ACTION_REQUEST_STATE"
         const val ACTION_SWITCH_CF_COUNTRY = "com.example.vpn.ACTION_SWITCH_CF_COUNTRY"
+        const val ACTION_SWITCH_HOP2_REGION = "com.example.vpn.ACTION_SWITCH_HOP2_REGION"
 
         private const val NOTIFICATION_CHANNEL_ID = "phoenix_vpn_channel"
         private const val NOTIFICATION_ID = 4201
@@ -113,6 +114,7 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
     private val listeningHttpPort = AtomicInteger(0)
     private val listeningHop2SocksPort = AtomicInteger(0)
     private val listeningHop2HttpPort = AtomicInteger(0)
+    private val activeBoundSocksPort = AtomicInteger(0)
 
     // ---- In-Process Cloudflare Worker WebSocket Bridge for Psiphon + CloudFlare ----
 
@@ -267,6 +269,36 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
                 }
                 return if (isRunning.get()) START_STICKY else START_NOT_STICKY
             }
+            ACTION_SWITCH_HOP2_REGION -> {
+                val targetRegion = intent.getStringExtra(PhoenixVpnIpc.EXTRA_EGRESS_REGION).orEmpty().trim().uppercase()
+                val hop2Cfg = intent.getStringExtra(PhoenixVpnIpc.EXTRA_HOP2_CONFIG_FILE_PATH).orEmpty()
+                val hop2Entries = intent.getStringExtra(PhoenixVpnIpc.EXTRA_HOP2_ENTRIES_FILE_PATH).orEmpty()
+                if (isRunning.get() && activeParams.psiphonInPsiphon && isHop1Connected.get()) {
+                    activeParams = activeParams.copy(
+                        egressRegion = targetRegion,
+                        hop2ConfigFilePath = hop2Cfg.ifBlank { activeParams.hop2ConfigFilePath },
+                        hop2EntriesFilePath = hop2Entries.ifBlank { activeParams.hop2EntriesFilePath },
+                    )
+                    val (_, fallbackHop1Http) = PsiphonConfigBuilder.resolveHop1InternalPorts(
+                        activeParams.socksPort,
+                        activeParams.httpPort,
+                    )
+                    val hop1Http = listeningHttpPort.get().takeIf { it > 0 } ?: fallbackHop1Http
+                    isHop2Connected.set(false)
+                    isHop2Started.set(false)
+                    TunnelStateHolder.updateHop2Connecting(true)
+                    if (!isGhostStandby.get()) {
+                        TunnelStateHolder.updateStatus(TunnelStatus.CONNECTING)
+                    }
+                    broadcastTelemetry()
+                    emitLog(
+                        LogLevel.TUNNEL,
+                        "[Hop 2] Switching locked country to ${targetRegion.ifBlank { "AUTO" }} over live Hop 1 (127.0.0.1:$hop1Http)…",
+                    )
+                    startHop2PsiphonService(hop1Http, forceRestart = true)
+                }
+                return if (isRunning.get()) START_STICKY else START_NOT_STICKY
+            }
             ACTION_RECONNECT -> {
                 serviceScope.launch {
                     emitLog(LogLevel.INFO, "Reconnecting Psiphon tunnel…")
@@ -289,16 +321,14 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
 
     private fun extractRunParams(intent: Intent?): ActiveRunParams {
         if (intent == null) return activeParams
-        val dpiMode = runCatching {
-            DpiEvasionMode.valueOf(
-                intent.getStringExtra(PhoenixVpnIpc.EXTRA_DPI_EVASION_MODE) ?: DpiEvasionMode.FRAGMENT.name,
-            )
-        }.getOrDefault(DpiEvasionMode.FRAGMENT)
-        val nat64 = runCatching {
-            Nat64Preset.valueOf(
-                intent.getStringExtra(PhoenixVpnIpc.EXTRA_CF_NAT64_PRESET) ?: Nat64Preset.DISABLED.name,
-            )
-        }.getOrDefault(Nat64Preset.DISABLED)
+        val rawDpi = intent.getStringExtra(PhoenixVpnIpc.EXTRA_DPI_EVASION_MODE)
+        val dpiMode = DpiEvasionMode.entries.firstOrNull {
+            it.key.equals(rawDpi, ignoreCase = true) || it.name.equals(rawDpi, ignoreCase = true)
+        } ?: DpiEvasionMode.FRAGMENT
+        val rawNat64 = intent.getStringExtra(PhoenixVpnIpc.EXTRA_CF_NAT64_PRESET)
+        val nat64 = Nat64Preset.entries.firstOrNull {
+            it.key.equals(rawNat64, ignoreCase = true) || it.name.equals(rawNat64, ignoreCase = true)
+        } ?: Nat64Preset.DISABLED
         return ActiveRunParams(
             configFilePath = intent.getStringExtra(PhoenixVpnIpc.EXTRA_CONFIG_FILE_PATH).orEmpty(),
             serverEntriesFilePath = intent.getStringExtra(PhoenixVpnIpc.EXTRA_SERVER_ENTRIES_FILE_PATH).orEmpty(),
@@ -446,10 +476,14 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
         }
     }
 
-    private fun startHop2PsiphonService(hop1HttpPort: Int) {
+    private fun startHop2PsiphonService(hop1HttpPort: Int, forceRestart: Boolean = false) {
         val params = activeParams
         if (!isRunning.get() || !params.psiphonInPsiphon || hop1HttpPort <= 0) return
-        if (!isHop2Started.compareAndSet(false, true)) return
+        if (forceRestart) {
+            isHop2Started.set(true)
+        } else if (!isHop2Started.compareAndSet(false, true)) {
+            return
+        }
         val intent = Intent(this, PhoenixHop2Service::class.java).apply {
             action = PhoenixHop2Service.ACTION_START_HOP2
             putExtra(PhoenixVpnIpc.EXTRA_HOP2_CONFIG_FILE_PATH, params.hop2ConfigFilePath)
@@ -608,7 +642,25 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
     @Synchronized
     private fun ensureVpnInterfaceActive(params: ActiveRunParams, socksProxyPort: Int, httpProxyPort: Int) {
         if (!isRunning.get() || socksProxyPort <= 0) return
-        if (vpnInterface != null) return
+        if (vpnInterface != null) {
+            if (activeBoundSocksPort.get() == socksProxyPort) return
+            // Hop 2 rebound onto a different SOCKS port after live country switch: rebind Tun2Socks seamlessly
+            val existingVpn = vpnInterface
+            if (existingVpn != null) {
+                tun2Socks?.stop()
+                tun2Socks = PhoenixTun2Socks(
+                    vpnInterface = existingVpn,
+                    socksHost = "127.0.0.1",
+                    socksPort = socksProxyPort,
+                    muxEnabled = params.muxEnabled,
+                    muxConcurrency = params.muxConcurrency,
+                    onLog = { level, message -> emitLog(level, message) },
+                ).also { it.start() }
+                activeBoundSocksPort.set(socksProxyPort)
+                emitLog(LogLevel.TUNNEL, "Tun2Socks switched live to 127.0.0.1:$socksProxyPort.")
+                return
+            }
+        }
 
         val builder = Builder()
             .setSession("Phoenix")
@@ -677,6 +729,7 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
             muxConcurrency = params.muxConcurrency,
             onLog = { level, message -> emitLog(level, message) },
         ).also { it.start() }
+        activeBoundSocksPort.set(socksProxyPort)
     }
 
     private fun pauseVpnForGhostMode() {
@@ -805,6 +858,7 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
 
     @Synchronized
     private fun closeVpnInterface() {
+        activeBoundSocksPort.set(0)
         runCatching { tun2Socks?.stop() }
         tun2Socks = null
         runCatching { vpnInterface?.close() }

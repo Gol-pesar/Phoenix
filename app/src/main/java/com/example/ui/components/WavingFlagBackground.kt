@@ -30,6 +30,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
@@ -40,12 +41,12 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
- * High-definition, matte waving country flag background rendered behind the Tunnel Dashboard.
+ * High-definition, matte waving country flag background rendered full-bleed behind the transparent
+ * header and Tunnel Dashboard.
  *
- * Renders each country flag ONCE onto an anti-aliased 960x640 offscreen Bitmap (authentic emblems,
- * stars, Union Jack, Brazilian globe, Canadian maple leaf, South Korean Taegeuk & trigrams,
- * Turkish crescent, Ashoka Chakra, Iranian emblem, Nordic crosses, etc.) and warps it smoothly
- * across 120 overlapping cloth-wave strips with specular silk highlights and matte theme blend.
+ * Renders each country flag ONCE onto an anti-aliased 960x640 offscreen Bitmap and warps it smoothly
+ * across contiguous non-overlapping columns inside a single uniform-opacity composited layer (so zero
+ * vertical pinstripe artifacts ever appear), finished with a calm matte theme scrim.
  */
 @Composable
 fun WavingFlagBackground(
@@ -58,8 +59,8 @@ fun WavingFlagBackground(
 
     AnimatedVisibility(
         visible = showFlag,
-        enter = fadeIn(animationSpec = tween(durationMillis = 700)),
-        exit = fadeOut(animationSpec = tween(durationMillis = 450)),
+        enter = fadeIn(animationSpec = tween(durationMillis = 650)),
+        exit = fadeOut(animationSpec = tween(durationMillis = 400)),
         modifier = modifier,
     ) {
         val cs = MaterialTheme.colorScheme
@@ -71,44 +72,51 @@ fun WavingFlagBackground(
             initialValue = 0f,
             targetValue = (2.0 * PI).toFloat(),
             animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 4600, easing = LinearEasing),
+                animation = tween(durationMillis = 5200, easing = LinearEasing),
                 repeatMode = RepeatMode.Restart,
             ),
             label = "hd_flag_phase",
         )
 
+        val flagLayerAlpha = if (isDark) 0.28f else 0.20f
+
         Box(modifier = Modifier.fillMaxSize()) {
-            Canvas(modifier = Modifier.fillMaxSize()) {
+            // Layer 1: Smooth cloth wave composited at a single uniform opacity (no strip overlap seams!)
+            Canvas(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer { alpha = flagLayerAlpha },
+            ) {
                 val w = size.width
                 val h = size.height
                 if (w <= 0f || h <= 0f) return@Canvas
 
                 val srcW = flagBitmap.width
                 val srcH = flagBitmap.height
-                val flagTop = -h * 0.025f
-                val flagHeight = h * 0.65f
-                val strips = 120
-                val baseAlpha = if (isDark) 0.34f else 0.28f
-                val primaryAmp = flagHeight * 0.030f
-                val secondaryAmp = flagHeight * 0.011f
+                val flagTop = -h * 0.02f
+                val flagHeight = h * 0.62f
+                val strips = 96
+                val primaryAmp = flagHeight * 0.026f
+                val secondaryAmp = flagHeight * 0.009f
 
                 for (i in 0 until strips) {
                     val u0 = i.toFloat() / strips.toFloat()
                     val u1 = (i + 1).toFloat() / strips.toFloat()
                     val uMid = (u0 + u1) * 0.5f
 
-                    val flutter = 0.24f + 0.76f * uMid
-                    val a1 = (uMid * 2.15f * PI.toFloat()) - phase
-                    val a2 = (uMid * 4.35f * PI.toFloat()) - (phase * 1.45f)
+                    val flutter = 0.20f + 0.80f * uMid
+                    val a1 = (uMid * 2.05f * PI.toFloat()) - phase
+                    val a2 = (uMid * 4.10f * PI.toFloat()) - (phase * 1.40f)
                     val dy = (sin(a1) * primaryAmp + sin(a2) * secondaryAmp) * flutter
                     val slope = (cos(a1) * 0.72f + cos(a2) * 0.28f) * flutter
 
-                    val sX = (u0 * srcW).toInt().coerceIn(0, srcW - 1)
-                    val sW = ((u1 - u0) * srcW).roundToInt().coerceAtLeast(1).coerceAtMost(srcW - sX)
+                    val sX = (u0 * srcW).roundToInt().coerceIn(0, srcW - 1)
+                    val sNextX = (u1 * srcW).roundToInt().coerceIn(sX + 1, srcW)
+                    val sW = (sNextX - sX).coerceAtLeast(1)
 
-                    val dX = (u0 * w).toInt()
-                    val dNextX = (u1 * w).toInt()
-                    val dW = (dNextX - dX + 2).coerceAtLeast(2)
+                    val dX = (u0 * w).roundToInt()
+                    val dNextX = (u1 * w).roundToInt()
+                    val dW = (dNextX - dX).coerceAtLeast(1)
                     val dY = (flagTop + dy).roundToInt()
                     val dH = flagHeight.roundToInt()
 
@@ -118,20 +126,20 @@ fun WavingFlagBackground(
                         srcSize = IntSize(sW, srcH),
                         dstOffset = IntOffset(dX, dY),
                         dstSize = IntSize(dW, dH),
-                        alpha = baseAlpha,
+                        alpha = 1f,
                         filterQuality = FilterQuality.High,
                     )
 
-                    // Directional cloth fold shading (specular crest highlight + soft shadow trough)
+                    // Subtle cloth fold shading matching exact column bounds
                     if (slope > 0f) {
-                        val hiAlpha = (slope * if (isDark) 0.10f else 0.15f).coerceIn(0f, 0.18f)
+                        val hiAlpha = (slope * 0.14f).coerceIn(0f, 0.16f)
                         drawRect(
                             color = Color.White.copy(alpha = hiAlpha),
                             topLeft = Offset(dX.toFloat(), dY.toFloat()),
                             size = Size(dW.toFloat(), dH.toFloat()),
                         )
                     } else {
-                        val shAlpha = (-slope * if (isDark) 0.17f else 0.11f).coerceIn(0f, 0.22f)
+                        val shAlpha = (-slope * 0.20f).coerceIn(0f, 0.24f)
                         drawRect(
                             color = Color.Black.copy(alpha = shAlpha),
                             topLeft = Offset(dX.toFloat(), dY.toFloat()),
@@ -139,27 +147,29 @@ fun WavingFlagBackground(
                         )
                     }
                 }
+            }
 
-                // Matte frosted atmospheric veil fading seamlessly into theme background
+            // Layer 2: Calm matte scrim ensuring crisp legibility behind transparent header & content
+            Canvas(modifier = Modifier.fillMaxSize()) {
                 drawRect(
                     brush = Brush.verticalGradient(
-                        0.00f to cs.background.copy(alpha = if (isDark) 0.22f else 0.20f),
-                        0.30f to cs.background.copy(alpha = if (isDark) 0.30f else 0.28f),
-                        0.55f to cs.background.copy(alpha = 0.85f),
-                        0.70f to cs.background,
+                        0.00f to cs.background.copy(alpha = if (isDark) 0.34f else 0.36f),
+                        0.16f to cs.background.copy(alpha = if (isDark) 0.18f else 0.22f),
+                        0.40f to cs.background.copy(alpha = if (isDark) 0.42f else 0.48f),
+                        0.58f to cs.background.copy(alpha = 0.92f),
+                        0.68f to cs.background,
                         1.00f to cs.background,
                     ),
                     topLeft = Offset.Zero,
                     size = size,
                 )
 
-                // Soft lateral matte vignette
                 drawRect(
                     brush = Brush.horizontalGradient(
-                        0.00f to cs.background.copy(alpha = 0.34f),
-                        0.16f to Color.Transparent,
-                        0.84f to Color.Transparent,
-                        1.00f to cs.background.copy(alpha = 0.34f),
+                        0.00f to cs.background.copy(alpha = 0.28f),
+                        0.14f to Color.Transparent,
+                        0.86f to Color.Transparent,
+                        1.00f to cs.background.copy(alpha = 0.28f),
                     ),
                     topLeft = Offset.Zero,
                     size = size,

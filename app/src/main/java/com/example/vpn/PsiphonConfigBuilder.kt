@@ -361,7 +361,8 @@ object PsiphonConfigBuilder {
             root.put("SponsorId", DEFAULT_SPONSOR_ID)
         }
 
-        val hop2DataDir = File(context.filesDir, PSIPHON_HOP2_DATA_DIR_NAME).apply { mkdirs() }
+        val targetRegion = settings.egressRegion.trim().uppercase(Locale.US)
+        val hop2DataDir = prepareHop2DataDirectory(context, targetRegion)
         root.put("DataRootDirectory", hop2DataDir.absolutePath)
         root.put("ClientPlatform", "Android_${Build.VERSION.RELEASE}_${Build.VERSION.SDK_INT}")
         root.put("ClientVersion", "1")
@@ -381,25 +382,43 @@ object PsiphonConfigBuilder {
             root.remove("ListenInterface")
         }
 
-        // Lock Hop 2 onto the user's chosen Egress Region!
-        root.put("EgressRegion", settings.egressRegion.trim().uppercase(Locale.US))
+        // Lock Hop 2 strictly onto the user's chosen Egress Region (or AUTO if blank)
+        root.put("EgressRegion", targetRegion)
 
         // Chain Hop 2 through Hop 1's live Psiphon tunnel
         root.put("UpstreamProxyURL", "http://127.0.0.1:$hop1HttpPort")
 
-        // Since Hop 2 runs inside Hop 1's encrypted tunnel, use fast unfronted TCP protocols (no fronting overhead)
+        // Since Hop 2 runs inside Hop 1's encrypted tunnel, use fast unfronted protocols with full region coverage
         root.put(
             "LimitTunnelProtocols",
-            JSONArray(listOf("OSSH", "SSH", "UNFRONTED-MEEK-HTTPS-OSSH", "UNFRONTED-MEEK-OSSH")),
+            JSONArray(listOf("OSSH", "SSH", "TLS-OSSH", "UNFRONTED-MEEK-HTTPS-OSSH", "UNFRONTED-MEEK-OSSH")),
         )
         root.put("TunnelPoolSize", 2)
-        root.put("ConnectionWorkerPoolSize", 32)
+        root.put("ConnectionWorkerPoolSize", 48)
         root.put("EmitDiagnosticNotices", false)
         root.put("EmitBytesTransferred", true)
         root.put("EmitServerAlerts", true)
         root.put("UseIndistinguishableTLS", true)
 
         return root.toString()
+    }
+
+    private fun prepareHop2DataDirectory(context: Context, targetRegion: String): File {
+        val dir = File(context.filesDir, PSIPHON_HOP2_DATA_DIR_NAME)
+        val marker = File(dir, ".hop2_region")
+        val prevRegion = runCatching {
+            if (marker.exists() && marker.isFile) marker.readText(Charsets.UTF_8).trim().uppercase(Locale.US) else ""
+        }.getOrDefault("")
+        // When switching to a different locked country, clear stale Hop 2 BoltDB cache so Psiphon #2
+        // does not stick to cached endpoints from the previous country.
+        if (prevRegion.isNotEmpty() && prevRegion != targetRegion) {
+            runCatching {
+                if (dir.exists()) dir.deleteRecursively()
+            }
+        }
+        if (!dir.exists()) dir.mkdirs()
+        runCatching { marker.writeText(targetRegion, Charsets.UTF_8) }
+        return dir
     }
 
     fun analyzeBootstrapReadiness(context: Context, settings: PhoenixSettings): BootstrapConfigStatus {
