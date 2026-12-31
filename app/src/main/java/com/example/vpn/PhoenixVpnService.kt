@@ -81,6 +81,7 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
         val dpiEvasionMode: DpiEvasionMode = DpiEvasionMode.FRAGMENT,
         val dpiFragmentSize: Int = 12,
         val dpiJitterMs: Int = 2,
+        val dpiMultiRace: Boolean = false,
         val frontingSummary: String = "Fronting=OFF",
         val attemptId: Long = 0L,
     ) {
@@ -357,6 +358,7 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
             dpiEvasionMode = dpiMode,
             dpiFragmentSize = intent.getIntExtra(PhoenixVpnIpc.EXTRA_DPI_FRAGMENT_SIZE, 12).coerceIn(4, 64),
             dpiJitterMs = intent.getIntExtra(PhoenixVpnIpc.EXTRA_DPI_JITTER_MS, 2).coerceIn(0, 15),
+            dpiMultiRace = intent.getBooleanExtra(PhoenixVpnIpc.EXTRA_DPI_MULTI_RACE, false),
             frontingSummary = intent.getStringExtra(PhoenixVpnIpc.EXTRA_FRONTING_SUMMARY) ?: "Fronting=OFF",
             attemptId = PhoenixVpnIpc.readAttemptId(intent),
         )
@@ -440,12 +442,13 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
                     return@launch
                 }
 
-                // Launch Anti-DPI Fragmentation Proxy when enabled and no custom external upstream proxy is configured
-                if (params.dpiEvasionMode != DpiEvasionMode.OFF && !params.upstreamEnabled) {
+                // Launch Anti-DPI Fragmentation Proxy when enabled (or Multi-Profile Race is active) and no custom external upstream proxy is configured
+                if ((params.dpiEvasionMode != DpiEvasionMode.OFF || params.dpiMultiRace) && !params.upstreamEnabled) {
                     val proxy = PhoenixDpiEvasionProxy(
-                        mode = params.dpiEvasionMode,
+                        mode = if (params.dpiEvasionMode == DpiEvasionMode.OFF) DpiEvasionMode.FRAGMENT else params.dpiEvasionMode,
                         fragmentSize = params.dpiFragmentSize,
                         jitterMs = params.dpiJitterMs,
+                        multiProfileRace = params.dpiMultiRace,
                         protectSocket = { sock -> protect(sock) },
                         onLog = { lvl, msg -> emitLog(lvl, msg) },
                     )
@@ -939,9 +942,10 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
             activeParams.psiphonInPsiphon -> "Psiphon-in-Psiphon (Hop1=AUTO -> Hop2=${activeParams.egressRegion.ifBlank { "AUTO" }})"
             else -> "Direct"
         }
+        val dpiLabel = if (activeParams.dpiMultiRace) "${activeParams.dpiEvasionMode.name}+RACE4x" else activeParams.dpiEvasionMode.name
         emitLog(
             LogLevel.INFO,
-            "Loaded Psiphon config (Mode=$modeLabel, AntiDPI=${activeParams.dpiEvasionMode.name}, SOCKS=${activeParams.socksPort}, HTTP=${activeParams.httpPort})",
+            "Loaded Psiphon config (Mode=$modeLabel, AntiDPI=$dpiLabel, SOCKS=${activeParams.socksPort}, HTTP=${activeParams.httpPort})",
         )
         return json
     }
@@ -954,6 +958,19 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
     }
 
     override fun onDiagnosticMessage(message: String) {
+        when {
+            message.startsWith("ClientRegion:") ||
+                message.startsWith("Homepage:") ||
+                message.startsWith("ServerTimestamp:") ||
+                message.startsWith("ActiveAuthorizationIDs:") -> {
+                TunnelStateHolder.updateHandshakeProgress(2)
+                broadcastTelemetry()
+            }
+            message.startsWith("ApplicationParameters:") -> {
+                TunnelStateHolder.updateHandshakeProgress(1)
+                broadcastTelemetry()
+            }
+        }
         val level = when {
             message.contains("error", ignoreCase = true) || message.contains("failed", ignoreCase = true) -> LogLevel.WARN
             message.contains("tunnel", ignoreCase = true) || message.contains("connected", ignoreCase = true) -> LogLevel.TUNNEL
@@ -963,9 +980,10 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
     }
 
     override fun onAvailableEgressRegions(regions: MutableList<String>) {
-        TunnelStateHolder.updateRegions(availableRegions = regions.toList())
+        val filtered = regions.filterNot { it.trim().equals("IL", ignoreCase = true) }
+        TunnelStateHolder.updateRegions(availableRegions = filtered)
         broadcastTelemetry()
-        emitLog(LogLevel.INFO, "Available egress regions: ${regions.joinToString(", ")}")
+        emitLog(LogLevel.INFO, "Available egress regions: ${filtered.joinToString(", ")}")
     }
 
     override fun onSocksProxyPortInUse(port: Int) {
@@ -1154,6 +1172,7 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
     }
 
     override fun onClientRegion(region: String) {
+        TunnelStateHolder.updateHandshakeProgress(2)
         TunnelStateHolder.updateRegions(clientRegion = region)
         broadcastTelemetry()
     }

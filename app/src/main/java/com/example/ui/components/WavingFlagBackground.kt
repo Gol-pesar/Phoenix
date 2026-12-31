@@ -579,34 +579,6 @@ private object HighResFlagRenderer {
                 fillRect(c, cs * 0.40f, 0f, cs * 0.60f, cs, white)
                 fillRect(c, 0f, cs * 0.40f, cs, cs * 0.60f, white)
             }
-            "IL" -> {
-                val ilBlue = 0xFF0038B8.toInt()
-                drawHStripes(c, w, h, listOf(white to 0.12f, ilBlue to 0.14f, white to 0.48f, ilBlue to 0.14f, white to 0.12f))
-                val cx = w * 0.50f
-                val cy = h * 0.50f
-                val r = h * 0.155f
-                val stroke = paint(ilBlue, Paint.Style.STROKE, h * 0.022f)
-                val t1 = Path().apply {
-                    for (i in 0 until 3) {
-                        val a = Math.toRadians(-90.0 + i * 120.0)
-                        val px = cx + (r * cos(a)).toFloat()
-                        val py = cy + (r * sin(a)).toFloat()
-                        if (i == 0) moveTo(px, py) else lineTo(px, py)
-                    }
-                    close()
-                }
-                val t2 = Path().apply {
-                    for (i in 0 until 3) {
-                        val a = Math.toRadians(90.0 + i * 120.0)
-                        val px = cx + (r * cos(a)).toFloat()
-                        val py = cy + (r * sin(a)).toFloat()
-                        if (i == 0) moveTo(px, py) else lineTo(px, py)
-                    }
-                    close()
-                }
-                c.drawPath(t1, stroke)
-                c.drawPath(t2, stroke)
-            }
             "VN" -> {
                 fillRect(c, 0f, 0f, w, h, 0xFFDA251D.toInt())
                 drawStar(c, w * 0.50f, h * 0.50f, h * 0.28f, h * 0.11f, 5, yellow)

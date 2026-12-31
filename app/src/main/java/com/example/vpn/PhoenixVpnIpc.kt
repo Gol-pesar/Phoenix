@@ -45,12 +45,14 @@ object PhoenixVpnIpc {
     const val EXTRA_DPI_EVASION_MODE = "extra_dpi_evasion_mode"
     const val EXTRA_DPI_FRAGMENT_SIZE = "extra_dpi_fragment_size"
     const val EXTRA_DPI_JITTER_MS = "extra_dpi_jitter_ms"
+    const val EXTRA_DPI_MULTI_RACE = "extra_dpi_multi_race"
 
     // Telemetry broadcast extras (:vpn process -> UI process)
     const val EXTRA_STATUS = "extra_status"
     const val EXTRA_CONNECTED_REGION = "extra_connected_region"
     const val EXTRA_HOP1_REGION = "extra_hop1_region"
     const val EXTRA_HOP2_CONNECTING = "extra_hop2_connecting"
+    const val EXTRA_HANDSHAKE_PROGRESS = "extra_handshake_progress"
     const val EXTRA_CLIENT_REGION = "extra_client_region"
     const val EXTRA_CLIENT_ADDRESS = "extra_client_address"
     const val EXTRA_ACTIVE_SOCKS_PORT = "extra_active_socks_port"
@@ -76,6 +78,7 @@ object PhoenixVpnIpc {
             putExtra(EXTRA_CONNECTED_REGION, telemetry.connectedRegion)
             putExtra(EXTRA_HOP1_REGION, telemetry.hop1Region)
             putExtra(EXTRA_HOP2_CONNECTING, telemetry.hop2Connecting)
+            putExtra(EXTRA_HANDSHAKE_PROGRESS, telemetry.handshakeProgress)
             putExtra(EXTRA_CLIENT_REGION, telemetry.clientRegion)
             putExtra(EXTRA_CLIENT_ADDRESS, telemetry.clientAddress)
             putExtra(EXTRA_ACTIVE_SOCKS_PORT, telemetry.activeSocksPort)
@@ -103,6 +106,7 @@ object PhoenixVpnIpc {
             connectedRegion = intent.getStringExtra(EXTRA_CONNECTED_REGION).orEmpty(),
             hop1Region = intent.getStringExtra(EXTRA_HOP1_REGION).orEmpty(),
             hop2Connecting = intent.getBooleanExtra(EXTRA_HOP2_CONNECTING, false),
+            handshakeProgress = intent.getIntExtra(EXTRA_HANDSHAKE_PROGRESS, 0),
             clientRegion = intent.getStringExtra(EXTRA_CLIENT_REGION).orEmpty(),
             clientAddress = intent.getStringExtra(EXTRA_CLIENT_ADDRESS).orEmpty(),
             activeSocksPort = intent.getIntExtra(EXTRA_ACTIVE_SOCKS_PORT, 0),

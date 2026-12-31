@@ -253,24 +253,12 @@ object PsiphonConfigBuilder {
         }
 
         // Protocol selection:
-        // - Explicit preset uses those exact protocols.
-        // - When Domain Fronting or IP Fronting is enabled with AUTO preset, prioritize TCP-first
-        //   FRONTED-MEEK protocols so Psiphon actively routes through the user's clean fronting IPs!
+        // - Explicit preset (e.g. FRONTED_MEEK) restricts Psiphon to those exact protocols.
+        // - AUTO leaves LimitTunnelProtocols unset so Psiphon simultaneously races patched
+        //   FRONTED-MEEK entries alongside OSSH, TLS-OSSH, QUIC-OSSH, UNFRONTED-MEEK, and INPROXY
+        //   (critical for Irancell / strict carriers where fronted Akamai may be throttled).
         if (settings.tunnelProtocolPreset.psiphonProtocols.isNotEmpty()) {
             root.put("LimitTunnelProtocols", JSONArray(settings.tunnelProtocolPreset.psiphonProtocols))
-        } else if (settings.domainFrontingEnabled || settings.ipFrontingEnabled) {
-            if (!root.has("LimitTunnelProtocols")) {
-                root.put(
-                    "LimitTunnelProtocols",
-                    JSONArray(
-                        listOf(
-                            "FRONTED-MEEK-QUIC-OSSH",
-                            "FRONTED-MEEK-OSSH",
-                            "FRONTED-MEEK-HTTP-OSSH",
-                        ),
-                    ),
-                )
-            }
         }
 
         // Fast, mobile-safe Go dialer concurrency + anti-bufferbloat steady-state pool:
@@ -564,17 +552,24 @@ object PsiphonConfigBuilder {
         if (!settings.domainFrontingEnabled && !settings.ipFrontingEnabled) return trimmed
 
         val cleanIps = settings.parsedCleanFrontingIps()
-        val sniDomain = if (settings.frontingEmptySni) "" else settings.frontingSniDomain.trim()
+        val sniList = if (settings.frontingEmptySni) {
+            emptyList()
+        } else {
+            settings.frontingSniDomain
+                .split(',', ';')
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+        }
         val meekHost = settings.frontingMeekHost.trim()
 
-        val hasExplicitOverride = (settings.domainFrontingEnabled && (settings.frontingEmptySni || sniDomain.isNotBlank() || meekHost.isNotBlank())) ||
+        val hasExplicitOverride = (settings.domainFrontingEnabled && (settings.frontingEmptySni || sniList.isNotEmpty() || meekHost.isNotBlank())) ||
             (settings.ipFrontingEnabled && cleanIps.isNotEmpty())
         if (!hasExplicitOverride) return trimmed
 
         val parsed = getOrParseEntries(trimmed)
         if (parsed.isEmpty()) return ""
 
-        val frontedLines = ArrayList<String>(32)
+        val frontedLines = ArrayList<String>(48)
         val otherLines = ArrayList<String>(parsed.size)
         var frontedEntryIndex = 0
 
@@ -584,13 +579,20 @@ object PsiphonConfigBuilder {
                 continue
             }
             val entryIps = if (cleanIps.size > 1) {
-                // Keep every fronted entry locked onto the top 4 lowest-ping confirmed IPs first
-                val fastWindow = cleanIps.size.coerceAtMost(4)
+                // Keep every fronted entry locked onto the top 6 lowest-ping confirmed IPs first
+                val fastWindow = cleanIps.size.coerceAtMost(6)
                 val shift = frontedEntryIndex % fastWindow
                 cleanIps.drop(shift) + cleanIps.take(shift)
             } else {
                 cleanIps
             }
+            val chosenSniToken = when {
+                settings.frontingEmptySni -> "EMPTY"
+                sniList.isNotEmpty() -> sniList[frontedEntryIndex % sniList.size]
+                else -> ""
+            }
+            val entryEmptySni = settings.frontingEmptySni || chosenSniToken.equals("EMPTY", ignoreCase = true)
+            val entrySniDomain = if (entryEmptySni) "" else chosenSniToken
             frontedEntryIndex++
 
             val jsonCopy = runCatching { JSONObject(entry.jsonText) }.getOrNull()
@@ -602,22 +604,31 @@ object PsiphonConfigBuilder {
                 json = jsonCopy,
                 domainFrontingEnabled = settings.domainFrontingEnabled,
                 ipFrontingEnabled = settings.ipFrontingEnabled,
-                sniDomain = sniDomain,
-                emptySni = settings.frontingEmptySni,
+                sniDomain = entrySniDomain,
+                emptySni = entryEmptySni,
                 meekHost = meekHost,
                 cleanIps = entryIps,
             )
             frontedLines.add(encodeHexFast(entry.prefix + patched.toString()))
         }
 
-        // When FRONTED_MEEK is explicitly selected (e.g. Auto Mode Strategy 1 & 2) and fronted entries
+        // When FRONTED_MEEK is explicitly selected (e.g. Auto Mode Strategy 1) and fronted entries
         // exist, pass ONLY the patched fronted entries! Passing thousands of unusable unfronted entries
-        // forces Psiphon's BoltDB to fsync megabytes synchronously for 10-18 seconds before dialing!
+        // forces Psiphon's BoltDB to fsync megabytes synchronously before dialing.
+        // When AUTO is selected (e.g. Strategy 2 Full-Spectrum), spread 220 evenly strided unfronted
+        // entries alongside the patched fronted entries so Psiphon races all protocols simultaneously.
         val onlyFrontedNeeded = settings.tunnelProtocolPreset == com.example.model.TunnelProtocolPreset.FRONTED_MEEK &&
             frontedLines.isNotEmpty()
         val trailingUnfronted = when {
             onlyFrontedNeeded -> emptyList()
-            frontedLines.isNotEmpty() -> otherLines.take(160)
+            frontedLines.isNotEmpty() -> {
+                if (otherLines.size <= 220) {
+                    otherLines
+                } else {
+                    val step = otherLines.size.toDouble() / 220.0
+                    List(220) { i -> otherLines[(i * step).toInt().coerceAtMost(otherLines.lastIndex)] }
+                }
+            }
             else -> otherLines
         }
 

@@ -186,8 +186,8 @@ enum class FrontingCdnProvider(
 ) {
     AKAMAI(
         label = "Akamai",
-        defaultSni = "www.apple.com",
-        sniPresets = listOf("www.apple.com", "www.adobe.com", "www.microsoft.com"),
+        defaultSni = "www.adobe.com",
+        sniPresets = listOf("www.adobe.com", "www.apple.com", "www.microsoft.com", "www.nvidia.com"),
         priorityCidrs = AkamaiIpRanges.PRIORITY_CIDRS,
         allCidrs = AkamaiIpRanges.ALL_CIDRS,
     ),
@@ -398,7 +398,7 @@ data class CloudflareProxyCountryGroup(
                                 pingsMap[k] = if (v >= 0) v else null
                             }
                         }
-                        if (label.isNotEmpty() && proxies.isNotEmpty()) {
+                        if (label.isNotEmpty() && proxies.isNotEmpty() && !code.equals("IL", ignoreCase = true)) {
                             add(CloudflareProxyCountryGroup(label, code, proxies, pingsMap))
                         }
                     }
@@ -693,6 +693,7 @@ data class TunnelTelemetry(
     val connectedRegion: String = "",
     val hop1Region: String = "",
     val hop2Connecting: Boolean = false,
+    val handshakeProgress: Int = 0,
     val clientRegion: String = "",
     val clientAddress: String = "",
     val activeSocksPort: Int = 0,
@@ -788,7 +789,6 @@ object EgressRegions {
         EgressRegionItem("ID", "ID", flagForCode("ID"), "Indonesia", "اندونزی", "印度尼西亚", "Индонезия"),
         EgressRegionItem("VN", "VN", flagForCode("VN"), "Vietnam", "ویتنام", "越南", "Вьетнам"),
         EgressRegionItem("PH", "PH", flagForCode("PH"), "Philippines", "فیلیپین", "菲律宾", "Филиппины"),
-        EgressRegionItem("IL", "IL", flagForCode("IL"), "Israel", "اسرائیل", "以色列", "Израиль"),
         EgressRegionItem("RU", "RU", flagForCode("RU"), "Russia", "روسیه", "俄罗斯", "Россия"),
         EgressRegionItem("KZ", "KZ", flagForCode("KZ"), "Kazakhstan", "قزاقستان", "哈萨克斯坦", "Казахстан"),
         EgressRegionItem("AM", "AM", flagForCode("AM"), "Armenia", "ارمنستان", "亚美尼亚", "Армения"),
@@ -824,6 +824,7 @@ object EgressRegions {
         if (raw.isBlank()) return defaultList.first()
         val extracted = Regex("""\(([A-Za-z]{2})\)""").find(raw)?.groupValues?.getOrNull(1)
         val clean = (extracted ?: raw).trim().uppercase(Locale.US)
+        if (clean == "IL") return defaultList.first()
         defaultList.firstOrNull {
             it.code.equals(clean, ignoreCase = true) || it.nameEn.equals(raw, ignoreCase = true)
         }?.let { return it }

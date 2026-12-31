@@ -540,17 +540,16 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                     }
 
                     val upgradedSni = if (cached != null) {
-                        if (
-                            cached.frontingCdnProvider == FrontingCdnProvider.AKAMAI &&
-                            cached.frontingSniDomain.equals("a248.e.akamai.net", ignoreCase = true)
-                        ) {
-                            FrontingCdnProvider.AKAMAI.defaultSni
+                        if (cached.frontingCdnProvider == FrontingCdnProvider.AKAMAI) {
+                            "www.adobe.com,www.apple.com,www.microsoft.com,EMPTY,www.nvidia.com"
                         } else {
                             cached.frontingSniDomain.ifBlank { cached.frontingCdnProvider.defaultSni }
                         }
                     } else {
                         FrontingCdnProvider.AKAMAI.defaultSni
                     }
+                    val probeSniForCache = upgradedSni.substringBefore(',').trim()
+                        .ifBlank { FrontingCdnProvider.AKAMAI.defaultSni }
 
                     if (useCacheThisRound && cached != null) {
                         TunnelStateHolder.appendLog(
@@ -561,7 +560,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                             AutoModeOptimizer.probeCachedIpsFast(
                                 ips = cachedIps,
                                 provider = cached.frontingCdnProvider,
-                                sniDomain = upgradedSni,
+                                sniDomain = probeSniForCache,
                                 emptySni = cached.frontingEmptySni,
                                 context = ctx,
                             )
@@ -614,10 +613,12 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                             }
                         }
 
+                        val useAlternateCdnsThisRound = round >= 2 && round % 2 == 0
                         AutoModeOptimizer.discoverRankedStrategies(
                             context = ctx,
                             baseSettings = currentSettings,
                             networkReport = null,
+                            preferAlternateCdns = useAlternateCdnsThisRound,
                             onScanProgress = { scanned, total, cleanFound, threads, bestMs, liveHits ->
                                 bgScoutScanned.set(scanned)
                                 bgScoutTotal.set(total)
@@ -834,27 +835,38 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                         bestLatencyMs = bgScoutBestMs.get(),
                     )
                     if (!freshScoutDeferred.isCompleted) {
+                        val scanTargetLabel = if (round >= 2 && round % 2 == 0) {
+                            "Alternate CDNs (Fastly/Azure/CloudFront/Google)"
+                        } else {
+                            "Akamai IPs & pings"
+                        }
                         TunnelStateHolder.appendLog(
                             LogLevel.INFO,
-                            "Auto Mode [Pool B R$round]: scanning Akamai IPs & pings on $effectiveScanThreads warm threads (${netReport.recommendedProbeTimeoutMs}ms timeout)…",
+                            "Auto Mode [Pool B R$round]: scanning $scanTargetLabel on $effectiveScanThreads warm threads (${netReport.recommendedProbeTimeoutMs}ms timeout)…",
                         )
                     }
 
                     val discovery = freshScoutDeferred.await()
                     if (!isActive || userCancelledConnect) return@launch
 
-                    // Refine discovered strategies with the live Network Quality Report (ran in parallel)
+                    // Refine discovered strategies with the live Network Quality Report (never drop to DPI=OFF when DPI is active)
                     val targetTunnels = netReport.recommendedTunnels.coerceIn(2, profile.maxParallelTunnels)
                     val strategies = discovery.strategies.map { st ->
+                        val safeDpiMode = if (st.settings.dpiEvasionMode == DpiEvasionMode.OFF && netReport.dpiInterferenceDetected) {
+                            DpiEvasionMode.FRAGMENT
+                        } else {
+                            st.settings.dpiEvasionMode
+                        }
                         val refinedSettings = if (discovery.optimalDpiProfile != null) {
                             st.settings.copy(
                                 multiConnectionCount = targetTunnels,
+                                dpiEvasionMode = safeDpiMode,
                                 networkLatencyMultiplier = AutoModeOptimizer.MAX_LATENCY_MULTIPLIER,
                             )
                         } else {
                             st.settings.copy(
                                 multiConnectionCount = targetTunnels,
-                                dpiEvasionMode = netReport.recommendedDpiMode,
+                                dpiEvasionMode = if (netReport.recommendedDpiMode == DpiEvasionMode.OFF) DpiEvasionMode.FRAGMENT else netReport.recommendedDpiMode,
                                 dpiFragmentSize = netReport.recommendedFragmentSize,
                                 dpiFragmentJitterMs = netReport.recommendedJitterMs,
                                 networkLatencyMultiplier = AutoModeOptimizer.MAX_LATENCY_MULTIPLIER,
@@ -1030,6 +1042,8 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
     private suspend fun awaitAutoAttemptOutcome(timeoutMs: Long): AutoAttemptOutcome {
         var waitedMs = 0L
         var hop2BonusUsed = false
+        var stage1BonusUsed = false
+        var stage2BonusUsed = false
         var effectiveTimeout = timeoutMs
         val stepMs = 25L
         while (kotlin.coroutines.coroutineContext.isActive && waitedMs < effectiveTimeout) {
@@ -1039,6 +1053,15 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                 waitedMs += stepMs
             }
             val snap = telemetry.value
+            // Protect live connecting handshakes so we NEVER kill a tunnel right at the finish line!
+            if (snap.handshakeProgress >= 1 && !stage1BonusUsed && effectiveTimeout != Long.MAX_VALUE) {
+                stage1BonusUsed = true
+                effectiveTimeout = maxOf(effectiveTimeout, waitedMs + 4_500L)
+            }
+            if (snap.handshakeProgress >= 2 && !stage2BonusUsed && effectiveTimeout != Long.MAX_VALUE) {
+                stage2BonusUsed = true
+                effectiveTimeout = maxOf(effectiveTimeout, waitedMs + 8_500L)
+            }
             // When Hop 1 succeeds and Hop 2 starts chaining in Psiphon-in-Psiphon mode, grant Hop 2 a full 18s window
             if (snap.hop2Connecting && !hop2BonusUsed && effectiveTimeout != Long.MAX_VALUE) {
                 hop2BonusUsed = true
@@ -1168,6 +1191,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
             putExtra(PhoenixVpnIpc.EXTRA_DPI_EVASION_MODE, effectiveSettings.dpiEvasionMode.key)
             putExtra(PhoenixVpnIpc.EXTRA_DPI_FRAGMENT_SIZE, effectiveSettings.dpiFragmentSize)
             putExtra(PhoenixVpnIpc.EXTRA_DPI_JITTER_MS, effectiveSettings.dpiFragmentJitterMs)
+            putExtra(PhoenixVpnIpc.EXTRA_DPI_MULTI_RACE, autoStrategyTag != null)
             putExtra(PhoenixVpnIpc.EXTRA_FRONTING_SUMMARY, frontingSummary)
             putExtra(PhoenixVpnIpc.EXTRA_ATTEMPT_ID, attemptId)
         }

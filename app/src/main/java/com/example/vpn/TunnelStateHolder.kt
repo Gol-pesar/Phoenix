@@ -91,6 +91,12 @@ object TunnelStateHolder {
         _telemetry.update { it.copy(hop2Connecting = connecting) }
     }
 
+    fun updateHandshakeProgress(stage: Int) {
+        _telemetry.update { current ->
+            if (stage > current.handshakeProgress) current.copy(handshakeProgress = stage) else current
+        }
+    }
+
     fun updateBytesTransferred(sentDelta: Long, receivedDelta: Long) {
         val now = System.currentTimeMillis()
         _telemetry.update { current ->
@@ -127,6 +133,7 @@ object TunnelStateHolder {
                 connectedRegion = "",
                 hop1Region = "",
                 hop2Connecting = false,
+                handshakeProgress = 0,
                 clientAddress = "",
                 speedHistory = List(24) { 0f },
             )

@@ -422,6 +422,7 @@ class CloudflareWorkerBridge(
                     val (ip, code, country) = runCatching {
                         f.get(GEOIP_TIMEOUT_MS + 3_000L, TimeUnit.MILLISECONDS)
                     }.getOrNull() ?: continue
+                    if (code.equals("IL", ignoreCase = true)) continue
                     val entry = grouped.getOrPut(code) { country to mutableListOf() }
                     entry.second.add(ip)
                 }

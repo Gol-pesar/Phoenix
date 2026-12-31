@@ -1,0 +1,400 @@
+[19:55:27] [INFO] Psiphon library stopped
+[19:55:27] [INFO] starting Psiphon library
+[19:55:27] [INFO] NetworkMonitor: set current active network MOBILE with DNS
+[19:55:27] [INFO] Loaded Psiphon config (Mode=Direct, AntiDPI=FRAGMENT, SOCKS=23080, HTTP=23081)
+[19:55:27] [INFO] NetworkID: {"ID":"MOBILE+[redacted]"}
+[19:55:27] [INFO] Psiphon library started
+[19:55:27] [TUNNEL] SOCKS5 proxy listening on 127.0.0.1:23080
+[19:55:27] [INFO] ListeningSocksProxyPort: {"port":23080}
+[19:55:27] [TUNNEL] HTTP proxy listening on 127.0.0.1:23081
+[19:55:27] [INFO] ListeningHttpProxyPort: {"port":23081}
+[19:55:33] [INFO] Auto Mode [R3 • 3/3]: Akamai Adaptive (www.microsoft.com) 4x | Country=ANY (577ms)
+[19:55:33] [INFO] Switching Phoenix tunnel to updated strategy…
+[19:55:33] [INFO] stopping Psiphon library
+[19:55:33] [TUNNEL] Connecting to Psiphon network…
+[19:55:33] [TUNNEL] Tunnels: {"count":0}
+[19:55:33] [INFO] Psiphon core exiting.
+[19:55:33] [INFO] Exiting: {}
+[19:55:33] [INFO] Psiphon library stopped
+[19:55:33] [INFO] Starting Phoenix (Single-Hop) | Region=AUTO | Anti-DPI=STEALTH | AutoMode=R3:Akamai Adaptive (www.microsoft.com) 4x [ANY] | Fronting=Domain+IP(Akamai:7IPs) MultiConn=3x MUX=8x DPI=STEALTH
+[19:55:33] [INFO] [Anti-DPI] Engine active on 127.0.0.1:40027 (mode=STEALTH, frag=8B, jitter=2ms)
+[19:55:33] [INFO] stopping Psiphon library
+[19:55:33] [INFO] Psiphon library stopped
+[19:55:33] [INFO] stopping Psiphon library
+[19:55:33] [INFO] Psiphon library stopped
+[19:55:33] [INFO] starting Psiphon library
+[19:55:34] [INFO] NetworkMonitor: set current active network MOBILE with DNS
+[19:55:34] [INFO] Loaded Psiphon config (Mode=Direct, AntiDPI=STEALTH, SOCKS=23080, HTTP=23081)
+[19:55:34] [INFO] NetworkID: {"ID":"MOBILE+[redacted]"}
+[19:55:34] [INFO] Psiphon library started
+[19:55:34] [TUNNEL] SOCKS5 proxy listening on 127.0.0.1:23080
+[19:55:34] [INFO] ListeningSocksProxyPort: {"port":23080}
+[19:55:34] [TUNNEL] HTTP proxy listening on 127.0.0.1:23081
+[19:55:34] [INFO] ListeningHttpProxyPort: {"port":23081}
+[19:55:34] [INFO] NetworkID: {"ID":"MOBILE+[redacted]"}
+[19:55:35] [INFO] ApplicationParameters: {"parameters":{"accessMethods":{"free":{"ads":{"onConnect":{"enabled":false},"onStart":{"enabled":false}},"displayOrder":1,"encourageUpgrade":false,"excludeLocalNetworksEnabled":true,"expectedThroughput":"unlimited","homePageEnabled":true,"promote":false,"serverRegionAccess":{"level":"all"},"state":"enabled","timeLimit":{"enabled":false},"upstreamProxyEnabled":true,"vpnExclusionsEnabled":true},"run_conduit":{"ads":{"onConnect":{"enabled":false},"onStart":{"enabled":false}},"displayOrder":2,"encourageUpgrade":false,"excludeLocalNetworksEnabled":true,"expectedThroughput":"unlimited","homePageEnabled":true,"promote":false,"serverRegionAccess":{"level":"all"},"state":"paused","timeLimit":{"enabled":false},"upstreamProxyEnabled":true,"vpnExclusionsEnabled":true},"subscription":{"ads":{"onConnect":{"enabled":false},"onStart":{"enabled":false}},"displayOrder":0,"encourageUpgrade":false,"excludeLocalNetworksEnabled":true,"expectedThroughput":"unlimited","homePageEnabled":false,"promote":true,"serverRegionAccess":{"level":"all"},"state":"paused","timeLimit":{"enabled":false},"upstreamProxyEnabled":true,"vpnExclusionsEnabled":true}},"forceVpnExclude":{"android":[{"packageId":"ca.psiphon.conduit"},{"packageId":"network.ryve.app"}]},"minCompatStructureVersion":3,"revision":18,"structureVersion":3}}
+[19:55:36] [INFO] Available egress regions: AT, BE, BR, CA, CH, CZ, DE, DK, ES, FR, GB, IE, IN, JP, LT, NL, NO, PL, RO, RS, SE, US
+[19:55:36] [INFO] AvailableEgressRegions: {"regions":["AT","BE","BR","CA","CH","CZ","DE","DK","ES","FR","GB","IE","IN","JP","LT","NL","NO","PL","RO","RS","SE","US"]}
+[19:55:42] [WARN] Auto Mode: all routes in Round 3 failed — re-checking network quality & starting Round 4…
+[19:55:43] [INFO] Auto Mode [NetCheck R4]: 5G/LTE • Good (RTT=145ms, Jitter=170ms) | DNS=51ms | DPI=Active → Tunnels=3x, Scan=200T, DPI=FRAGMENT, LatMult=3.0x
+[19:55:43] [INFO] Auto Mode [Pool B R4]: scanning Akamai IPs & pings on 200 warm threads (1500ms timeout)…
+[19:55:44] [TUNNEL] Auto Mode [Pool B R4] ready: Akamai Dual-Front 4x (6 IPs) | CleanIPs=6 | BestPing=379ms | DPI=OFF (Direct) (1270ms) | LatMult=3.0x
+[19:55:44] [INFO] Auto Mode [R4 • 1/3]: Akamai Dual-Front 4x (6 IPs) | Country=ANY (379ms)
+[19:55:45] [INFO] Switching Phoenix tunnel to updated strategy…
+[19:55:45] [INFO] stopping Psiphon library
+[19:55:45] [TUNNEL] Connecting to Psiphon network…
+[19:55:45] [TUNNEL] Tunnels: {"count":0}
+[19:55:45] [INFO] Psiphon core exiting.
+[19:55:45] [INFO] Exiting: {}
+[19:55:45] [INFO] Psiphon library stopped
+[19:55:45] [INFO] Starting Phoenix (Single-Hop) | Region=AUTO | Anti-DPI=OFF | AutoMode=R4:Akamai Dual-Front 4x (6 IPs) [ANY] | Fronting=Domain+IP(Akamai:6IPs) MultiConn=3x MUX=8x
+[19:55:45] [INFO] stopping Psiphon library
+[19:55:45] [INFO] Psiphon library stopped
+[19:55:45] [INFO] stopping Psiphon library
+[19:55:45] [INFO] Psiphon library stopped
+[19:55:45] [INFO] starting Psiphon library
+[19:55:45] [INFO] NetworkMonitor: set current active network MOBILE with DNS
+[19:55:45] [INFO] Loaded Psiphon config (Mode=Direct, AntiDPI=OFF, SOCKS=23080, HTTP=23081)
+[19:55:45] [INFO] Psiphon library started
+[19:55:45] [TUNNEL] SOCKS5 proxy listening on 127.0.0.1:23080
+[19:55:45] [INFO] ListeningSocksProxyPort: {"port":23080}
+[19:55:45] [TUNNEL] HTTP proxy listening on 127.0.0.1:23081
+[19:55:45] [INFO] ListeningHttpProxyPort: {"port":23081}
+[19:55:45] [INFO] Stopping Phoenix server & tunnel…
+[19:55:45] [INFO] stopping Psiphon library
+[19:55:45] [TUNNEL] Connecting to Psiphon network…
+[19:55:45] [TUNNEL] Tunnels: {"count":0}
+[19:55:45] [INFO] Psiphon core exiting.
+[19:55:45] [INFO] Exiting: {}
+[19:55:45] [INFO] Psiphon library stopped
+[19:55:45] [INFO] Server killed and tunnel disconnected cleanly.
+[19:55:47] [INFO] Auto Mode [NetCheck R1]: 5G/LTE • Good (RTT=130ms, Jitter=142ms) | DNS=4ms → Tunnels=3x, Scan=200T, DPI=FRAGMENT, LatMult=3.0x
+[19:55:47] [INFO] Auto Mode [Pool B R1]: scanning Akamai IPs & pings on 200 warm threads (1500ms timeout)…
+[19:55:49] [TUNNEL] Auto Mode [Pool B R1] ready: Akamai Dual-Front 4x (6 IPs) | CleanIPs=6 | BestPing=485ms | DPI=OFF (Direct) (266ms) | LatMult=3.0x
+[19:55:49] [INFO] Auto Mode [R1 • 1/3]: Akamai Dual-Front 4x (6 IPs) | Country=ANY (485ms)
+[19:55:49] [INFO] Starting Phoenix (Single-Hop) | Region=AUTO | Anti-DPI=OFF | AutoMode=R1:Akamai Dual-Front 4x (6 IPs) [ANY] | Fronting=Domain+IP(Akamai:6IPs) MultiConn=3x MUX=8x
+[19:55:49] [INFO] stopping Psiphon library
+[19:55:49] [INFO] Psiphon library stopped
+[19:55:49] [INFO] stopping Psiphon library
+[19:55:49] [INFO] Psiphon library stopped
+[19:55:49] [INFO] starting Psiphon library
+[19:55:49] [INFO] NetworkMonitor: set current active network MOBILE with DNS
+[19:55:49] [INFO] Loaded Psiphon config (Mode=Direct, AntiDPI=OFF, SOCKS=23080, HTTP=23081)
+[19:55:49] [INFO] NetworkID: {"ID":"MOBILE+[redacted]"}
+[19:55:49] [INFO] Psiphon library started
+[19:55:49] [TUNNEL] SOCKS5 proxy listening on 127.0.0.1:23080
+[19:55:49] [INFO] ListeningSocksProxyPort: {"port":23080}
+[19:55:49] [TUNNEL] HTTP proxy listening on 127.0.0.1:23081
+[19:55:49] [INFO] ListeningHttpProxyPort: {"port":23081}
+[19:55:56] [INFO] Auto Mode [R1 • 2/3]: Akamai Dual-Front (www.adobe.com) 4x | Country=ANY (535ms)
+[19:55:56] [INFO] Switching Phoenix tunnel to updated strategy…
+[19:55:56] [INFO] stopping Psiphon library
+[19:55:56] [TUNNEL] Connecting to Psiphon network…
+[19:55:56] [TUNNEL] Tunnels: {"count":0}
+[19:55:56] [INFO] Psiphon core exiting.
+[19:55:56] [INFO] Exiting: {}
+[19:55:56] [INFO] Psiphon library stopped
+[19:55:56] [INFO] Starting Phoenix (Single-Hop) | Region=AUTO | Anti-DPI=FRAGMENT | AutoMode=R1:Akamai Dual-Front (www.adobe.com) 4x [ANY] | Fronting=Domain+IP(Akamai:6IPs) MultiConn=3x MUX=8x DPI=FRAGMENT
+[19:55:56] [INFO] [Anti-DPI] Engine active on 127.0.0.1:38535 (mode=FRAGMENT, frag=16B, jitter=0ms)
+[19:55:56] [INFO] stopping Psiphon library
+[19:55:56] [INFO] Psiphon library stopped
+[19:55:56] [INFO] stopping Psiphon library
+[19:55:56] [INFO] Psiphon library stopped
+[19:55:56] [INFO] starting Psiphon library
+[19:55:56] [INFO] NetworkMonitor: set current active network MOBILE with DNS
+[19:55:56] [INFO] Loaded Psiphon config (Mode=Direct, AntiDPI=FRAGMENT, SOCKS=23080, HTTP=23081)
+[19:55:56] [INFO] NetworkID: {"ID":"MOBILE+[redacted]"}
+[19:55:56] [INFO] Psiphon library started
+[19:55:56] [TUNNEL] SOCKS5 proxy listening on 127.0.0.1:23080
+[19:55:56] [INFO] ListeningSocksProxyPort: {"port":23080}
+[19:55:56] [TUNNEL] HTTP proxy listening on 127.0.0.1:23081
+[19:55:56] [INFO] ListeningHttpProxyPort: {"port":23081}
+[19:55:57] [INFO] NetworkID: {"ID":"MOBILE+[redacted]"}
+[19:55:58] [INFO] ApplicationParameters: {"parameters":{"accessMethods":{"free":{"ads":{"onConnect":{"enabled":false},"onStart":{"enabled":false}},"displayOrder":1,"encourageUpgrade":false,"excludeLocalNetworksEnabled":true,"expectedThroughput":"unlimited","homePageEnabled":true,"promote":false,"serverRegionAccess":{"level":"all"},"state":"enabled","timeLimit":{"enabled":false},"upstreamProxyEnabled":true,"vpnExclusionsEnabled":true},"run_conduit":{"ads":{"onConnect":{"enabled":false},"onStart":{"enabled":false}},"displayOrder":2,"encourageUpgrade":false,"excludeLocalNetworksEnabled":true,"expectedThroughput":"unlimited","homePageEnabled":true,"promote":false,"serverRegionAccess":{"level":"all"},"state":"paused","timeLimit":{"enabled":false},"upstreamProxyEnabled":true,"vpnExclusionsEnabled":true},"subscription":{"ads":{"onConnect":{"enabled":false},"onStart":{"enabled":false}},"displayOrder":0,"encourageUpgrade":false,"excludeLocalNetworksEnabled":true,"expectedThroughput":"unlimited","homePageEnabled":false,"promote":true,"serverRegionAccess":{"level":"all"},"state":"paused","timeLimit":{"enabled":false},"upstreamProxyEnabled":true,"vpnExclusionsEnabled":true}},"forceVpnExclude":{"android":[{"packageId":"ca.psiphon.conduit"},{"packageId":"network.ryve.app"}]},"minCompatStructureVersion":3,"revision":18,"structureVersion":3}}
+[19:55:58] [INFO] Available egress regions: BR, DE, GB, US
+[19:55:58] [INFO] AvailableEgressRegions: {"regions":["BR","DE","GB","US"]}
+[19:56:02] [INFO] ClientRegion: {"region":"IR"}
+[19:56:03] [INFO] Auto Mode [R1 • 3/3]: Akamai Adaptive (www.microsoft.com) 4x | Country=ANY (585ms)
+[19:56:03] [INFO] Homepage: {"url":"https:\/\/ipfounder.net\/?sponsor_id=400000000000057D&sponsor=400000000000057D&client_region=IR&client_asn=197207&device_region=IR&client_platform=android&access_method=&cf=&secret=580EfjEI29xL3hoyU6dgP4vSEVxdcGI7JDFkxgjds7PHulSEF0wmORpvzbqxyTwYtpowsY4xMFnfWEnTghe6l8jiV9K5QSZoir2i6fDeKJD6EhL6DkoYTEMu2EE9YJvy3LdCUZ7ncdVC6ipgWx06wznvDLbY1ajfcfRGCpfsQJei2q6tb0GSFh1QK3x3qXKwyjmNPc5J"}
+[19:56:03] [INFO] ClientUpgradeAvailable: {"version":"509"}
+[19:56:03] [INFO] ServerTimestamp: {"diagnosticID":"P6eGjVft","timestamp":"2026-12-31T16:26:03Z"}
+[19:56:03] [INFO] ActiveAuthorizationIDs: {"IDs":[],"diagnosticID":"P6eGjVft"}
+[19:56:03] [INFO] TrafficRateLimits: {"diagnosticID":"P6eGjVft","downstreamBytesPerSecond":0,"upstreamBytesPerSecond":0}
+[19:56:03] [INFO] Switching Phoenix tunnel to updated strategy…
+[19:56:03] [INFO] stopping Psiphon library
+[19:56:03] [TUNNEL] Connecting to Psiphon network…
+[19:56:03] [TUNNEL] Tunnels: {"count":0}
+[19:56:03] [INFO] Psiphon core exiting.
+[19:56:03] [INFO] Exiting: {}
+[19:56:03] [INFO] Psiphon library stopped
+[19:56:03] [INFO] Starting Phoenix (Single-Hop) | Region=AUTO | Anti-DPI=STEALTH | AutoMode=R1:Akamai Adaptive (www.microsoft.com) 4x [ANY] | Fronting=Domain+IP(Akamai:6IPs) MultiConn=3x MUX=8x DPI=STEALTH
+[19:56:03] [INFO] [Anti-DPI] Engine active on 127.0.0.1:40457 (mode=STEALTH, frag=8B, jitter=2ms)
+[19:56:03] [INFO] stopping Psiphon library
+[19:56:03] [INFO] Psiphon library stopped
+[19:56:03] [INFO] stopping Psiphon library
+[19:56:03] [INFO] Psiphon library stopped
+[19:56:03] [INFO] starting Psiphon library
+[19:56:03] [INFO] NetworkMonitor: set current active network MOBILE with DNS
+[19:56:03] [INFO] Loaded Psiphon config (Mode=Direct, AntiDPI=STEALTH, SOCKS=23080, HTTP=23081)
+[19:56:03] [INFO] Psiphon library started
+[19:56:03] [TUNNEL] SOCKS5 proxy listening on 127.0.0.1:23080
+[19:56:03] [INFO] ListeningSocksProxyPort: {"port":23080}
+[19:56:03] [TUNNEL] HTTP proxy listening on 127.0.0.1:23081
+[19:56:03] [INFO] ListeningHttpProxyPort: {"port":23081}
+[19:56:06] [INFO] NetworkID: {"ID":"MOBILE+[redacted]"}
+[19:56:07] [INFO] ApplicationParameters: {"parameters":{"accessMethods":{"free":{"ads":{"onConnect":{"enabled":false},"onStart":{"enabled":false}},"displayOrder":1,"encourageUpgrade":false,"excludeLocalNetworksEnabled":true,"expectedThroughput":"unlimited","homePageEnabled":true,"promote":false,"serverRegionAccess":{"level":"all"},"state":"enabled","timeLimit":{"enabled":false},"upstreamProxyEnabled":true,"vpnExclusionsEnabled":true},"run_conduit":{"ads":{"onConnect":{"enabled":false},"onStart":{"enabled":false}},"displayOrder":2,"encourageUpgrade":false,"excludeLocalNetworksEnabled":true,"expectedThroughput":"unlimited","homePageEnabled":true,"promote":false,"serverRegionAccess":{"level":"all"},"state":"paused","timeLimit":{"enabled":false},"upstreamProxyEnabled":true,"vpnExclusionsEnabled":true},"subscription":{"ads":{"onConnect":{"enabled":false},"onStart":{"enabled":false}},"displayOrder":0,"encourageUpgrade":false,"excludeLocalNetworksEnabled":true,"expectedThroughput":"unlimited","homePageEnabled":false,"promote":true,"serverRegionAccess":{"level":"all"},"state":"paused","timeLimit":{"enabled":false},"upstreamProxyEnabled":true,"vpnExclusionsEnabled":true}},"forceVpnExclude":{"android":[{"packageId":"ca.psiphon.conduit"},{"packageId":"network.ryve.app"}]},"minCompatStructureVersion":3,"revision":18,"structureVersion":3}}
+[19:56:07] [INFO] SkipServerEntry: {"reason":"restricted fronting provider ID: BACEC04E64813F2B"}
+[19:56:07] [INFO] Available egress regions: BR, DE, GB, US
+[19:56:07] [INFO] AvailableEgressRegions: {"regions":["BR","DE","GB","US"]}
+[19:56:07] [INFO] SkipServerEntry: {"reason":"restricted fronting provider ID: 6B25149BBD58DBA0"}
+[19:56:11] [WARN] Auto Mode: all routes in Round 1 failed — re-checking network quality & starting Round 2…
+[19:56:12] [INFO] Auto Mode [NetCheck R2]: 5G/LTE • Good (RTT=139ms, Jitter=150ms) | DNS=41ms | DPI=Active → Tunnels=3x, Scan=200T, DPI=FRAGMENT, LatMult=3.0x
+[19:56:12] [INFO] Auto Mode [Pool B R2]: scanning Akamai IPs & pings on 200 warm threads (1500ms timeout)…
+[19:56:13] [TUNNEL] Auto Mode [Pool B R2] ready: Akamai Dual-Front 4x (6 IPs) | CleanIPs=6 | BestPing=386ms | DPI=FRAGMENT 32B/0ms (1285ms) | LatMult=3.0x
+[19:56:13] [INFO] Auto Mode [R2 • 1/3]: Akamai Dual-Front 4x (6 IPs) | Country=ANY (386ms)
+[19:56:14] [INFO] Switching Phoenix tunnel to updated strategy…
+[19:56:14] [INFO] stopping Psiphon library
+[19:56:14] [TUNNEL] Connecting to Psiphon network…
+[19:56:14] [TUNNEL] Tunnels: {"count":0}
+[19:56:14] [INFO] Psiphon core exiting.
+[19:56:14] [INFO] Exiting: {}
+[19:56:14] [INFO] Psiphon library stopped
+[19:56:14] [INFO] Starting Phoenix (Single-Hop) | Region=AUTO | Anti-DPI=FRAGMENT | AutoMode=R2:Akamai Dual-Front 4x (6 IPs) [ANY] | Fronting=Domain+IP(Akamai:6IPs) MultiConn=3x MUX=8x DPI=FRAGMENT
+[19:56:14] [INFO] [Anti-DPI] Engine active on 127.0.0.1:36579 (mode=FRAGMENT, frag=32B, jitter=0ms)
+[19:56:14] [INFO] stopping Psiphon library
+[19:56:14] [INFO] Psiphon library stopped
+[19:56:14] [INFO] stopping Psiphon library
+[19:56:14] [INFO] Psiphon library stopped
+[19:56:14] [INFO] starting Psiphon library
+[19:56:14] [INFO] NetworkMonitor: set current active network MOBILE with DNS
+[19:56:14] [INFO] Loaded Psiphon config (Mode=Direct, AntiDPI=FRAGMENT, SOCKS=23080, HTTP=23081)
+[19:56:14] [INFO] Psiphon library started
+[19:56:14] [TUNNEL] SOCKS5 proxy listening on 127.0.0.1:23080
+[19:56:14] [INFO] ListeningSocksProxyPort: {"port":23080}
+[19:56:14] [TUNNEL] HTTP proxy listening on 127.0.0.1:23081
+[19:56:14] [INFO] ListeningHttpProxyPort: {"port":23081}
+[19:56:14] [INFO] NetworkID: {"ID":"MOBILE+[redacted]"}
+[19:56:20] [INFO] Auto Mode [R2 • 2/3]: Akamai Dual-Front (www.adobe.com) 4x | Country=ANY (436ms)
+[19:56:20] [INFO] Switching Phoenix tunnel to updated strategy…
+[19:56:20] [INFO] stopping Psiphon library
+[19:56:20] [TUNNEL] Connecting to Psiphon network…
+[19:56:20] [TUNNEL] Tunnels: {"count":0}
+[19:56:20] [INFO] Psiphon core exiting.
+[19:56:20] [INFO] Exiting: {}
+[19:56:20] [INFO] Psiphon library stopped
+[19:56:20] [INFO] Starting Phoenix (Single-Hop) | Region=AUTO | Anti-DPI=FRAGMENT | AutoMode=R2:Akamai Dual-Front (www.adobe.com) 4x [ANY] | Fronting=Domain+IP(Akamai:6IPs) MultiConn=3x MUX=8x DPI=FRAGMENT
+[19:56:20] [INFO] [Anti-DPI] Engine active on 127.0.0.1:34763 (mode=FRAGMENT, frag=32B, jitter=0ms)
+[19:56:20] [INFO] stopping Psiphon library
+[19:56:20] [INFO] Psiphon library stopped
+[19:56:20] [INFO] stopping Psiphon library
+[19:56:20] [INFO] Psiphon library stopped
+[19:56:20] [INFO] starting Psiphon library
+[19:56:20] [INFO] NetworkMonitor: set current active network MOBILE with DNS
+[19:56:20] [INFO] Loaded Psiphon config (Mode=Direct, AntiDPI=FRAGMENT, SOCKS=23080, HTTP=23081)
+[19:56:20] [INFO] Psiphon library started
+[19:56:20] [TUNNEL] SOCKS5 proxy listening on 127.0.0.1:23080
+[19:56:20] [INFO] ListeningSocksProxyPort: {"port":23080}
+[19:56:20] [TUNNEL] HTTP proxy listening on 127.0.0.1:23081
+[19:56:20] [INFO] ListeningHttpProxyPort: {"port":23081}
+[19:56:27] [INFO] Auto Mode [R2 • 3/3]: Akamai Adaptive (www.microsoft.com) 4x | Country=ANY (486ms)
+[19:56:27] [INFO] Switching Phoenix tunnel to updated strategy…
+[19:56:27] [INFO] stopping Psiphon library
+[19:56:27] [TUNNEL] Connecting to Psiphon network…
+[19:56:27] [TUNNEL] Tunnels: {"count":0}
+[19:56:27] [INFO] Psiphon core exiting.
+[19:56:27] [INFO] Exiting: {}
+[19:56:27] [INFO] Psiphon library stopped
+[19:56:27] [INFO] Starting Phoenix (Single-Hop) | Region=AUTO | Anti-DPI=STEALTH | AutoMode=R2:Akamai Adaptive (www.microsoft.com) 4x [ANY] | Fronting=Domain+IP(Akamai:6IPs) MultiConn=3x MUX=8x DPI=STEALTH
+[19:56:27] [INFO] [Anti-DPI] Engine active on 127.0.0.1:35625 (mode=STEALTH, frag=8B, jitter=2ms)
+[19:56:27] [INFO] stopping Psiphon library
+[19:56:27] [INFO] Psiphon library stopped
+[19:56:27] [INFO] stopping Psiphon library
+[19:56:27] [INFO] Psiphon library stopped
+[19:56:27] [INFO] starting Psiphon library
+[19:56:27] [INFO] NetworkMonitor: set current active network MOBILE with DNS
+[19:56:27] [INFO] Loaded Psiphon config (Mode=Direct, AntiDPI=STEALTH, SOCKS=23080, HTTP=23081)
+[19:56:27] [INFO] NetworkID: {"ID":"MOBILE+[redacted]"}
+[19:56:27] [INFO] Psiphon library started
+[19:56:27] [TUNNEL] SOCKS5 proxy listening on 127.0.0.1:23080
+[19:56:27] [INFO] ListeningSocksProxyPort: {"port":23080}
+[19:56:27] [TUNNEL] HTTP proxy listening on 127.0.0.1:23081
+[19:56:27] [INFO] ListeningHttpProxyPort: {"port":23081}
+[19:56:28] [INFO] NetworkID: {"ID":"MOBILE+[redacted]"}
+[19:56:35] [WARN] Auto Mode: all routes in Round 2 failed — re-checking network quality & starting Round 3…
+[19:56:37] [INFO] Auto Mode [NetCheck R3]: 5G/LTE • Good (RTT=157ms, Jitter=151ms) | DNS=7ms | DPI=Active → Tunnels=3x, Scan=200T, DPI=FRAGMENT, LatMult=3.0x
+[19:56:37] [INFO] Auto Mode [Pool B R3]: scanning Akamai IPs & pings on 200 warm threads (1500ms timeout)…
+[19:56:38] [TUNNEL] Auto Mode [Pool B R3] ready: Akamai Dual-Front 4x (6 IPs) | CleanIPs=6 | BestPing=420ms | DPI=STEALTH 16B/0ms (1257ms) | LatMult=3.0x
+[19:56:38] [INFO] Auto Mode [R3 • 1/3]: Akamai Dual-Front 4x (6 IPs) | Country=ANY (420ms)
+[19:56:38] [INFO] Switching Phoenix tunnel to updated strategy…
+[19:56:38] [INFO] stopping Psiphon library
+[19:56:38] [TUNNEL] Connecting to Psiphon network…
+[19:56:38] [TUNNEL] Tunnels: {"count":0}
+[19:56:38] [INFO] Psiphon core exiting.
+[19:56:38] [INFO] Exiting: {}
+[19:56:38] [INFO] Psiphon library stopped
+[19:56:38] [INFO] Starting Phoenix (Single-Hop) | Region=AUTO | Anti-DPI=STEALTH | AutoMode=R3:Akamai Dual-Front 4x (6 IPs) [ANY] | Fronting=Domain+IP(Akamai:6IPs) MultiConn=3x MUX=8x DPI=STEALTH
+[19:56:38] [INFO] [Anti-DPI] Engine active on 127.0.0.1:39877 (mode=STEALTH, frag=16B, jitter=0ms)
+[19:56:38] [INFO] stopping Psiphon library
+[19:56:38] [INFO] Psiphon library stopped
+[19:56:38] [INFO] stopping Psiphon library
+[19:56:38] [INFO] Psiphon library stopped
+[19:56:38] [INFO] starting Psiphon library
+[19:56:38] [INFO] NetworkMonitor: set current active network MOBILE with DNS
+[19:56:38] [INFO] Loaded Psiphon config (Mode=Direct, AntiDPI=STEALTH, SOCKS=23080, HTTP=23081)
+[19:56:38] [INFO] Psiphon library started
+[19:56:38] [TUNNEL] SOCKS5 proxy listening on 127.0.0.1:23080
+[19:56:38] [INFO] ListeningSocksProxyPort: {"port":23080}
+[19:56:38] [TUNNEL] HTTP proxy listening on 127.0.0.1:23081
+[19:56:38] [INFO] ListeningHttpProxyPort: {"port":23081}
+[19:56:39] [INFO] NetworkID: {"ID":"MOBILE+[redacted]"}
+[19:56:40] [INFO] ApplicationParameters: {"parameters":{"accessMethods":{"free":{"ads":{"onConnect":{"enabled":false},"onStart":{"enabled":false}},"displayOrder":1,"encourageUpgrade":false,"excludeLocalNetworksEnabled":true,"expectedThroughput":"unlimited","homePageEnabled":true,"promote":false,"serverRegionAccess":{"level":"all"},"state":"enabled","timeLimit":{"enabled":false},"upstreamProxyEnabled":true,"vpnExclusionsEnabled":true},"run_conduit":{"ads":{"onConnect":{"enabled":false},"onStart":{"enabled":false}},"displayOrder":2,"encourageUpgrade":false,"excludeLocalNetworksEnabled":true,"expectedThroughput":"unlimited","homePageEnabled":true,"promote":false,"serverRegionAccess":{"level":"all"},"state":"paused","timeLimit":{"enabled":false},"upstreamProxyEnabled":true,"vpnExclusionsEnabled":true},"subscription":{"ads":{"onConnect":{"enabled":false},"onStart":{"enabled":false}},"displayOrder":0,"encourageUpgrade":false,"excludeLocalNetworksEnabled":true,"expectedThroughput":"unlimited","homePageEnabled":false,"promote":true,"serverRegionAccess":{"level":"all"},"state":"paused","timeLimit":{"enabled":false},"upstreamProxyEnabled":true,"vpnExclusionsEnabled":true}},"forceVpnExclude":{"android":[{"packageId":"ca.psiphon.conduit"},{"packageId":"network.ryve.app"}]},"minCompatStructureVersion":3,"revision":18,"structureVersion":3}}
+[19:56:40] [INFO] Available egress regions: BR, DE, GB, US
+[19:56:40] [INFO] AvailableEgressRegions: {"regions":["BR","DE","GB","US"]}
+[19:56:45] [INFO] Auto Mode [R3 • 2/3]: Akamai Dual-Front (www.adobe.com) 4x | Country=ANY (470ms)
+[19:56:45] [INFO] Switching Phoenix tunnel to updated strategy…
+[19:56:45] [INFO] stopping Psiphon library
+[19:56:45] [TUNNEL] Connecting to Psiphon network…
+[19:56:45] [TUNNEL] Tunnels: {"count":0}
+[19:56:45] [INFO] Psiphon core exiting.
+[19:56:45] [INFO] Exiting: {}
+[19:56:45] [INFO] Psiphon library stopped
+[19:56:45] [INFO] Starting Phoenix (Single-Hop) | Region=AUTO | Anti-DPI=STEALTH | AutoMode=R3:Akamai Dual-Front (www.adobe.com) 4x [ANY] | Fronting=Domain+IP(Akamai:6IPs) MultiConn=3x MUX=8x DPI=STEALTH
+[19:56:45] [INFO] [Anti-DPI] Engine active on 127.0.0.1:34979 (mode=STEALTH, frag=16B, jitter=0ms)
+[19:56:45] [INFO] stopping Psiphon library
+[19:56:45] [INFO] Psiphon library stopped
+[19:56:45] [INFO] stopping Psiphon library
+[19:56:45] [INFO] Psiphon library stopped
+[19:56:45] [INFO] starting Psiphon library
+[19:56:45] [INFO] NetworkMonitor: set current active network MOBILE with DNS
+[19:56:45] [INFO] Loaded Psiphon config (Mode=Direct, AntiDPI=STEALTH, SOCKS=23080, HTTP=23081)
+[19:56:45] [INFO] Psiphon library started
+[19:56:45] [TUNNEL] SOCKS5 proxy listening on 127.0.0.1:23080
+[19:56:45] [INFO] ListeningSocksProxyPort: {"port":23080}
+[19:56:45] [TUNNEL] HTTP proxy listening on 127.0.0.1:23081
+[19:56:45] [INFO] ListeningHttpProxyPort: {"port":23081}
+[19:56:46] [INFO] NetworkID: {"ID":"MOBILE+[redacted]"}
+[19:56:46] [INFO] ApplicationParameters: {"parameters":{"accessMethods":{"free":{"ads":{"onConnect":{"enabled":false},"onStart":{"enabled":false}},"displayOrder":1,"encourageUpgrade":false,"excludeLocalNetworksEnabled":true,"expectedThroughput":"unlimited","homePageEnabled":true,"promote":false,"serverRegionAccess":{"level":"all"},"state":"enabled","timeLimit":{"enabled":false},"upstreamProxyEnabled":true,"vpnExclusionsEnabled":true},"run_conduit":{"ads":{"onConnect":{"enabled":false},"onStart":{"enabled":false}},"displayOrder":2,"encourageUpgrade":false,"excludeLocalNetworksEnabled":true,"expectedThroughput":"unlimited","homePageEnabled":true,"promote":false,"serverRegionAccess":{"level":"all"},"state":"paused","timeLimit":{"enabled":false},"upstreamProxyEnabled":true,"vpnExclusionsEnabled":true},"subscription":{"ads":{"onConnect":{"enabled":false},"onStart":{"enabled":false}},"displayOrder":0,"encourageUpgrade":false,"excludeLocalNetworksEnabled":true,"expectedThroughput":"unlimited","homePageEnabled":false,"promote":true,"serverRegionAccess":{"level":"all"},"state":"paused","timeLimit":{"enabled":false},"upstreamProxyEnabled":true,"vpnExclusionsEnabled":true}},"forceVpnExclude":{"android":[{"packageId":"ca.psiphon.conduit"},{"packageId":"network.ryve.app"}]},"minCompatStructureVersion":3,"revision":18,"structureVersion":3}}
+[19:56:46] [INFO] Available egress regions: BR, DE, GB, US
+[19:56:46] [INFO] AvailableEgressRegions: {"regions":["BR","DE","GB","US"]}
+[19:56:46] [INFO] SkipServerEntry: {"reason":"restricted fronting provider ID: 6B25149BBD58DBA0"}
+[19:56:51] [INFO] Auto Mode [R3 • 3/3]: Akamai Adaptive (www.microsoft.com) 4x | Country=ANY (520ms)
+[19:56:51] [INFO] Switching Phoenix tunnel to updated strategy…
+[19:56:51] [INFO] stopping Psiphon library
+[19:56:51] [TUNNEL] Connecting to Psiphon network…
+[19:56:51] [TUNNEL] Tunnels: {"count":0}
+[19:56:51] [INFO] Psiphon core exiting.
+[19:56:51] [INFO] Exiting: {}
+[19:56:51] [INFO] Psiphon library stopped
+[19:56:51] [INFO] Starting Phoenix (Single-Hop) | Region=AUTO | Anti-DPI=STEALTH | AutoMode=R3:Akamai Adaptive (www.microsoft.com) 4x [ANY] | Fronting=Domain+IP(Akamai:6IPs) MultiConn=3x MUX=8x DPI=STEALTH
+[19:56:51] [INFO] [Anti-DPI] Engine active on 127.0.0.1:39371 (mode=STEALTH, frag=8B, jitter=2ms)
+[19:56:52] [INFO] stopping Psiphon library
+[19:56:52] [INFO] Psiphon library stopped
+[19:56:52] [INFO] stopping Psiphon library
+[19:56:52] [INFO] Psiphon library stopped
+[19:56:52] [INFO] starting Psiphon library
+[19:56:52] [INFO] NetworkMonitor: set current active network MOBILE with DNS
+[19:56:52] [INFO] Loaded Psiphon config (Mode=Direct, AntiDPI=STEALTH, SOCKS=23080, HTTP=23081)
+[19:56:52] [INFO] Psiphon library started
+[19:56:52] [TUNNEL] SOCKS5 proxy listening on 127.0.0.1:23080
+[19:56:52] [INFO] ListeningSocksProxyPort: {"port":23080}
+[19:56:52] [TUNNEL] HTTP proxy listening on 127.0.0.1:23081
+[19:56:52] [INFO] ListeningHttpProxyPort: {"port":23081}
+[19:56:52] [INFO] NetworkID: {"ID":"MOBILE+[redacted]"}
+[19:56:53] [INFO] ApplicationParameters: {"parameters":{"accessMethods":{"free":{"ads":{"onConnect":{"enabled":false},"onStart":{"enabled":false}},"displayOrder":1,"encourageUpgrade":false,"excludeLocalNetworksEnabled":true,"expectedThroughput":"unlimited","homePageEnabled":true,"promote":false,"serverRegionAccess":{"level":"all"},"state":"enabled","timeLimit":{"enabled":false},"upstreamProxyEnabled":true,"vpnExclusionsEnabled":true},"run_conduit":{"ads":{"onConnect":{"enabled":false},"onStart":{"enabled":false}},"displayOrder":2,"encourageUpgrade":false,"excludeLocalNetworksEnabled":true,"expectedThroughput":"unlimited","homePageEnabled":true,"promote":false,"serverRegionAccess":{"level":"all"},"state":"paused","timeLimit":{"enabled":false},"upstreamProxyEnabled":true,"vpnExclusionsEnabled":true},"subscription":{"ads":{"onConnect":{"enabled":false},"onStart":{"enabled":false}},"displayOrder":0,"encourageUpgrade":false,"excludeLocalNetworksEnabled":true,"expectedThroughput":"unlimited","homePageEnabled":false,"promote":true,"serverRegionAccess":{"level":"all"},"state":"paused","timeLimit":{"enabled":false},"upstreamProxyEnabled":true,"vpnExclusionsEnabled":true}},"forceVpnExclude":{"android":[{"packageId":"ca.psiphon.conduit"},{"packageId":"network.ryve.app"}]},"minCompatStructureVersion":3,"revision":18,"structureVersion":3}}
+[19:56:54] [INFO] Available egress regions: AT, BE, BR, CA, CH, CZ, DE, DK, ES, FR, GB, IE, IN, JP, LT, NL, NO, PL, RO, RS, SE, US
+[19:56:54] [INFO] AvailableEgressRegions: {"regions":["AT","BE","BR","CA","CH","CZ","DE","DK","ES","FR","GB","IE","IN","JP","LT","NL","NO","PL","RO","RS","SE","US"]}
+[19:57:00] [WARN] Auto Mode: all routes in Round 3 failed — re-checking network quality & starting Round 4…
+[19:57:01] [INFO] Auto Mode [NetCheck R4]: 5G/LTE • Good (RTT=136ms, Jitter=143ms) | DNS=3ms | DPI=Active → Tunnels=3x, Scan=200T, DPI=FRAGMENT, LatMult=3.0x
+[19:57:01] [INFO] Auto Mode [Pool B R4]: scanning Akamai IPs & pings on 200 warm threads (1500ms timeout)…
+[19:57:02] [TUNNEL] Auto Mode [Pool B R4] ready: Akamai Dual-Front 4x (6 IPs) | CleanIPs=6 | BestPing=441ms | DPI=OFF (Direct) (298ms) | LatMult=3.0x
+[19:57:02] [INFO] Auto Mode [R4 • 1/3]: Akamai Dual-Front 4x (6 IPs) | Country=ANY (441ms)
+[19:57:02] [INFO] Switching Phoenix tunnel to updated strategy…
+[19:57:02] [INFO] stopping Psiphon library
+[19:57:02] [TUNNEL] Connecting to Psiphon network…
+[19:57:02] [TUNNEL] Tunnels: {"count":0}
+[19:57:02] [INFO] Psiphon core exiting.
+[19:57:02] [INFO] Exiting: {}
+[19:57:02] [INFO] Psiphon library stopped
+[19:57:02] [INFO] Starting Phoenix (Single-Hop) | Region=AUTO | Anti-DPI=OFF | AutoMode=R4:Akamai Dual-Front 4x (6 IPs) [ANY] | Fronting=Domain+IP(Akamai:6IPs) MultiConn=3x MUX=8x
+[19:57:02] [INFO] stopping Psiphon library
+[19:57:02] [INFO] Psiphon library stopped
+[19:57:02] [INFO] stopping Psiphon library
+[19:57:02] [INFO] Psiphon library stopped
+[19:57:02] [INFO] starting Psiphon library
+[19:57:02] [INFO] NetworkMonitor: set current active network MOBILE with DNS
+[19:57:02] [INFO] Loaded Psiphon config (Mode=Direct, AntiDPI=OFF, SOCKS=23080, HTTP=23081)
+[19:57:02] [INFO] Psiphon library started
+[19:57:02] [TUNNEL] SOCKS5 proxy listening on 127.0.0.1:23080
+[19:57:02] [INFO] ListeningSocksProxyPort: {"port":23080}
+[19:57:02] [TUNNEL] HTTP proxy listening on 127.0.0.1:23081
+[19:57:02] [INFO] ListeningHttpProxyPort: {"port":23081}
+[19:57:09] [INFO] Auto Mode [R4 • 2/3]: Akamai Dual-Front (www.adobe.com) 4x | Country=ANY (491ms)
+[19:57:09] [INFO] Switching Phoenix tunnel to updated strategy…
+[19:57:09] [INFO] stopping Psiphon library
+[19:57:09] [TUNNEL] Connecting to Psiphon network…
+[19:57:09] [TUNNEL] Tunnels: {"count":0}
+[19:57:09] [INFO] Psiphon core exiting.
+[19:57:09] [INFO] Exiting: {}
+[19:57:09] [INFO] Psiphon library stopped
+[19:57:09] [INFO] Starting Phoenix (Single-Hop) | Region=AUTO | Anti-DPI=FRAGMENT | AutoMode=R4:Akamai Dual-Front (www.adobe.com) 4x [ANY] | Fronting=Domain+IP(Akamai:6IPs) MultiConn=3x MUX=8x DPI=FRAGMENT
+[19:57:09] [INFO] [Anti-DPI] Engine active on 127.0.0.1:43049 (mode=FRAGMENT, frag=16B, jitter=0ms)
+[19:57:09] [INFO] stopping Psiphon library
+[19:57:09] [INFO] Psiphon library stopped
+[19:57:09] [INFO] stopping Psiphon library
+[19:57:09] [INFO] Psiphon library stopped
+[19:57:09] [INFO] starting Psiphon library
+[19:57:09] [INFO] NetworkMonitor: set current active network MOBILE with DNS
+[19:57:09] [INFO] Loaded Psiphon config (Mode=Direct, AntiDPI=FRAGMENT, SOCKS=23080, HTTP=23081)
+[19:57:09] [INFO] NetworkID: {"ID":"MOBILE+[redacted]"}
+[19:57:09] [INFO] Psiphon library started
+[19:57:09] [TUNNEL] SOCKS5 proxy listening on 127.0.0.1:23080
+[19:57:09] [INFO] ListeningSocksProxyPort: {"port":23080}
+[19:57:09] [TUNNEL] HTTP proxy listening on 127.0.0.1:23081
+[19:57:09] [INFO] ListeningHttpProxyPort: {"port":23081}
+[19:57:10] [INFO] NetworkID: {"ID":"MOBILE+[redacted]"}
+[19:57:10] [INFO] ApplicationParameters: {"parameters":{"accessMethods":{"free":{"ads":{"onConnect":{"enabled":false},"onStart":{"enabled":false}},"displayOrder":1,"encourageUpgrade":false,"excludeLocalNetworksEnabled":true,"expectedThroughput":"unlimited","homePageEnabled":true,"promote":false,"serverRegionAccess":{"level":"all"},"state":"enabled","timeLimit":{"enabled":false},"upstreamProxyEnabled":true,"vpnExclusionsEnabled":true},"run_conduit":{"ads":{"onConnect":{"enabled":false},"onStart":{"enabled":false}},"displayOrder":2,"encourageUpgrade":false,"excludeLocalNetworksEnabled":true,"expectedThroughput":"unlimited","homePageEnabled":true,"promote":false,"serverRegionAccess":{"level":"all"},"state":"paused","timeLimit":{"enabled":false},"upstreamProxyEnabled":true,"vpnExclusionsEnabled":true},"subscription":{"ads":{"onConnect":{"enabled":false},"onStart":{"enabled":false}},"displayOrder":0,"encourageUpgrade":false,"excludeLocalNetworksEnabled":true,"expectedThroughput":"unlimited","homePageEnabled":false,"promote":true,"serverRegionAccess":{"level":"all"},"state":"paused","timeLimit":{"enabled":false},"upstreamProxyEnabled":true,"vpnExclusionsEnabled":true}},"forceVpnExclude":{"android":[{"packageId":"ca.psiphon.conduit"},{"packageId":"network.ryve.app"}]},"minCompatStructureVersion":3,"revision":18,"structureVersion":3}}
+[19:57:10] [INFO] Available egress regions: BR, DE, GB, US
+[19:57:10] [INFO] AvailableEgressRegions: {"regions":["BR","DE","GB","US"]}
+[19:57:14] [INFO] ClientRegion: {"region":"IR"}
+[19:57:14] [INFO] Homepage: {"url":"https:\/\/ipfounder.net\/?sponsor_id=400000000000057D&sponsor=400000000000057D&client_region=IR&client_asn=197207&device_region=IR&client_platform=android&access_method=&cf=&secret=580EfjEI29xL3hoyU6dgP4vSEVxdcGI7JDFkxgjds7PHulSEF0wmORpvzbqxyTwYtpowsY4xMFnfWEnTghe6l8jiV9K5QSZoir2i6fDeKJD6EhL6DkoYTEMu2EE9YJvy3LdCUZ7ncdVC6ipgWx06wznvDLbY1ajfcfRGCpfsQJei2q6tb0GSFh1QK3x3qXKwyjmNPc5J"}
+[19:57:14] [INFO] ClientUpgradeAvailable: {"version":"509"}
+[19:57:14] [INFO] ServerTimestamp: {"diagnosticID":"Dn\/kc\/P9","timestamp":"2026-12-31T16:27:14Z"}
+[19:57:14] [INFO] ActiveAuthorizationIDs: {"IDs":[],"diagnosticID":"Dn\/kc\/P9"}
+[19:57:14] [INFO] TrafficRateLimits: {"diagnosticID":"Dn\/kc\/P9","downstreamBytesPerSecond":0,"upstreamBytesPerSecond":0}
+[19:57:14] [TUNNEL] Psiphon tunnel CONNECTED.
+[19:57:14] [TUNNEL] Tunnels: {"count":1}
+[19:57:14] [TUNNEL] Auto Mode: connected & cached on Round 4 (Akamai Dual-Front (www.adobe.com) 4x | Country=AUTO).
+[19:57:14] [INFO] Per-App Routing: ALL_APPS • Self-bypass active (com.golpesar.phoenix excluded)
+[19:57:14] [TUNNEL] VPN active: Full Tun2Socks (:23080, MUX=8x) + Direct HTTP Proxy (:23081)
+[19:57:14] [TUNNEL] Connected exit region: GB
+[19:57:14] [TUNNEL] ConnectedServerRegion: {"serverRegion":"GB"}
+[19:57:14] [TUNNEL] Full-device Tun2Socks active -> 127.0.0.1:23080 | MUX ON (8x warm lanes + 4x persistent DNS mux)
+[19:57:15] [INFO] SkipServerEntry: {"reason":"restricted provider ID: 78FC6C2E668C7F88"}
+[19:57:21] [INFO] Multi-Connection enabled (4x parallel clean-IP tunnels).
+[19:57:33] [INFO] ClientRegion: {"region":"IR"}
+[19:57:33] [INFO] Homepage: {"url":"https:\/\/ipfounder.net\/?sponsor_id=400000000000057D&sponsor=400000000000057D&client_region=IR&client_asn=197207&device_region=IR&client_platform=android&access_method=&cf=&secret=580EfjEI29xL3hoyU6dgP4vSEVxdcGI7JDFkxgjds7PHulSEF0wmORpvzbqxyTwYtpowsY4xMFnfWEnTghe6l8jiV9K5QSZoir2i6fDeKJD6EhL6DkoYTEMu2EE9YJvy3LdCUZ7ncdVC6ipgWx06wznvDLbY1ajfcfRGCpfsQJei2q6tb0GSFh1QK3x3qXKwyjmNPc5J"}
+[19:57:33] [INFO] ClientUpgradeAvailable: {"version":"509"}
+[19:57:33] [INFO] ServerTimestamp: {"diagnosticID":"rLso8yHO","timestamp":"2026-12-31T16:27:34Z"}
+[19:57:33] [INFO] ActiveAuthorizationIDs: {"IDs":[],"diagnosticID":"rLso8yHO"}
+[19:57:33] [INFO] TrafficRateLimits: {"diagnosticID":"rLso8yHO","downstreamBytesPerSecond":0,"upstreamBytesPerSecond":0}
+[19:57:33] [TUNNEL] Tunnels: {"count":2}
+[19:57:33] [TUNNEL] Connected exit region: US
+[19:57:33] [TUNNEL] ConnectedServerRegion: {"serverRegion":"US"}
+[19:57:34] [INFO] ClientRegion: {"region":"IR"}
+[19:57:34] [INFO] Homepage: {"url":"https:\/\/ipfounder.net\/?sponsor_id=400000000000057D&sponsor=400000000000057D&client_region=IR&client_asn=197207&device_region=IR&client_platform=android&access_method=&cf=&secret=580EfjEI29xL3hoyU6dgP4vSEVxdcGI7JDFkxgjds7PHulSEF0wmORpvzbqxyTwYtpowsY4xMFnfWEnTghe6l8jiV9K5QSZoir2i6fDeKJD6EhL6DkoYTEMu2EE9YJvy3LdCUZ7ncdVC6ipgWx06wznvDLbY1ajfcfRGCpfsQJei2q6tb0GSFh1QK3x3qXKwyjmNPc5J"}
+[19:57:34] [INFO] ClientUpgradeAvailable: {"version":"509"}
+[19:57:34] [INFO] ServerTimestamp: {"diagnosticID":"XfvKeEn3","timestamp":"2026-12-31T16:27:34Z"}
+[19:57:34] [INFO] ActiveAuthorizationIDs: {"IDs":[],"diagnosticID":"XfvKeEn3"}
+[19:57:34] [INFO] TrafficRateLimits: {"diagnosticID":"XfvKeEn3","downstreamBytesPerSecond":0,"upstreamBytesPerSecond":0}
+[19:57:34] [TUNNEL] Tunnels: {"count":3}
+[19:57:34] [TUNNEL] Connected exit region: US
+[19:57:34] [TUNNEL] ConnectedServerRegion: {"serverRegion":"US"}
+[19:57:34] [INFO] ClientRegion: {"region":"IR"}
+[19:57:34] [INFO] Homepage: {"url":"https:\/\/ipfounder.net\/?sponsor_id=400000000000057D&sponsor=400000000000057D&client_region=IR&client_asn=197207&device_region=IR&client_platform=android&access_method=&cf=&secret=580EfjEI29xL3hoyU6dgP4vSEVxdcGI7JDFkxgjds7PHulSEF0wmORpvzbqxyTwYtpowsY4xMFnfWEnTghe6l8jiV9K5QSZoir2i6fDeKJD6EhL6DkoYTEMu2EE9YJvy3LdCUZ7ncdVC6ipgWx06wznvDLbY1ajfcfRGCpfsQJei2q6tb0GSFh1QK3x3qXKwyjmNPc5J"}
+[19:57:34] [INFO] ClientUpgradeAvailable: {"version":"509"}
+[19:57:34] [INFO] ServerTimestamp: {"diagnosticID":"HEH7JP8m","timestamp":"2026-12-31T16:27:34Z"}
+[19:57:34] [INFO] ActiveAuthorizationIDs: {"IDs":[],"diagnosticID":"HEH7JP8m"}
+[19:57:34] [INFO] TrafficRateLimits: {"diagnosticID":"HEH7JP8m","downstreamBytesPerSecond":0,"upstreamBytesPerSecond":0}
+[19:57:34] [TUNNEL] Tunnels: {"count":4}
+[19:57:34] [TUNNEL] Connected exit region: BR
+[19:57:34] [TUNNEL] ConnectedServerRegion: {"serverRegion":"BR"}

@@ -35,13 +35,21 @@ class PhoenixDpiEvasionProxy(
     private val mode: DpiEvasionMode,
     private val fragmentSize: Int,
     private val jitterMs: Int,
+    private val multiProfileRace: Boolean = false,
     private val protectSocket: (Socket) -> Boolean,
     private val onLog: (LogLevel, String) -> Unit,
 ) {
     companion object {
-        private const val CONNECT_TIMEOUT_MS = 6_500
+        private const val CONNECT_TIMEOUT_MS = 5_000
         private const val RELAY_BUFFER_SIZE = 32 * 1024
         private const val IPTOS_LOWDELAY = 0x10
+
+        private val RACE_PROFILES = listOf(
+            Triple(DpiEvasionMode.FRAGMENT, 16, 0),
+            Triple(DpiEvasionMode.STEALTH, 16, 0),
+            Triple(DpiEvasionMode.FRAGMENT, 32, 0),
+            Triple(DpiEvasionMode.STEALTH, 8, 1),
+        )
 
         fun writeFirstPacketWithEvasion(
             out: OutputStream,
@@ -239,9 +247,14 @@ class PhoenixDpiEvasionProxy(
         pool = exec
         exec.execute { acceptLoop(server) }
 
+        val profileDesc = if (multiProfileRace) {
+            "mode=MULTI-RACE(FRAG16/STEALTH16/FRAG32/STEALTH8)"
+        } else {
+            "mode=${mode.name}, frag=${fragmentSize}B, jitter=${jitterMs}ms"
+        }
         onLog(
             LogLevel.INFO,
-            "[Anti-DPI] Engine active on 127.0.0.1:${server.localPort} (mode=${mode.name}, frag=${fragmentSize}B, jitter=${jitterMs}ms)",
+            "[Anti-DPI] Engine active on 127.0.0.1:${server.localPort} ($profileDesc)",
         )
         return server.localPort
     }
@@ -306,17 +319,17 @@ class PhoenixDpiEvasionProxy(
                 remote.sendBufferSize = 65_536
                 remote.receiveBufferSize = 131_072
             }
-            remote.connect(InetSocketAddress(host, port), 3_800)
+            remote.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
 
             cout.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray(Charsets.US_ASCII))
             cout.flush()
             tunnelEstablished = true
 
-            connectionsHandled.incrementAndGet()
+            val connSeq = connectionsHandled.getAndIncrement()
             client.soTimeout = 0
             remote.soTimeout = 0
 
-            relayWithDpiEvasion(client, cin, cout, remote)
+            relayWithDpiEvasion(client, cin, cout, remote, connSeq)
         } catch (_: Exception) {
             // Close client socket silently when a remote server IP is blocked/unreachable instead of
             // returning HTTP 502 Bad Gateway, which Psiphon misinterprets as an upstream proxy failure.
@@ -334,6 +347,7 @@ class PhoenixDpiEvasionProxy(
         cin: InputStream,
         cout: OutputStream,
         remote: Socket,
+        connSeq: Long,
     ) {
         val exec = pool ?: return
         val rout = remote.getOutputStream()
@@ -359,7 +373,7 @@ class PhoenixDpiEvasionProxy(
             val firstBuf = ByteArray(RELAY_BUFFER_SIZE)
             val firstLen = cin.read(firstBuf)
             if (firstLen > 0) {
-                writeFirstPacketWithEvasion(rout, firstBuf, firstLen)
+                writeFirstPacketWithEvasion(rout, firstBuf, firstLen, connSeq)
             }
 
             if (firstLen > 0) {
@@ -380,14 +394,19 @@ class PhoenixDpiEvasionProxy(
         }
     }
 
-    private fun writeFirstPacketWithEvasion(out: OutputStream, data: ByteArray, length: Int) {
+    private fun writeFirstPacketWithEvasion(out: OutputStream, data: ByteArray, length: Int, connSeq: Long) {
+        val (effMode, effFrag, effJitter) = if (multiProfileRace) {
+            RACE_PROFILES[(connSeq % RACE_PROFILES.size).toInt()]
+        } else {
+            Triple(mode, fragmentSize, jitterMs)
+        }
         Companion.writeFirstPacketWithEvasion(
             out = out,
             data = data,
             length = length,
-            mode = mode,
-            fragmentSize = fragmentSize,
-            jitterMs = jitterMs,
+            mode = effMode,
+            fragmentSize = effFrag,
+            jitterMs = effJitter,
         )
     }
 
