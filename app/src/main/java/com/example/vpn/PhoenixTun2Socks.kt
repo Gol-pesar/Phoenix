@@ -1,6 +1,7 @@
 package com.example.vpn
 
 import android.os.ParcelFileDescriptor
+import android.os.Process
 import com.example.model.LogLevel
 import java.io.BufferedInputStream
 import java.io.DataInputStream
@@ -12,6 +13,7 @@ import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.TreeMap
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
@@ -53,17 +55,20 @@ class PhoenixTun2Socks(
         private const val TCP_PSH = 0x08
         private const val TCP_ACK = 0x10
 
-        private const val MSS = 1400
+        private const val MSS = 1360 // Matches TUN MTU 1400 to avoid double-fragmentation inside tunnel
         private const val LOCAL_WINDOW = 65_535
         private const val LOCAL_WINDOW_SCALE = 4 // 65,535 << 4 = ~1 MB receive window
         private const val MAX_OUTBOUND_QUEUE_BYTES = 1_572_864 // 1.5 MB per flow before backpressure
-        private const val SOCKS_CONNECT_TIMEOUT_MS = 9_000
-        private const val DNS_TIMEOUT_MS = 3_000
+        private const val SOCKS_CONNECT_TIMEOUT_MS = 7_500
+        private const val DNS_TIMEOUT_MS = 2_200
+        private const val DNS_CACHE_FRESH_TTL_MS = 180_000L // 3 min fresh hit (<1ms)
+        private const val DNS_CACHE_STALE_TTL_MS = 900_000L // 15 min stale-while-revalidate (<1ms)
         private const val SESSION_IDLE_TIMEOUT_MS = 120_000L
         private const val BASE_MAX_TCP_SESSIONS = 384
         private const val MUX_MAX_TCP_SESSIONS = 512
-        private const val MUX_SOCKET_TTL_MS = 22_000L
-        private const val MUX_DNS_IDLE_TTL_MS = 45_000L
+        private const val MUX_SOCKET_TTL_MS = 25_000L
+        private const val MUX_DNS_IDLE_TTL_MS = 55_000L
+        private const val IPTOS_LOWDELAY = 0x10
 
         private val DNS_UPSTREAMS = listOf(
             byteArrayOf(1, 1, 1, 1),
@@ -158,7 +163,9 @@ class PhoenixTun2Socks(
 
     private data class CachedDnsEntry(
         val replyPayload: ByteArray,
-        val expiresAtMs: Long,
+        val freshUntilMs: Long,
+        val staleUntilMs: Long,
+        val refreshing: AtomicBoolean = AtomicBoolean(false),
     )
 
     private val effectiveMuxLanes = if (muxEnabled) muxConcurrency.coerceIn(2, 32) else 0
@@ -174,13 +181,20 @@ class PhoenixTun2Socks(
     private val muxSocksPool = ConcurrentLinkedQueue<WarmSocksLane>()
     private val muxDnsPool = ConcurrentLinkedQueue<PersistentDnsChannel>()
     private val muxRefillInFlight = AtomicInteger(0)
+    private val dnsPrewarmInFlight = AtomicInteger(0)
     private val tunReadPackets = AtomicLong(0L)
 
     private val workerSeq = AtomicInteger(0)
     private val workerPool = Executors.newCachedThreadPool { r ->
-        Thread(r, "phoenix-tun-worker-${workerSeq.incrementAndGet()}").apply {
+        Thread(
+            {
+                runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY) }
+                r.run()
+            },
+            "phoenix-tun-worker-${workerSeq.incrementAndGet()}",
+        ).apply {
             isDaemon = true
-            priority = Thread.NORM_PRIORITY
+            priority = Thread.NORM_PRIORITY + 1
         }
     }
     private val reaper: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r ->
@@ -212,9 +226,11 @@ class PhoenixTun2Socks(
 
         if (muxEnabled && effectiveMuxLanes > 0) {
             scheduleMuxPoolRefill()
+            scheduleDnsPoolPrewarm()
         }
 
         readerThread = Thread({
+            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) }
             val buf = ByteArray(32_768)
             try {
                 while (running.get()) {
@@ -231,7 +247,7 @@ class PhoenixTun2Socks(
             }
         }, "phoenix-tun-reader").apply {
             isDaemon = true
-            priority = Thread.MAX_PRIORITY - 1
+            priority = Thread.MAX_PRIORITY
             start()
         }
 
@@ -268,11 +284,51 @@ class PhoenixTun2Socks(
         }
     }
 
+    private fun scheduleDnsPoolPrewarm() {
+        if (!muxEnabled || !running.get() || effectiveMaxDnsChannels <= 0) return
+        val target = 2.coerceAtMost(effectiveMaxDnsChannels)
+        val needed = target - muxDnsPool.size - dnsPrewarmInFlight.get()
+        if (needed <= 0) return
+        repeat(needed) { idx ->
+            dnsPrewarmInFlight.incrementAndGet()
+            val upstream = DNS_UPSTREAMS[idx % DNS_UPSTREAMS.size]
+            runCatching {
+                workerPool.execute {
+                    try {
+                        if (!running.get()) return@execute
+                        val sock = openSocks5TcpTunnel(
+                            targetIp = upstream,
+                            targetPort = 53,
+                            connectTimeoutMs = DNS_TIMEOUT_MS,
+                        )
+                        val ch = PersistentDnsChannel(
+                            socket = sock,
+                            out = sock.getOutputStream(),
+                            din = DataInputStream(sock.getInputStream()),
+                            lastUsedMs = System.currentTimeMillis(),
+                        )
+                        if (running.get() && muxDnsPool.size < effectiveMaxDnsChannels) {
+                            muxDnsPool.offer(ch)
+                        } else {
+                            runCatching { sock.close() }
+                        }
+                    } catch (_: Exception) {
+                        // Ignore transient prewarm errors
+                    } finally {
+                        dnsPrewarmInFlight.decrementAndGet()
+                    }
+                }
+            }.onFailure {
+                dnsPrewarmInFlight.decrementAndGet()
+            }
+        }
+    }
+
     private fun scheduleMuxPoolRefill() {
         if (!muxEnabled || !running.get() || effectiveMuxLanes <= 0) return
         val needed = effectiveMuxLanes - muxSocksPool.size - muxRefillInFlight.get()
         if (needed <= 0) return
-        val toCreate = needed.coerceAtMost(4)
+        val toCreate = needed.coerceAtMost(6)
         repeat(toCreate) {
             muxRefillInFlight.incrementAndGet()
             runCatching {
@@ -323,6 +379,7 @@ class PhoenixTun2Socks(
         try {
             sock.tcpNoDelay = true
             sock.keepAlive = true
+            runCatching { sock.trafficClass = IPTOS_LOWDELAY }
             sock.connect(InetSocketAddress(socksHost, socksPort), connectTimeoutMs)
             sock.soTimeout = connectTimeoutMs
             val out = sock.getOutputStream()
@@ -638,8 +695,11 @@ class PhoenixTun2Socks(
                 return
             }
             runCatching {
-                sock.receiveBufferSize = 262_144
-                sock.sendBufferSize = 262_144
+                sock.tcpNoDelay = true
+                sock.trafficClass = IPTOS_LOWDELAY
+                // Shallow send buffer prevents bufferbloat under load while keeping high throughput
+                sock.sendBufferSize = 65_536
+                sock.receiveBufferSize = 131_072
                 sock.keepAlive = true
             }
             session.socket = sock
@@ -755,7 +815,7 @@ class PhoenixTun2Socks(
                 }
             }
             synchronized(session.windowLock) {
-                runCatching { session.windowLock.wait(15L) }
+                runCatching { session.windowLock.wait(5L) }
             }
         }
     }
@@ -800,7 +860,7 @@ class PhoenixTun2Socks(
                 }
             }
         }
-        dnsCache.entries.removeIf { it.value.expiresAtMs < now }
+        dnsCache.entries.removeIf { it.value.staleUntilMs < now }
         if (muxEnabled) {
             val staleSocks = mutableListOf<WarmSocksLane>()
             muxSocksPool.removeIf { lane ->
@@ -819,6 +879,7 @@ class PhoenixTun2Socks(
             staleDns.forEach { runCatching { it.socket.close() } }
 
             scheduleMuxPoolRefill()
+            scheduleDnsPoolPrewarm()
         }
     }
 
@@ -845,11 +906,11 @@ class PhoenixTun2Socks(
             val dnsPayload = pkt.copyOfRange(ihl + 8, ihl + udpLen)
             if (dnsPayload.size < 12) return
 
-            // Check in-memory DNS cache (keyed by question bytes excluding 2-byte transaction ID)
+            // Stale-While-Revalidate DNS cache: instant <1ms reply for fresh AND stale entries!
             val cacheKey = buildDnsCacheKey(dnsPayload)
             val now = System.currentTimeMillis()
             val cached = if (cacheKey != null) dnsCache[cacheKey] else null
-            if (cached != null && cached.expiresAtMs > now && cached.replyPayload.size >= 12) {
+            if (cached != null && cached.staleUntilMs > now && cached.replyPayload.size >= 12) {
                 val reply = cached.replyPayload.copyOf()
                 reply[0] = dnsPayload[0]
                 reply[1] = dnsPayload[1]
@@ -860,6 +921,35 @@ class PhoenixTun2Socks(
                     dstPort = srcPort,
                     payload = reply,
                 )
+                // If past fresh TTL, refresh silently in background without adding any latency
+                if (cacheKey != null && now >= cached.freshUntilMs && cached.refreshing.compareAndSet(false, true)) {
+                    if (activeDnsCounter.get() < 48) {
+                        activeDnsCounter.incrementAndGet()
+                        runCatching {
+                            workerPool.execute {
+                                try {
+                                    val fresh = resolveDnsViaSocksTcp(dnsPayload)
+                                    if (fresh != null && running.get()) {
+                                        val ts = System.currentTimeMillis()
+                                        dnsCache[cacheKey] = CachedDnsEntry(
+                                            replyPayload = fresh.copyOf(),
+                                            freshUntilMs = ts + DNS_CACHE_FRESH_TTL_MS,
+                                            staleUntilMs = ts + DNS_CACHE_STALE_TTL_MS,
+                                        )
+                                    }
+                                } finally {
+                                    cached.refreshing.set(false)
+                                    activeDnsCounter.decrementAndGet()
+                                }
+                            }
+                        }.onFailure {
+                            cached.refreshing.set(false)
+                            activeDnsCounter.decrementAndGet()
+                        }
+                    } else {
+                        cached.refreshing.set(false)
+                    }
+                }
                 return
             }
 
@@ -869,8 +959,13 @@ class PhoenixTun2Socks(
                 try {
                     val reply = resolveDnsViaSocksTcp(dnsPayload)
                     if (reply != null && running.get()) {
-                        if (cacheKey != null && dnsCache.size < 512) {
-                            dnsCache[cacheKey] = CachedDnsEntry(reply.copyOf(), System.currentTimeMillis() + 60_000L)
+                        if (cacheKey != null && dnsCache.size < 1024) {
+                            val ts = System.currentTimeMillis()
+                            dnsCache[cacheKey] = CachedDnsEntry(
+                                replyPayload = reply.copyOf(),
+                                freshUntilMs = ts + DNS_CACHE_FRESH_TTL_MS,
+                                staleUntilMs = ts + DNS_CACHE_STALE_TTL_MS,
+                            )
                         }
                         sendUdpPacket(
                             srcIp = remoteIpBytes,
@@ -935,45 +1030,89 @@ class PhoenixTun2Socks(
             }
         }
 
-        // Open fresh DNS-over-TCP channel via SOCKS5 and retain it in MUX pool if enabled
-        for (upstreamIp in DNS_UPSTREAMS) {
-            var sock: Socket? = null
-            try {
-                sock = openSocks5TcpTunnel(
-                    targetIp = upstreamIp,
-                    targetPort = 53,
-                    connectTimeoutMs = DNS_TIMEOUT_MS,
-                )
-                sock.soTimeout = DNS_TIMEOUT_MS
-                val out = sock.getOutputStream()
-                val din = DataInputStream(sock.getInputStream())
-                out.write(framed)
-                out.flush()
-
-                val replyLen = din.readUnsignedShort()
-                if (replyLen in 12..4096) {
-                    val reply = ByteArray(replyLen)
-                    din.readFully(reply)
-                    if (muxEnabled && running.get() && muxDnsPool.size < effectiveMaxDnsChannels) {
-                        muxDnsPool.offer(
-                            PersistentDnsChannel(
-                                socket = sock,
-                                out = out,
-                                din = din,
-                                lastUsedMs = System.currentTimeMillis(),
-                            ),
+        // Cold DNS fast path: race 1.1.1.1 and 8.8.8.8 concurrently and return the first valid response!
+        val primaryUpstreams = DNS_UPSTREAMS.take(2)
+        val winner = CompletableFuture<ByteArray?>()
+        val remaining = AtomicInteger(primaryUpstreams.size)
+        for (upstreamIp in primaryUpstreams) {
+            runCatching {
+                workerPool.execute {
+                    var sock: Socket? = null
+                    try {
+                        if (winner.isDone || !running.get()) return@execute
+                        sock = openSocks5TcpTunnel(
+                            targetIp = upstreamIp,
+                            targetPort = 53,
+                            connectTimeoutMs = DNS_TIMEOUT_MS,
                         )
-                        sock = null
+                        sock.soTimeout = DNS_TIMEOUT_MS
+                        val out = sock.getOutputStream()
+                        val din = DataInputStream(sock.getInputStream())
+                        out.write(framed)
+                        out.flush()
+
+                        val replyLen = din.readUnsignedShort()
+                        if (replyLen in 12..4096) {
+                            val reply = ByteArray(replyLen)
+                            din.readFully(reply)
+                            if (muxEnabled && running.get() && muxDnsPool.size < effectiveMaxDnsChannels) {
+                                muxDnsPool.offer(
+                                    PersistentDnsChannel(
+                                        socket = sock,
+                                        out = out,
+                                        din = din,
+                                        lastUsedMs = System.currentTimeMillis(),
+                                    ),
+                                )
+                                sock = null
+                            }
+                            winner.complete(reply)
+                            return@execute
+                        }
+                    } catch (_: Exception) {
+                        // Ignore loser/timeout
+                    } finally {
+                        runCatching { sock?.close() }
+                        if (remaining.decrementAndGet() == 0 && !winner.isDone) {
+                            winner.complete(null)
+                        }
                     }
-                    return reply
                 }
-            } catch (_: Exception) {
-                // Try secondary DNS upstream
-            } finally {
-                runCatching { sock?.close() }
+            }.onFailure {
+                if (remaining.decrementAndGet() == 0 && !winner.isDone) {
+                    winner.complete(null)
+                }
             }
         }
-        return null
+
+        val raced = runCatching { winner.get(DNS_TIMEOUT_MS.toLong() + 150L, TimeUnit.MILLISECONDS) }.getOrNull()
+        if (raced != null) return raced
+
+        // Final fallback to Quad9 (9.9.9.9)
+        val fallbackIp = DNS_UPSTREAMS.lastOrNull() ?: return null
+        var sock: Socket? = null
+        return try {
+            sock = openSocks5TcpTunnel(
+                targetIp = fallbackIp,
+                targetPort = 53,
+                connectTimeoutMs = DNS_TIMEOUT_MS,
+            )
+            sock.soTimeout = DNS_TIMEOUT_MS
+            val out = sock.getOutputStream()
+            val din = DataInputStream(sock.getInputStream())
+            out.write(framed)
+            out.flush()
+            val replyLen = din.readUnsignedShort()
+            if (replyLen in 12..4096) {
+                ByteArray(replyLen).also { din.readFully(it) }
+            } else {
+                null
+            }
+        } catch (_: Exception) {
+            null
+        } finally {
+            runCatching { sock?.close() }
+        }
     }
 
     private fun buildDnsCacheKey(query: ByteArray): String? {

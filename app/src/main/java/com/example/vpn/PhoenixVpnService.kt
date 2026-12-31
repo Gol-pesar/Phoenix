@@ -664,11 +664,16 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
 
         val builder = Builder()
             .setSession("Phoenix")
-            .setMtu(1500)
+            .setMtu(1400)
             .addAddress("10.10.0.2", 32)
             .addRoute("0.0.0.0", 0)
             .addDnsServer("10.10.0.1")
             .addDnsServer("1.1.1.1")
+            .apply {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    setMetered(false)
+                }
+            }
 
         val selfPkg = packageName
         when (params.perAppMode) {

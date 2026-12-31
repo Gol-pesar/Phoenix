@@ -264,26 +264,26 @@ object PsiphonConfigBuilder {
                     "LimitTunnelProtocols",
                     JSONArray(
                         listOf(
+                            "FRONTED-MEEK-QUIC-OSSH",
                             "FRONTED-MEEK-OSSH",
                             "FRONTED-MEEK-HTTP-OSSH",
-                            "FRONTED-MEEK-QUIC-OSSH",
                         ),
                     ),
                 )
             }
         }
 
-        // Sweet-spot Go dialer concurrency + MUX stream multiplexing:
-        // Racing 80–128 parallel workers achieves rapid tunnel establishment while capping the steady-state
-        // TunnelPoolSize at 8 prevents Akamai/CDN rate-limiting churn, socket resets, and speed sawtoothing.
-        val multiCount = if (settings.multiConnectionEnabled) settings.multiConnectionCount.coerceIn(2, 8) else 1
-        val muxPoolTarget = if (settings.muxEnabled) settings.muxConcurrency.coerceIn(2, 8) else 1
-        val effectivePoolSize = maxOf(multiCount, muxPoolTarget).coerceIn(1, 8)
+        // Low-latency Go dialer concurrency + anti-bufferbloat steady-state pool:
+        // Racing 96-112 parallel dial workers locks onto the lowest-RTT Psiphon server fast,
+        // while capping steady-state TunnelPoolSize at 4 eliminates mobile uplink bufferbloat & CDN throttling.
+        val multiCount = if (settings.multiConnectionEnabled) settings.multiConnectionCount.coerceIn(2, 4) else 1
+        val muxPoolTarget = if (settings.muxEnabled) settings.muxConcurrency.coerceIn(2, 4) else 1
+        val effectivePoolSize = maxOf(multiCount, muxPoolTarget).coerceIn(1, 4)
         if (effectivePoolSize > 1) {
             root.put("TunnelPoolSize", effectivePoolSize)
-            root.put("ConnectionWorkerPoolSize", (effectivePoolSize * 16).coerceIn(80, 128))
+            root.put("ConnectionWorkerPoolSize", (effectivePoolSize * 28).coerceIn(96, 112))
         } else {
-            root.put("ConnectionWorkerPoolSize", 64)
+            root.put("ConnectionWorkerPoolSize", 80)
         }
 
         if (hasExplicitFrontingPatch) {
@@ -394,7 +394,7 @@ object PsiphonConfigBuilder {
             JSONArray(listOf("OSSH", "SSH", "TLS-OSSH", "UNFRONTED-MEEK-HTTPS-OSSH", "UNFRONTED-MEEK-OSSH")),
         )
         root.put("TunnelPoolSize", 2)
-        root.put("ConnectionWorkerPoolSize", 48)
+        root.put("ConnectionWorkerPoolSize", 64)
         root.put("EmitDiagnosticNotices", false)
         root.put("EmitBytesTransferred", true)
         root.put("EmitServerAlerts", true)
@@ -581,7 +581,8 @@ object PsiphonConfigBuilder {
                 continue
             }
             val entryIps = if (cleanIps.size > 1) {
-                val fastWindow = cleanIps.size.coerceAtMost(8)
+                // Keep every fronted entry locked onto the top 4 lowest-ping confirmed IPs first
+                val fastWindow = cleanIps.size.coerceAtMost(4)
                 val shift = frontedEntryIndex % fastWindow
                 cleanIps.drop(shift) + cleanIps.take(shift)
             } else {

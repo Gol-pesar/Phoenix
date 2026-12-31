@@ -227,7 +227,7 @@ object AutoModeOptimizer {
         val fdCeiling = detectSafeSocketConcurrencyCeiling()
 
         // Sweet-spot mobile networking concurrency: fast enough to sweep 384 Akamai /24s in ~0.8s
-        // without triggering mobile carrier SYN-flood throttling or modem bufferbloat!
+        // while capping steady-state parallel tunnels at 3-4 to prevent mobile uplink bufferbloat!
         return when {
             cpuCores >= 8 && totalRamMb >= 5_500L -> {
                 val threads = 384.coerceAtMost(fdCeiling)
@@ -236,8 +236,8 @@ object AutoModeOptimizer {
                     totalRamMb = totalRamMb,
                     probeThreads = threads,
                     akamaiSampleCount = threads,
-                    maxParallelTunnels = 8,
-                    maxCleanIpsInPool = 32,
+                    maxParallelTunnels = 4,
+                    maxCleanIpsInPool = 10,
                 )
             }
             cpuCores >= 6 || totalRamMb >= 3_500L -> {
@@ -247,8 +247,8 @@ object AutoModeOptimizer {
                     totalRamMb = totalRamMb,
                     probeThreads = threads,
                     akamaiSampleCount = threads,
-                    maxParallelTunnels = 6,
-                    maxCleanIpsInPool = 24,
+                    maxParallelTunnels = 4,
+                    maxCleanIpsInPool = 10,
                 )
             }
             else -> {
@@ -258,8 +258,8 @@ object AutoModeOptimizer {
                     totalRamMb = totalRamMb,
                     probeThreads = threads,
                     akamaiSampleCount = threads,
-                    maxParallelTunnels = 5,
-                    maxCleanIpsInPool = 16,
+                    maxParallelTunnels = 3,
+                    maxCleanIpsInPool = 8,
                 )
             }
         }
@@ -452,12 +452,23 @@ object AutoModeOptimizer {
             }
         }
 
-        val akamaiHits = liveAkamaiHits
+        val akamaiHitsRaw = liveAkamaiHits
             .distinctBy { it.ip }
             .sortedWith(
                 compareByDescending<ScannedIpResult> { it.isClusterMatch }
                     .thenBy { it.latencyMs },
             )
+        // Double-ping confirmation on the top 16 fastest Akamai hits to eliminate jitter spikes
+        // and guarantee genuinely rock-bottom stable RTT IPs.
+        val akamaiHits = if (akamaiHitsRaw.size > 1) {
+            confirmLowestPingIps(
+                candidates = akamaiHitsRaw,
+                config = primaryAkamaiConfig,
+                sslFactory = sslFactory,
+            )
+        } else {
+            akamaiHitsRaw
+        }
         val finalBestMs = akamaiHits.firstOrNull()?.latencyMs ?: 0L
         val finalScanned = completedAkamaiProbes.get().coerceAtMost(totalTargets)
         onScanProgress?.invoke(finalScanned, totalTargets, akamaiHits.size, effectiveThreads, finalBestMs, akamaiHits)
@@ -598,8 +609,61 @@ object AutoModeOptimizer {
     }
 
     /**
-     * Selects the lowest-latency clean IP band while keeping enough distinct clean white IPs
-     * to spread traffic evenly across every parallel tunnel without slow-tail drag.
+     * Runs a rapid 2nd parallel RTT verification pass (~200-450ms total) across the top 16 lowest-ping
+     * candidates and ranks them by `avgRtt + jitterPenalty`, filtering out one-off lucky spikes.
+     */
+    private suspend fun confirmLowestPingIps(
+        candidates: List<ScannedIpResult>,
+        config: FrontingScanConfig,
+        sslFactory: SSLSocketFactory,
+    ): List<ScannedIpResult> {
+        val topSlice = candidates.take(16)
+        val remainder = candidates.drop(16)
+        val dispatcher = getCacheVerifyDispatcher()
+        val confirmConfig = config.copy(timeoutMs = 700)
+        val confirmed = ConcurrentLinkedQueue<Pair<ScannedIpResult, Long>>()
+
+        withTimeoutOrNull(750L) {
+            coroutineScope {
+                topSlice.map { firstHit ->
+                    launch(dispatcher) {
+                        coroutineContext.ensureActive()
+                        val secondHit = FrontingIpScanner.probeFrontingIp(
+                            ip = firstHit.ip,
+                            cidr = firstHit.cidr,
+                            config = confirmConfig,
+                            sslFactory = sslFactory,
+                        )
+                        if (secondHit != null) {
+                            val avgMs = (firstHit.latencyMs + secondHit.latencyMs) / 2L
+                            val jitterMs = kotlin.math.abs(firstHit.latencyMs - secondHit.latencyMs)
+                            val stableScore = avgMs + (jitterMs / 2L)
+                            confirmed.add(
+                                firstHit.copy(
+                                    latencyMs = avgMs.coerceAtLeast(1L),
+                                    isClusterMatch = firstHit.isClusterMatch || secondHit.isClusterMatch,
+                                ) to stableScore,
+                            )
+                        }
+                    }
+                }.forEach { it.join() }
+            }
+        }
+
+        if (confirmed.isEmpty()) return candidates
+        val verifiedSorted = confirmed
+            .sortedWith(
+                compareByDescending<Pair<ScannedIpResult, Long>> { it.first.isClusterMatch }
+                    .thenBy { it.second },
+            )
+            .map { it.first }
+        val verifiedSet = verifiedSorted.map { it.ip }.toHashSet()
+        val fallbackTail = topSlice.filter { it.ip !in verifiedSet } + remainder
+        return verifiedSorted + fallbackTail
+    }
+
+    /**
+     * Selects an ultra-tight low-ping IP band so slow-tail IPs NEVER drag down the active tunnel pool.
      */
     private fun selectLowPingCleanPool(
         rankedHits: List<ScannedIpResult>,
@@ -607,12 +671,12 @@ object AutoModeOptimizer {
     ): List<String> {
         if (rankedHits.isEmpty()) return emptyList()
         val bestMs = rankedHits.first().latencyMs
-        val maxBandMs = maxOf((bestMs * 2.2).toLong(), bestMs + 150L)
+        val maxBandMs = minOf((bestMs * 1.35).toLong(), bestMs + 45L).coerceAtLeast(bestMs + 15L)
         val fastBand = rankedHits.filter { it.latencyMs <= maxBandMs }
         val chosen = if (fastBand.size >= profile.maxParallelTunnels) {
             fastBand
         } else {
-            rankedHits
+            rankedHits.take(profile.maxParallelTunnels.coerceAtLeast(6))
         }
         return chosen.take(profile.maxCleanIpsInPool).map { it.ip }
     }
@@ -770,9 +834,8 @@ object AutoModeOptimizer {
 
     /**
      * Benchmarks 4 real TLS ClientHello delivery profiles concurrently against the best discovered
-     * clean IP and returns the lowest-latency working DPI fragment configuration.
-     * Uses an ephemeral local loopback relay so Android Conscrypt's native SSLSocket truly emits
-     * fragmented TCP / RFC TLS-Record-Split ClientHello packets on the wire.
+     * clean IP and returns the lowest-latency working DPI fragment configuration (preferring 0ms-jitter
+     * surgical SNI split or Direct OFF so artificial sleep jitter NEVER inflates ping).
      */
     suspend fun benchmarkOptimalDpiFragment(
         targetIp: String,
@@ -782,15 +845,15 @@ object AutoModeOptimizer {
         sslFactory: SSLSocketFactory = SSLSocketFactory.getDefault() as SSLSocketFactory,
     ): OptimalDpiProfile {
         val candidates = listOf(
-            Triple(DpiEvasionMode.OFF, 12, 0),
-            Triple(DpiEvasionMode.FRAGMENT, 24, 0),
-            Triple(DpiEvasionMode.FRAGMENT, 12, 1),
-            Triple(DpiEvasionMode.STEALTH, 8, 2),
+            Triple(DpiEvasionMode.OFF, 16, 0),
+            Triple(DpiEvasionMode.FRAGMENT, 32, 0),
+            Triple(DpiEvasionMode.STEALTH, 16, 0),
+            Triple(DpiEvasionMode.STEALTH, 8, 1),
         )
         val dispatcher = getCacheVerifyDispatcher()
         val results = ConcurrentLinkedQueue<OptimalDpiProfile>()
 
-        withTimeoutOrNull(1_050L) {
+        withTimeoutOrNull(950L) {
             coroutineScope {
                 candidates.map { (mode, fragSize, jitterMs) ->
                     launch(dispatcher) {
@@ -820,23 +883,23 @@ object AutoModeOptimizer {
             }
         }
 
-        // Pick the fastest responding profile (if OFF & FRAGMENT tie within 12ms, prefer FRAGMENT for DPI safety)
+        // Pick the absolute lowest-latency responding profile (only prefer 0ms FRAGMENT over OFF if within 4ms)
         val sorted = results.sortedBy { it.latencyMs }
         val fastest = sorted.firstOrNull()
         if (fastest != null) {
             if (fastest.mode == DpiEvasionMode.OFF) {
-                val closeFrag = sorted.firstOrNull {
-                    it.mode != DpiEvasionMode.OFF && (it.latencyMs - fastest.latencyMs) <= 12L
+                val closeZeroJitterFrag = sorted.firstOrNull {
+                    it.mode != DpiEvasionMode.OFF && it.jitterMs == 0 && (it.latencyMs - fastest.latencyMs) <= 4L
                 }
-                if (closeFrag != null) return closeFrag
+                if (closeZeroJitterFrag != null) return closeZeroJitterFrag
             }
             return fastest
         }
         return OptimalDpiProfile(
             mode = DpiEvasionMode.FRAGMENT,
-            fragmentSize = 12,
-            jitterMs = 1,
-            latencyMs = 950L,
+            fragmentSize = 32,
+            jitterMs = 0,
+            latencyMs = 900L,
         )
     }
 

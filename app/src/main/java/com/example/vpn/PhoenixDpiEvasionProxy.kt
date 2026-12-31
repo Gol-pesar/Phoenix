@@ -1,5 +1,6 @@
 package com.example.vpn
 
+import android.os.Process
 import com.example.model.DpiEvasionMode
 import com.example.model.LogLevel
 import java.io.BufferedInputStream
@@ -38,8 +39,9 @@ class PhoenixDpiEvasionProxy(
     private val onLog: (LogLevel, String) -> Unit,
 ) {
     companion object {
-        private const val CONNECT_TIMEOUT_MS = 8_000
+        private const val CONNECT_TIMEOUT_MS = 6_500
         private const val RELAY_BUFFER_SIZE = 32 * 1024
+        private const val IPTOS_LOWDELAY = 0x10
 
         fun writeFirstPacketWithEvasion(
             out: OutputStream,
@@ -65,63 +67,83 @@ class PhoenixDpiEvasionProxy(
                 data[1] == 0x03.toByte() &&
                 data[5] == 0x01.toByte()
 
-            if (mode == DpiEvasionMode.STEALTH && isTlsClientHello) {
+            if (isTlsClientHello) {
                 val recordLen = ((data[3].toInt() and 0xFF) shl 8) or (data[4].toInt() and 0xFF)
                 if (recordLen in 40..(length - 5)) {
-                    // RFC-valid TLS Record-Layer Split right across the SNI/extensions boundary
-                    val splitPoint = findTlsSniSplitOffset(data, 5, recordLen).coerceIn(16, recordLen - 16)
-                    val part2Len = recordLen - splitPoint
-
-                    val rec1 = ByteArray(5 + splitPoint)
-                    rec1[0] = data[0]
-                    rec1[1] = data[1]
-                    rec1[2] = data[2]
-                    rec1[3] = ((splitPoint ushr 8) and 0xFF).toByte()
-                    rec1[4] = (splitPoint and 0xFF).toByte()
-                    System.arraycopy(data, 5, rec1, 5, splitPoint)
-
-                    val rec2 = ByteArray(5 + part2Len)
-                    rec2[0] = data[0]
-                    rec2[1] = data[1]
-                    rec2[2] = data[2]
-                    rec2[3] = ((part2Len ushr 8) and 0xFF).toByte()
-                    rec2[4] = (part2Len and 0xFF).toByte()
-                    System.arraycopy(data, 5 + splitPoint, rec2, 5, part2Len)
-
-                    // Fragment both TLS records at the TCP layer with micro-jitter
-                    writeTcpFragmented(out, rec1, rec1.size, frag, maxJitter, maxFragments = 12)
-                    if (maxJitter > 0) sleepMicroJitter(maxJitter)
-                    writeTcpFragmented(out, rec2, rec2.size, frag, maxJitter, maxFragments = 12)
-
-                    // Any trailing bytes after the ClientHello record
-                    val consumed = 5 + recordLen
-                    if (length > consumed) {
-                        out.write(data, consumed, length - consumed)
-                        out.flush()
+                    val sniRange = findTlsSniRange(data, 5, recordLen)
+                    val splitPoint = if (sniRange != null) {
+                        ((sniRange.first + sniRange.last) / 2).coerceIn(16, recordLen - 16)
+                    } else {
+                        (recordLen / 2).coerceIn(16, recordLen - 16)
                     }
+
+                    if (mode == DpiEvasionMode.STEALTH) {
+                        // RFC-valid TLS Record-Layer Split right across the SNI hostname:
+                        // Dispatches in just 2 surgical packets (0ms added delay when jitterMs == 0)
+                        val part2Len = recordLen - splitPoint
+
+                        val rec1 = ByteArray(5 + splitPoint)
+                        rec1[0] = data[0]
+                        rec1[1] = data[1]
+                        rec1[2] = data[2]
+                        rec1[3] = ((splitPoint ushr 8) and 0xFF).toByte()
+                        rec1[4] = (splitPoint and 0xFF).toByte()
+                        System.arraycopy(data, 5, rec1, 5, splitPoint)
+
+                        val rec2 = ByteArray(5 + part2Len)
+                        rec2[0] = data[0]
+                        rec2[1] = data[1]
+                        rec2[2] = data[2]
+                        rec2[3] = ((part2Len ushr 8) and 0xFF).toByte()
+                        rec2[4] = (part2Len and 0xFF).toByte()
+                        System.arraycopy(data, 5 + splitPoint, rec2, 5, part2Len)
+
+                        // Send Record 1 immediately; optionally cut once near the end of SNI prefix
+                        out.write(rec1, 0, rec1.size)
+                        out.flush()
+                        if (maxJitter > 0) sleepMicroJitter(maxJitter.coerceAtMost(2))
+                        // Send Record 2 + any trailing bytes immediately at wire speed
+                        out.write(rec2, 0, rec2.size)
+                        val consumed = 5 + recordLen
+                        if (length > consumed) {
+                            out.write(data, consumed, length - consumed)
+                        }
+                        out.flush()
+                        return
+                    }
+
+                    // Surgical FRAGMENT mode: slice ONLY across the SNI hostname (2-3 TCP segments total, 0ms sleep when jitter==0)
+                    val absSniStart = (5 + (sniRange?.first ?: (splitPoint - 4).coerceAtLeast(8))).coerceIn(8, length - 4)
+                    val absSniMid = (5 + splitPoint).coerceIn(absSniStart + 1, length - 1)
+                    out.write(data, 0, absSniStart)
+                    out.flush()
+                    out.write(data, absSniStart, absSniMid - absSniStart)
+                    out.flush()
+                    if (maxJitter > 0) sleepMicroJitter(maxJitter.coerceAtMost(1))
+                    out.write(data, absSniMid, length - absSniMid)
+                    out.flush()
                     return
                 }
             }
 
-            // Standard FRAGMENT mode (or HTTP/non-TLS handshake): fragment initial header bytes
-            writeTcpFragmented(out, data, length, frag, maxJitter, maxFragments = 16)
+            // Non-TLS (HTTP Host header / OSSH): fast 4-cut header split with minimal delay
+            writeTcpFragmented(out, data, length, frag, maxJitter.coerceAtMost(1), maxFragments = 4)
         }
 
-        private fun findTlsSniSplitOffset(data: ByteArray, bodyStart: Int, bodyLen: Int): Int {
-            val fallback = (bodyLen / 2).coerceIn(24, (bodyLen - 16).coerceAtLeast(24))
+        private fun findTlsSniRange(data: ByteArray, bodyStart: Int, bodyLen: Int): IntRange? {
             return runCatching {
                 val end = bodyStart + bodyLen
                 var pos = bodyStart + 4 + 2 + 32 // HandshakeHdr(4) + Version(2) + Random(32)
-                if (pos >= end) return fallback
+                if (pos >= end) return null
                 val sessionIdLen = data[pos].toInt() and 0xFF
                 pos += 1 + sessionIdLen
-                if (pos + 2 > end) return fallback
+                if (pos + 2 > end) return null
                 val cipherSuitesLen = ((data[pos].toInt() and 0xFF) shl 8) or (data[pos + 1].toInt() and 0xFF)
                 pos += 2 + cipherSuitesLen
-                if (pos + 1 > end) return fallback
+                if (pos + 1 > end) return null
                 val compLen = data[pos].toInt() and 0xFF
                 pos += 1 + compLen
-                if (pos + 2 > end) return fallback
+                if (pos + 2 > end) return null
                 val extTotalLen = ((data[pos].toInt() and 0xFF) shl 8) or (data[pos + 1].toInt() and 0xFF)
                 pos += 2
                 val extEnd = (pos + extTotalLen).coerceAtMost(end)
@@ -129,13 +151,15 @@ class PhoenixDpiEvasionProxy(
                     val extType = ((data[pos].toInt() and 0xFF) shl 8) or (data[pos + 1].toInt() and 0xFF)
                     val extLen = ((data[pos + 2].toInt() and 0xFF) shl 8) or (data[pos + 3].toInt() and 0xFF)
                     if (extType == 0x0000 && extLen > 6 && pos + 4 + extLen <= extEnd) {
-                        val sniMid = (pos + 4 + extLen / 2) - bodyStart
-                        if (sniMid in 16..(bodyLen - 16)) return sniMid
+                        // SNI hostname starts after extHdr(4) + listLen(2) + nameType(1) + nameLen(2) = 9 bytes
+                        val hostStart = (pos + 9 - bodyStart).coerceIn(16, bodyLen - 16)
+                        val hostEnd = (pos + 4 + extLen - bodyStart).coerceIn(hostStart + 1, bodyLen - 8)
+                        return hostStart..hostEnd
                     }
                     pos += 4 + extLen
                 }
-                fallback
-            }.getOrDefault(fallback)
+                null
+            }.getOrNull()
         }
 
         private fun writeTcpFragmented(
@@ -150,7 +174,7 @@ class PhoenixDpiEvasionProxy(
             var count = 0
             while (offset < length && count < maxFragments) {
                 val step = if (count == 0) {
-                    (fragSize / 2).coerceIn(3, 12).coerceAtMost(length - offset)
+                    (fragSize / 2).coerceIn(4, 16).coerceAtMost(length - offset)
                 } else {
                     val jitteredSize = (fragSize + Random.nextInt(-2, 4)).coerceAtLeast(4)
                     jitteredSize.coerceAtMost(length - offset)
@@ -201,7 +225,16 @@ class PhoenixDpiEvasionProxy(
         serverSocket = server
 
         val exec = Executors.newCachedThreadPool { r ->
-            Thread(r, "phoenix-dpi-proxy").apply { isDaemon = true }
+            Thread(
+                {
+                    runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY) }
+                    r.run()
+                },
+                "phoenix-dpi-proxy",
+            ).apply {
+                isDaemon = true
+                priority = Thread.NORM_PRIORITY + 1
+            }
         }
         pool = exec
         exec.execute { acceptLoop(server) }
@@ -241,7 +274,8 @@ class PhoenixDpiEvasionProxy(
         var remote: Socket? = null
         try {
             client.tcpNoDelay = true
-            client.soTimeout = 12_000
+            runCatching { client.trafficClass = IPTOS_LOWDELAY }
+            client.soTimeout = 10_000
             val cin = BufferedInputStream(client.getInputStream(), 8192)
             val cout = client.getOutputStream()
 
@@ -266,6 +300,11 @@ class PhoenixDpiEvasionProxy(
             protectSocket(remote)
             remote.tcpNoDelay = true
             remote.keepAlive = true
+            runCatching {
+                remote.trafficClass = IPTOS_LOWDELAY
+                remote.sendBufferSize = 65_536
+                remote.receiveBufferSize = 131_072
+            }
             remote.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
 
             cout.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray(Charsets.US_ASCII))

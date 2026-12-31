@@ -146,7 +146,7 @@ object NetworkUtils {
             for ((method, url) in candidateUrls) {
                 add(Triple(primaryProxy, method, url))
             }
-            if (secondaryProxy != null) {
+            if (secondaryProxy != null && httpPort !in 1..65535) {
                 val (firstMethod, firstUrl) = candidateUrls.first()
                 add(Triple(secondaryProxy, firstMethod, firstUrl))
             }
@@ -168,7 +168,8 @@ object NetworkUtils {
                             readTimeout = timeoutMs
                             useCaches = false
                             instanceFollowRedirects = false
-                            setRequestProperty("Connection", "close")
+                            setRequestProperty("Connection", "keep-alive")
+                            setRequestProperty("Accept-Encoding", "identity")
                             setRequestProperty("User-Agent", "Phoenix/1.0")
                         }
                         conn.connect()

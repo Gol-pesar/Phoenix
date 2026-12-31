@@ -1,6 +1,7 @@
 package com.example.vpn
 
 import android.net.Network
+import android.os.Process
 import android.util.Base64
 import com.example.model.CloudflareProxyCountryGroup
 import com.example.model.LogLevel
@@ -86,10 +87,11 @@ class CloudflareWorkerBridge(
         private const val TCP_PROBE_PORT = 443
         private const val TCP_PROBE_TIMEOUT_MS = 1_200
         private const val RELAY_BUFFER_SIZE = 64 * 1024 // 64 KB (matches Rust CHUNK_SIZE)
-        private const val WS_POOL_SIZE = 4
-        private const val WS_POOL_MAX_AGE_MS = 28_000L
+        private const val WS_POOL_SIZE = 6
+        private const val WS_POOL_MAX_AGE_MS = 30_000L
         private const val WS_PING_INTERVAL_SEC = 20L
-        private const val MAX_PROXY_IPS = 12
+        private const val MAX_PROXY_IPS = 4 // Stick strictly to the 4 lowest-ping ProxyIPs
+        private const val IPTOS_LOWDELAY = 0x10
 
         private val secureRandom = SecureRandom()
 
@@ -793,7 +795,16 @@ class CloudflareWorkerBridge(
         httpServer = hServer
 
         val pool = Executors.newCachedThreadPool { r ->
-            Thread(r, "phoenix-cf-worker").apply { isDaemon = true }
+            Thread(
+                {
+                    runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY) }
+                    r.run()
+                },
+                "phoenix-cf-worker",
+            ).apply {
+                isDaemon = true
+                priority = Thread.NORM_PRIORITY + 1
+            }
         }
         workerPool = pool
 
@@ -857,7 +868,7 @@ class CloudflareWorkerBridge(
         while (running.get()) {
             try {
                 if (wsPool.size >= WS_POOL_SIZE) {
-                    Thread.sleep(150L)
+                    Thread.sleep(50L)
                     continue
                 }
                 val ws = openWorkerWebSocket()
@@ -1075,6 +1086,11 @@ class CloudflareWorkerBridge(
         val raw = Socket()
         raw.tcpNoDelay = true
         raw.keepAlive = true
+        runCatching {
+            raw.trafficClass = IPTOS_LOWDELAY
+            raw.sendBufferSize = 65_536
+            raw.receiveBufferSize = 131_072
+        }
         raw.soTimeout = timeoutMs
         raw.connect(InetSocketAddress("127.0.0.1", hop1SocksPort), timeoutMs)
 
