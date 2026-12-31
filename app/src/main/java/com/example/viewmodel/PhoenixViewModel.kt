@@ -514,9 +514,9 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                         ?.distinct()
                         .orEmpty()
 
-                    val initialScanThreads = maxOf(currentSettings.ipScanConcurrency, profile.probeThreads).coerceIn(40, 1000)
+                    val initialScanThreads = currentSettings.ipScanConcurrency.coerceAtLeast(profile.probeThreads).coerceIn(40, 240)
                     val bgScoutScanned = AtomicInteger(0)
-                    val bgScoutTotal = AtomicInteger(initialScanThreads)
+                    val bgScoutTotal = AtomicInteger(maxOf(profile.akamaiSampleCount, currentSettings.ipScanConcurrency).coerceIn(180, 420))
                     val bgScoutFound = AtomicInteger(0)
                     val bgScoutBestMs = java.util.concurrent.atomic.AtomicLong(0L)
                     val useCacheThisRound = round == 1 && !bypassAutoCache && cached != null && cachedIps.isNotEmpty()
@@ -524,8 +524,8 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
 
                     // Fire ALL 3 engines simultaneously at t=0ms:
                     // 1) 4-thread live Network Quality Assessor
-                    // 2) Pool A: Cached IP rapid re-ping (128–192 warm threads)
-                    // 3) Pool B: Fresh Akamai Anycast sweep (450–1000 warm threads)
+                    // 2) Pool A: Cached IP rapid re-ping (48-64 warm threads)
+                    // 3) Pool B: Micro-paced Akamai Anycast sweep (140-240 pipelined workers draining 220-420 IPs)
                     _connectionStage.value = if (useCacheThisRound) {
                         ConnectionStage.CheckingCacheIps(
                             ipCount = cachedIps.size,
@@ -658,7 +658,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                     val netReport = netAssessDeferred.await()
                     if (!isActive || userCancelledConnect) return@launch
 
-                    val effectiveScanThreads = maxOf(initialScanThreads, netReport.recommendedScanThreads).coerceIn(40, 1000)
+                    val effectiveScanThreads = maxOf(initialScanThreads, netReport.recommendedScanThreads).coerceIn(40, 240)
                     TunnelStateHolder.appendLog(
                         LogLevel.INFO,
                         "Auto Mode [NetCheck R$round]: ${netReport.summaryLine()}",
@@ -726,7 +726,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                                 )
                             }
 
-                            val cachedBaseTimeout = netReport.recommendedAttemptTimeoutMs.coerceIn(3_600L, 6_000L)
+                            val cachedBaseTimeout = netReport.recommendedAttemptTimeoutMs.coerceIn(5_000L, 8_000L)
                             val cachedPhases: List<Pair<String, Long>> = if (explicitUserRegion.isNotBlank() && !isDoubleHop) {
                                 listOf(explicitUserRegion to cachedBaseTimeout, "" to cachedBaseTimeout)
                             } else if (isDoubleHop) {
@@ -1686,13 +1686,14 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                 addAll(provider.priorityCidrs)
             }
         }
-        val scanConcurrency = settings.value.ipScanConcurrency.coerceIn(20, 1000)
-        val maxTargets = if (fullScan) maxOf(scanConcurrency * 2, 300) else scanConcurrency
+        val targetBatch = settings.value.ipScanConcurrency.coerceIn(20, 500)
+        val activeWorkers = targetBatch.coerceAtMost(240)
+        val maxTargets = if (fullScan) maxOf(targetBatch * 2, 360) else targetBatch
         val directNetwork = NetworkUtils.findDirectPhysicalNetwork(getApplication())
 
         TunnelStateHolder.appendLog(
             LogLevel.INFO,
-            "Starting ${provider.label} /24 Anycast IP scan (${cidrs.size} CIDRs, $maxTargets IPs @ $scanConcurrency concurrent, 1s timeout, SNI=${if (emptySni) "EMPTY" else sniDomain.ifBlank { provider.defaultSni }})",
+            "Starting ${provider.label} /24 Anycast IP scan (${cidrs.size} CIDRs, $maxTargets IPs @ $activeWorkers workers, 1.6s timeout, SNI=${if (emptySni) "EMPTY" else sniDomain.ifBlank { provider.defaultSni }})",
         )
 
         scanJob = viewModelScope.launch {
@@ -1705,8 +1706,8 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                         emptySni = emptySni,
                         meekFrontingHost = meekHost,
                         maxTargets = maxTargets,
-                        timeoutMs = 1_000,
-                        concurrency = scanConcurrency,
+                        timeoutMs = 1_600,
+                        concurrency = activeWorkers,
                         directNetwork = directNetwork,
                     ),
                 ).collect { progress ->

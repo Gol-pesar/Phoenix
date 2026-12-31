@@ -5,16 +5,17 @@ import com.example.model.FrontingCdnProvider
 import com.example.model.IpScanProgress
 import com.example.model.ScannedIpResult
 import kotlinx.coroutines.asCoroutineDispatcher
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.launch
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.SNIHostName
@@ -103,14 +104,18 @@ object FrontingIpScanner {
 
         val total = candidates.size
         val scanned = AtomicInteger(0)
+        val nextIndex = AtomicInteger(0)
         val foundLock = Any()
         val foundList = mutableListOf<ScannedIpResult>()
         val lastEmitMs = java.util.concurrent.atomic.AtomicLong(0L)
-        val workerCount = config.concurrency.coerceIn(1, 2048).coerceAtMost(total)
+        // Cap simultaneous open sockets at 240 to avoid Android FD exhaustion and mobile CGNAT SYN-flood drops,
+        // while draining all `total` targets cleanly through the bounded worker pool.
+        val workerCount = config.concurrency.coerceIn(1, 240).coerceAtMost(total)
+        val activeSockets = ConcurrentHashMap.newKeySet<Socket>()
         val executor = Executors.newFixedThreadPool(workerCount) { runnable ->
             Thread(runnable, "phoenix-ip-scan").apply {
                 isDaemon = true
-                priority = Thread.MIN_PRIORITY + 1
+                priority = Thread.NORM_PRIORITY
             }
         }
         val scanDispatcher = executor.asCoroutineDispatcher()
@@ -129,45 +134,57 @@ object FrontingIpScanner {
 
         try {
             coroutineScope {
-                candidates.map { (ip, cidr) ->
-                    async(scanDispatcher) {
-                        coroutineContext.ensureActive()
-                        val probed = probeFrontingIp(
-                            ip = ip,
-                            cidr = cidr,
-                            config = config,
-                            sslFactory = sslFactory,
-                        )
-                        val done = scanned.incrementAndGet()
-                        val now = System.currentTimeMillis()
-                        val shouldEmit = probed != null || done == total || (now - lastEmitMs.get()) >= 80L
-                        val snapshot = synchronized(foundLock) {
-                            if (probed != null) {
-                                foundList.add(probed)
-                                foundList.sortWith(
-                                    compareByDescending<ScannedIpResult> { it.isClusterMatch }
-                                        .thenBy { it.latencyMs },
+                val workers = (0 until workerCount).map { workerIdx ->
+                    launch(scanDispatcher) {
+                        // Micro-pace initial wave ramp-up (~8 SYNs/ms) so mobile modems & CGNAT don't drop bursts
+                        val rampDelayMs = (workerIdx / 8).toLong()
+                        if (rampDelayMs > 0L) delay(rampDelayMs)
+                        while (true) {
+                            coroutineContext.ensureActive()
+                            val idx = nextIndex.getAndIncrement()
+                            if (idx >= total) break
+                            val (ip, cidr) = candidates[idx]
+                            val probed = probeFrontingIp(
+                                ip = ip,
+                                cidr = cidr,
+                                config = config,
+                                sslFactory = sslFactory,
+                                activeSockets = activeSockets,
+                            )
+                            val done = scanned.incrementAndGet()
+                            val now = System.currentTimeMillis()
+                            val shouldEmit = probed != null || done == total || (now - lastEmitMs.get()) >= 80L
+                            val snapshot = synchronized(foundLock) {
+                                if (probed != null) {
+                                    foundList.add(probed)
+                                    foundList.sortWith(
+                                        compareByDescending<ScannedIpResult> { it.isClusterMatch }
+                                            .thenBy { it.latencyMs },
+                                    )
+                                }
+                                if (shouldEmit) foundList.toList() else null
+                            }
+                            if (snapshot != null) {
+                                lastEmitMs.set(now)
+                                send(
+                                    IpScanProgress(
+                                        isScanning = done < total,
+                                        scannedCount = done,
+                                        totalCount = total,
+                                        cleanCount = snapshot.size,
+                                        currentIp = ip,
+                                        results = snapshot,
+                                    ),
                                 )
                             }
-                            if (shouldEmit) foundList.toList() else null
-                        }
-                        if (snapshot != null) {
-                            lastEmitMs.set(now)
-                            send(
-                                IpScanProgress(
-                                    isScanning = done < total,
-                                    scannedCount = done,
-                                    totalCount = total,
-                                    cleanCount = snapshot.size,
-                                    currentIp = ip,
-                                    results = snapshot,
-                                ),
-                            )
                         }
                     }
-                }.awaitAll()
+                }
+                workers.forEach { it.join() }
             }
         } finally {
+            activeSockets.forEach { sock -> runCatching { sock.close() } }
+            activeSockets.clear()
             runCatching { scanDispatcher.close() }
             runCatching { executor.shutdownNow() }
         }
@@ -190,21 +207,23 @@ object FrontingIpScanner {
         cidr: String,
         config: FrontingScanConfig,
         sslFactory: SSLSocketFactory,
+        activeSockets: MutableSet<Socket>? = null,
     ): ScannedIpResult? {
-        val totalBudgetMs = config.timeoutMs.coerceAtLeast(300)
+        val totalBudgetMs = config.timeoutMs.coerceAtLeast(400)
         val startMs = System.currentTimeMillis()
         val deadlineMs = startMs + totalBudgetMs
         var tcpSocket: Socket? = null
         var sslSocket: SSLSocket? = null
         return try {
             tcpSocket = Socket()
+            activeSockets?.add(tcpSocket)
             config.directNetwork?.let { net -> runCatching { net.bindSocket(tcpSocket) } }
             tcpSocket.tcpNoDelay = true
-            val connectBudget = (deadlineMs - System.currentTimeMillis()).toInt().coerceAtLeast(200)
+            val connectBudget = (deadlineMs - System.currentTimeMillis()).toInt().coerceAtLeast(250)
             tcpSocket.connect(InetSocketAddress(ip, 443), connectBudget)
 
             val tlsBudget = (deadlineMs - System.currentTimeMillis()).toInt()
-            if (tlsBudget < 80) return null
+            if (tlsBudget < 100) return null
             tcpSocket.soTimeout = tlsBudget
 
             val sniHost = if (config.emptySni) "" else config.sniDomain.trim().ifBlank { config.provider.defaultSni }
@@ -290,6 +309,7 @@ object FrontingIpScanner {
         } catch (_: Exception) {
             null
         } finally {
+            tcpSocket?.let { activeSockets?.remove(it) }
             runCatching { sslSocket?.close() }
             runCatching { tcpSocket?.close() }
         }

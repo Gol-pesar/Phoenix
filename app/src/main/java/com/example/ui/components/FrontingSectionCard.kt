@@ -120,7 +120,7 @@ fun FrontingSectionCard(
     var cleanIp by remember(settings.frontingCleanIp) { mutableStateOf(settings.frontingCleanIp) }
     var customCidr by remember(settings.frontingCustomCidr) { mutableStateOf(settings.frontingCustomCidr) }
     var ipScanConcurrency by remember(settings.ipScanConcurrency) {
-        mutableIntStateOf(settings.ipScanConcurrency.coerceIn(20, 1000))
+        mutableIntStateOf(settings.ipScanConcurrency.coerceIn(20, 500))
     }
 
     fun persist(
@@ -626,7 +626,7 @@ fun FrontingSectionCard(
                                             color = cs.tertiaryContainer,
                                         ) {
                                             Text(
-                                                text = "1s",
+                                                text = "1.6s",
                                                 fontFamily = MonoFontFamily,
                                                 fontWeight = FontWeight.Bold,
                                                 fontSize = 11.sp,
@@ -639,13 +639,13 @@ fun FrontingSectionCard(
                                     Slider(
                                         value = ipScanConcurrency.toFloat(),
                                         onValueChange = { raw ->
-                                            val snapped = ((raw / 20f).roundToInt() * 20).coerceIn(20, 1000)
+                                            val snapped = ((raw / 20f).roundToInt() * 20).coerceIn(20, 500)
                                             ipScanConcurrency = snapped
                                         },
                                         onValueChangeFinished = {
                                             onSaveIpScanConcurrency(ipScanConcurrency)
                                         },
-                                        valueRange = 20f..1000f,
+                                        valueRange = 20f..500f,
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .testTag("ip_scan_concurrency_slider"),
@@ -655,7 +655,7 @@ fun FrontingSectionCard(
                                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                                         verticalArrangement = Arrangement.spacedBy(4.dp),
                                     ) {
-                                        listOf(100, 200, 350, 500, 750, 1000).forEach { preset ->
+                                        listOf(80, 140, 200, 300, 400, 500).forEach { preset ->
                                             FilterChip(
                                                 selected = ipScanConcurrency == preset,
                                                 onClick = {

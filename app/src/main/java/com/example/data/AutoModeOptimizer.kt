@@ -132,13 +132,13 @@ data class DeviceCapabilityProfile(
  */
 object AutoModeOptimizer {
 
-    private const val FALLBACK_PER_CDN_CANDIDATES = 72
-    private const val PROBE_TIMEOUT_MS = 950
-    private const val AKAMAI_SWEEP_BUDGET_MS = 1_000L
-    private const val AKAMAI_EARLY_EXIT_MIN_MS = 180L
-    private const val AKAMAI_SNI_FALLBACK_AT_MS = 320L
-    private const val FALLBACK_SWEEP_BUDGET_MS = 950L
-    private const val CACHE_VERIFY_TIMEOUT_MS = 900
+    private const val FALLBACK_PER_CDN_CANDIDATES = 48
+    private const val PROBE_TIMEOUT_MS = 1_500
+    private const val AKAMAI_SWEEP_BUDGET_MS = 2_800L
+    private const val AKAMAI_EARLY_EXIT_MIN_MS = 450L
+    private const val AKAMAI_SNI_FALLBACK_AT_MS = 1_100L
+    private const val FALLBACK_SWEEP_BUDGET_MS = 2_200L
+    private const val CACHE_VERIFY_TIMEOUT_MS = 1_400
     private const val PRESCAN_FRESH_TTL_MS = 90_000L
     const val MAX_LATENCY_MULTIPLIER = 3.0f
 
@@ -183,8 +183,8 @@ object AutoModeOptimizer {
             cacheVerifyDispatcherRef?.let { return it }
             val seq = AtomicInteger(0)
             val exec = ThreadPoolExecutor(
-                128,
-                192,
+                48,
+                64,
                 45L,
                 TimeUnit.SECONDS,
                 java.util.concurrent.LinkedBlockingQueue(),
@@ -203,16 +203,16 @@ object AutoModeOptimizer {
     }
 
     private fun getFreshScoutDispatcher(threads: Int): CoroutineDispatcher {
+        val targetSize = threads.coerceIn(40, 260)
         val existing = freshScoutDispatcherRef
-        if (existing != null && freshScoutThreadCount >= threads) return existing
+        if (existing != null && freshScoutThreadCount >= targetSize) return existing
         synchronized(poolLock) {
             val current = freshScoutDispatcherRef
-            if (current != null && freshScoutThreadCount >= threads) return current
+            if (current != null && freshScoutThreadCount >= targetSize) return current
             val seq = AtomicInteger(0)
-            val size = threads.coerceIn(40, 1000)
             val exec = ThreadPoolExecutor(
-                size,
-                size,
+                targetSize,
+                targetSize,
                 60L,
                 TimeUnit.SECONDS,
                 java.util.concurrent.LinkedBlockingQueue(),
@@ -226,7 +226,7 @@ object AutoModeOptimizer {
             }
             val disp = exec.asCoroutineDispatcher()
             freshScoutDispatcherRef = disp
-            freshScoutThreadCount = size
+            freshScoutThreadCount = targetSize
             return disp
         }
     }
@@ -234,9 +234,9 @@ object AutoModeOptimizer {
     /**
      * Pre-warms scanner thread pools at app startup so tapping Connect has 0 ms thread startup delay.
      */
-    fun prewarmPools(context: Context, requestedThreads: Int = 350) {
+    fun prewarmPools(context: Context, requestedThreads: Int = 200) {
         val profile = detectDeviceProfile(context)
-        val effective = requestedThreads.coerceIn(40, 1000).coerceAtMost(profile.probeThreads.coerceAtLeast(350))
+        val effective = requestedThreads.coerceIn(40, 260).coerceAtMost(profile.probeThreads.coerceAtLeast(180))
         getCacheVerifyDispatcher()
         getFreshScoutDispatcher(effective)
     }
@@ -281,7 +281,7 @@ object AutoModeOptimizer {
         val edgeAttempts = AtomicInteger(0)
         val dpiInterferenceRef = AtomicBoolean(false)
 
-        withTimeoutOrNull(550L) {
+        withTimeoutOrNull(950L) {
             coroutineScope {
                 // Thread 1: Inspect Android network transport, bandwidth & offline status
                 launch(dispatcher) {
@@ -404,14 +404,14 @@ object AutoModeOptimizer {
             else -> NetworkQualityGrade.POOR
         }
 
-        val userScanThreads = baseSettings.ipScanConcurrency.coerceIn(40, 1000)
+        val userScanThreads = baseSettings.ipScanConcurrency.coerceIn(40, 260)
         val recommendedScanThreads = when (grade) {
-            NetworkQualityGrade.EXCELLENT -> maxOf(userScanThreads, 450).coerceAtMost(profile.probeThreads.coerceAtLeast(userScanThreads))
-            NetworkQualityGrade.GOOD -> maxOf(userScanThreads, 400).coerceAtMost(profile.probeThreads.coerceAtLeast(userScanThreads))
-            NetworkQualityGrade.MODERATE -> maxOf(userScanThreads, 320).coerceAtMost(profile.probeThreads.coerceAtLeast(userScanThreads))
-            NetworkQualityGrade.POOR -> maxOf(userScanThreads, 260).coerceAtMost(profile.probeThreads.coerceAtLeast(userScanThreads))
-            NetworkQualityGrade.OFFLINE -> userScanThreads.coerceAtMost(200)
-        }.coerceIn(40, 1000)
+            NetworkQualityGrade.EXCELLENT -> maxOf(userScanThreads, 220).coerceAtMost(profile.probeThreads)
+            NetworkQualityGrade.GOOD -> maxOf(userScanThreads, 200).coerceAtMost(profile.probeThreads)
+            NetworkQualityGrade.MODERATE -> maxOf(userScanThreads, 160).coerceAtMost(profile.probeThreads)
+            NetworkQualityGrade.POOR -> userScanThreads.coerceIn(100, 160)
+            NetworkQualityGrade.OFFLINE -> userScanThreads.coerceAtMost(120)
+        }.coerceIn(40, 260)
 
         val recommendedTunnels = when (grade) {
             NetworkQualityGrade.EXCELLENT -> profile.maxParallelTunnels.coerceAtMost(4)
@@ -422,15 +422,15 @@ object AutoModeOptimizer {
 
         val recommendedProbeTimeoutMs = when (grade) {
             NetworkQualityGrade.EXCELLENT, NetworkQualityGrade.GOOD -> PROBE_TIMEOUT_MS
-            NetworkQualityGrade.MODERATE -> 1_000
-            NetworkQualityGrade.POOR, NetworkQualityGrade.OFFLINE -> 1_150
+            NetworkQualityGrade.MODERATE -> 1_650
+            NetworkQualityGrade.POOR, NetworkQualityGrade.OFFLINE -> 1_900
         }
 
         val recommendedAttemptTimeoutMs = when (grade) {
-            NetworkQualityGrade.EXCELLENT -> 3_600L
-            NetworkQualityGrade.GOOD -> 4_200L
-            NetworkQualityGrade.MODERATE -> 5_000L
-            NetworkQualityGrade.POOR, NetworkQualityGrade.OFFLINE -> 6_000L
+            NetworkQualityGrade.EXCELLENT -> 5_500L
+            NetworkQualityGrade.GOOD -> 6_500L
+            NetworkQualityGrade.MODERATE -> 7_500L
+            NetworkQualityGrade.POOR, NetworkQualityGrade.OFFLINE -> 8_500L
         }
 
         val (recDpiMode, recFragSize, recJitterMs) = when {
@@ -480,8 +480,9 @@ object AutoModeOptimizer {
                     ?.toIntOrNull()
             }
         }.getOrNull() ?: 4_096
-        // Reserve generous FDs for ART, Binder, Compose, Tun2Socks, and Psiphon Go tunnels
-        return (softLimit - 384).coerceIn(350, 1000)
+        // Reserve generous FDs for ART, Binder, Compose, Tun2Socks, and Psiphon Go tunnels,
+        // and stay strictly within mobile CGNAT SYN-rate limits (max 240 active concurrent sockets).
+        return (softLimit - 400).coerceIn(120, 240)
     }
 
     fun detectDeviceProfile(context: Context): DeviceCapabilityProfile {
@@ -494,40 +495,40 @@ object AutoModeOptimizer {
         }.getOrDefault(4_096L).coerceAtLeast(1_024L)
         val fdCeiling = detectSafeSocketConcurrencyCeiling()
 
-        // High-concurrency parallel burst scanner (450-750 threads) for near-instant clean IP discovery,
-        // while keeping steady-state parallel tunnels at 3-4 to avoid uplink bufferbloat.
+        // Bounded high-throughput worker pool (140-240 active sockets) draining 240-360 candidate IPs:
+        // avoids Android FD exhaustion & Iranian mobile CGNAT SYN-flood drops while discovering clean IPs fast!
         return when {
             cpuCores >= 8 && totalRamMb >= 5_500L -> {
-                val threads = 750.coerceAtMost(fdCeiling)
+                val threads = 240.coerceAtMost(fdCeiling)
                 DeviceCapabilityProfile(
                     cpuCores = cpuCores,
                     totalRamMb = totalRamMb,
                     probeThreads = threads,
-                    akamaiSampleCount = threads,
-                    maxParallelTunnels = 4,
-                    maxCleanIpsInPool = 16,
-                )
-            }
-            cpuCores >= 6 || totalRamMb >= 3_500L -> {
-                val threads = 600.coerceAtMost(fdCeiling)
-                DeviceCapabilityProfile(
-                    cpuCores = cpuCores,
-                    totalRamMb = totalRamMb,
-                    probeThreads = threads,
-                    akamaiSampleCount = threads,
+                    akamaiSampleCount = 360,
                     maxParallelTunnels = 4,
                     maxCleanIpsInPool = 14,
                 )
             }
-            else -> {
-                val threads = 450.coerceAtMost(fdCeiling)
+            cpuCores >= 6 || totalRamMb >= 3_500L -> {
+                val threads = 200.coerceAtMost(fdCeiling)
                 DeviceCapabilityProfile(
                     cpuCores = cpuCores,
                     totalRamMb = totalRamMb,
                     probeThreads = threads,
-                    akamaiSampleCount = threads,
-                    maxParallelTunnels = 3,
+                    akamaiSampleCount = 300,
+                    maxParallelTunnels = 4,
                     maxCleanIpsInPool = 12,
+                )
+            }
+            else -> {
+                val threads = 140.coerceAtMost(fdCeiling)
+                DeviceCapabilityProfile(
+                    cpuCores = cpuCores,
+                    totalRamMb = totalRamMb,
+                    probeThreads = threads,
+                    akamaiSampleCount = 220,
+                    maxParallelTunnels = 3,
+                    maxCleanIpsInPool = 10,
                 )
             }
         }
@@ -567,37 +568,45 @@ object AutoModeOptimizer {
         val startMs = System.currentTimeMillis()
         val fastTarget = distinctIps.size.coerceAtMost(6)
 
-        withTimeoutOrNull(CACHE_VERIFY_TIMEOUT_MS.toLong() + 80L) {
-            coroutineScope {
-                val jobs = distinctIps.map { ip ->
-                    launch(dispatcher) {
-                        coroutineContext.ensureActive()
-                        val hit = FrontingIpScanner.probeFrontingIp(
-                            ip = ip,
-                            cidr = "cached",
-                            config = config,
-                            sslFactory = sslFactory,
-                        )
-                        if (hit != null) {
-                            liveHits.add(hit)
-                        }
-                        completed.incrementAndGet()
-                    }
-                }
-                val watcher = launch {
-                    while (completed.get() < distinctIps.size) {
-                        delay(20L)
-                        val found = liveHits.size
-                        val elapsed = System.currentTimeMillis() - startMs
-                        if (found >= fastTarget || (elapsed >= 180L && found >= 2)) {
-                            jobs.forEach { it.cancel() }
-                            break
+        val activeSockets = ConcurrentHashMap.newKeySet<Socket>()
+        try {
+            withTimeoutOrNull(CACHE_VERIFY_TIMEOUT_MS.toLong() + 120L) {
+                coroutineScope {
+                    val jobs = distinctIps.map { ip ->
+                        launch(dispatcher) {
+                            coroutineContext.ensureActive()
+                            val hit = FrontingIpScanner.probeFrontingIp(
+                                ip = ip,
+                                cidr = "cached",
+                                config = config,
+                                sslFactory = sslFactory,
+                                activeSockets = activeSockets,
+                            )
+                            if (hit != null) {
+                                liveHits.add(hit)
+                            }
+                            completed.incrementAndGet()
                         }
                     }
+                    val watcher = launch {
+                        while (completed.get() < distinctIps.size) {
+                            delay(25L)
+                            val found = liveHits.size
+                            val elapsed = System.currentTimeMillis() - startMs
+                            if (found >= fastTarget || (elapsed >= 350L && found >= 3)) {
+                                jobs.forEach { it.cancel() }
+                                activeSockets.forEach { sock -> runCatching { sock.close() } }
+                                break
+                            }
+                        }
+                    }
+                    jobs.forEach { it.join() }
+                    watcher.cancel()
                 }
-                jobs.forEach { it.join() }
-                watcher.cancel()
             }
+        } finally {
+            activeSockets.forEach { sock -> runCatching { sock.close() } }
+            activeSockets.clear()
         }
 
         return liveHits
@@ -620,19 +629,20 @@ object AutoModeOptimizer {
         onScanProgress: ((scanned: Int, total: Int, cleanFound: Int, threads: Int, bestLatencyMs: Long, liveHits: List<ScannedIpResult>) -> Unit)? = null,
     ): AutoDiscoveryResult {
         val profile = detectDeviceProfile(context)
-        val effectiveThreads = (networkReport?.recommendedScanThreads ?: maxOf(baseSettings.ipScanConcurrency, profile.probeThreads)).coerceIn(40, 1000)
-        val effectiveProbeTimeoutMs = (networkReport?.recommendedProbeTimeoutMs ?: PROBE_TIMEOUT_MS).coerceIn(750, 1_350)
-        val effectiveSweepBudgetMs = (effectiveProbeTimeoutMs.toLong() + 120L).coerceAtLeast(AKAMAI_SWEEP_BUDGET_MS)
+        val effectiveThreads = (networkReport?.recommendedScanThreads ?: baseSettings.ipScanConcurrency.coerceAtLeast(profile.probeThreads)).coerceIn(40, 240)
+        val targetSampleCount = maxOf(profile.akamaiSampleCount, baseSettings.ipScanConcurrency).coerceIn(180, 420)
+        val effectiveProbeTimeoutMs = (networkReport?.recommendedProbeTimeoutMs ?: PROBE_TIMEOUT_MS).coerceIn(1_200, 2_000)
+        val effectiveSweepBudgetMs = (effectiveProbeTimeoutMs.toLong() + 1_300L).coerceAtLeast(AKAMAI_SWEEP_BUDGET_MS)
         val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
         val directNetwork = NetworkUtils.findDirectPhysicalNetwork(context)
         val probeDispatcher = getFreshScoutDispatcher(effectiveThreads)
 
-        // Phase 1 (Exclusive Top Priority): Single-wave burst across user's 266 Akamai ranges
+        // Phase 1 (Exclusive Top Priority): Micro-paced bounded worker pool across Akamai /24 ranges
         val akamaiCidrsShuffled = (AkamaiIpRanges.PRIORITY_CIDRS.shuffled() + AkamaiIpRanges.ALL_CIDRS.shuffled())
             .distinct()
         val akamaiSamples = FrontingIpScanner.sampleIpsPer24(
             cidrs = akamaiCidrsShuffled,
-            maxTargets = effectiveThreads,
+            maxTargets = targetSampleCount,
         )
         val totalTargets = akamaiSamples.size
         val primaryAkamaiConfig = FrontingScanConfig(
@@ -653,74 +663,99 @@ object AutoModeOptimizer {
 
         val liveAkamaiHits = ConcurrentLinkedQueue<ScannedIpResult>()
         val completedAkamaiProbes = AtomicInteger(0)
+        val nextSampleIndex = AtomicInteger(0)
         val bestLatencyAtomic = AtomicLong(Long.MAX_VALUE)
         val altBurstTriggered = AtomicBoolean(false)
+        val sweepActiveSockets = ConcurrentHashMap.newKeySet<Socket>()
         val sweepStartMs = System.currentTimeMillis()
-        val earlyExitTarget = 8.coerceAtMost(totalTargets.coerceAtLeast(1))
+        val earlyExitTarget = 10.coerceAtMost(totalTargets.coerceAtLeast(1))
+        val workerCount = effectiveThreads.coerceAtMost(totalTargets.coerceAtLeast(1))
 
-        onScanProgress?.invoke(0, totalTargets, 0, effectiveThreads, 0L, emptyList())
+        onScanProgress?.invoke(0, totalTargets, 0, workerCount, 0L, emptyList())
 
-        withTimeoutOrNull(effectiveSweepBudgetMs) {
-            coroutineScope {
-                val workerJobs = akamaiSamples.map { (ip, cidr) ->
-                    launch(probeDispatcher) {
-                        coroutineContext.ensureActive()
-                        val hit = FrontingIpScanner.probeFrontingIp(
-                            ip = ip,
-                            cidr = cidr,
-                            config = primaryAkamaiConfig,
-                            sslFactory = sslFactory,
-                        )
-                        if (hit != null) {
-                            liveAkamaiHits.add(hit)
-                            updateMinAtomic(bestLatencyAtomic, hit.latencyMs)
+        try {
+            withTimeoutOrNull(effectiveSweepBudgetMs) {
+                coroutineScope {
+                    val workerJobs = (0 until workerCount).map { workerIdx ->
+                        launch(probeDispatcher) {
+                            // Micro-pace initial burst (~8 SYNs/ms) so mobile CGNAT never triggers SYN-flood drop
+                            val rampDelayMs = (workerIdx / 8).toLong()
+                            if (rampDelayMs > 0L) delay(rampDelayMs)
+                            while (true) {
+                                coroutineContext.ensureActive()
+                                val idx = nextSampleIndex.getAndIncrement()
+                                if (idx >= totalTargets) break
+                                val (ip, cidr) = akamaiSamples[idx]
+                                val useAltSni = altBurstTriggered.get() && (idx % 2 == 1)
+                                val hit = FrontingIpScanner.probeFrontingIp(
+                                    ip = ip,
+                                    cidr = cidr,
+                                    config = if (useAltSni) altSniAkamaiConfig else primaryAkamaiConfig,
+                                    sslFactory = sslFactory,
+                                    activeSockets = sweepActiveSockets,
+                                )
+                                if (hit != null) {
+                                    liveAkamaiHits.add(hit)
+                                    updateMinAtomic(bestLatencyAtomic, hit.latencyMs)
+                                }
+                                completedAkamaiProbes.incrementAndGet()
+                            }
                         }
-                        completedAkamaiProbes.incrementAndGet()
                     }
-                }
 
-                // Ultra-fast watcher: 20ms cadence, early-exit at 180ms+, immediate alt-SNI burst at 320ms
-                val watcher = launch {
-                    while (completedAkamaiProbes.get() < totalTargets) {
-                        delay(20L)
-                        val done = completedAkamaiProbes.get()
-                        val found = liveAkamaiHits.size
-                        val best = bestLatencyAtomic.get().let { if (it == Long.MAX_VALUE) 0L else it }
-                        val snapshot = if (found > 0) {
-                            liveAkamaiHits.distinctBy { it.ip }.sortedBy { it.latencyMs }
-                        } else {
-                            emptyList()
-                        }
-                        onScanProgress?.invoke(done, totalTargets, found, effectiveThreads, best, snapshot)
+                    // Responsive watcher: 25ms cadence, early-exit once 10+ clean IPs arrive (or 4+ after 1.3s)
+                    val watcher = launch {
+                        while (completedAkamaiProbes.get() < totalTargets) {
+                            delay(25L)
+                            val done = completedAkamaiProbes.get()
+                            val found = liveAkamaiHits.size
+                            val best = bestLatencyAtomic.get().let { if (it == Long.MAX_VALUE) 0L else it }
+                            val snapshot = if (found > 0) {
+                                liveAkamaiHits.distinctBy { it.ip }.sortedBy { it.latencyMs }
+                            } else {
+                                emptyList()
+                            }
+                            onScanProgress?.invoke(done, totalTargets, found, workerCount, best, snapshot)
 
-                        val elapsed = System.currentTimeMillis() - sweepStartMs
-                        if (elapsed >= AKAMAI_EARLY_EXIT_MIN_MS && found >= earlyExitTarget) {
-                            workerJobs.forEach { it.cancel() }
-                            break
-                        }
+                            val elapsed = System.currentTimeMillis() - sweepStartMs
+                            if ((elapsed >= AKAMAI_EARLY_EXIT_MIN_MS && found >= earlyExitTarget) ||
+                                (elapsed >= 1_300L && found >= 4)
+                            ) {
+                                workerJobs.forEach { it.cancel() }
+                                sweepActiveSockets.forEach { sock -> runCatching { sock.close() } }
+                                break
+                            }
 
-                        if (elapsed >= AKAMAI_SNI_FALLBACK_AT_MS && found == 0 && altBurstTriggered.compareAndSet(false, true)) {
-                            akamaiSamples.take(effectiveThreads.coerceAtMost(160)).forEach { (ip, cidr) ->
-                                launch(probeDispatcher) {
-                                    coroutineContext.ensureActive()
-                                    val altHit = FrontingIpScanner.probeFrontingIp(
-                                        ip = ip,
-                                        cidr = cidr,
-                                        config = altSniAkamaiConfig,
-                                        sslFactory = sslFactory,
-                                    )
-                                    if (altHit != null) {
-                                        liveAkamaiHits.add(altHit)
-                                        updateMinAtomic(bestLatencyAtomic, altHit.latencyMs)
+                            if (elapsed >= AKAMAI_SNI_FALLBACK_AT_MS && found == 0 && altBurstTriggered.compareAndSet(false, true)) {
+                                // Redirect remaining queue & add 60 alt-SNI probes cleanly within the same worker ceiling
+                                akamaiSamples.take(60).forEachIndexed { altIdx, (ip, cidr) ->
+                                    launch(probeDispatcher) {
+                                        val d = (altIdx / 6).toLong()
+                                        if (d > 0L) delay(d)
+                                        coroutineContext.ensureActive()
+                                        val altHit = FrontingIpScanner.probeFrontingIp(
+                                            ip = ip,
+                                            cidr = cidr,
+                                            config = altSniAkamaiConfig,
+                                            sslFactory = sslFactory,
+                                            activeSockets = sweepActiveSockets,
+                                        )
+                                        if (altHit != null) {
+                                            liveAkamaiHits.add(altHit)
+                                            updateMinAtomic(bestLatencyAtomic, altHit.latencyMs)
+                                        }
                                     }
                                 }
                             }
                         }
                     }
+                    workerJobs.forEach { it.join() }
+                    watcher.cancel()
                 }
-                workerJobs.forEach { it.join() }
-                watcher.cancel()
             }
+        } finally {
+            sweepActiveSockets.forEach { sock -> runCatching { sock.close() } }
+            sweepActiveSockets.clear()
         }
 
         val akamaiHitsRaw = liveAkamaiHits
@@ -788,45 +823,66 @@ object AutoModeOptimizer {
             groupHitQueues[idx] = ConcurrentLinkedQueue()
         }
 
-        withTimeoutOrNull(FALLBACK_SWEEP_BUDGET_MS) {
-            coroutineScope {
-                launch(probeDispatcher) {
-                    directResultRef.set(probeDirectNetworkHealth(sslFactory))
-                }
+        val fallbackSockets = ConcurrentHashMap.newKeySet<Socket>()
+        try {
+            withTimeoutOrNull(FALLBACK_SWEEP_BUDGET_MS) {
+                coroutineScope {
+                    launch(probeDispatcher) {
+                        directResultRef.set(probeDirectNetworkHealth(sslFactory))
+                    }
 
-                fallbackMatrix.forEachIndexed { idx, (provider, sni, emptySni) ->
-                    val samples = FrontingIpScanner.sampleIpsPer24(
-                        cidrs = provider.priorityCidrs,
-                        maxTargets = FALLBACK_PER_CDN_CANDIDATES,
-                    )
-                    val scanConfig = FrontingScanConfig(
-                        provider = provider,
-                        cidrs = provider.priorityCidrs,
-                        sniDomain = sni,
-                        emptySni = emptySni,
-                        meekFrontingHost = "",
-                        maxTargets = FALLBACK_PER_CDN_CANDIDATES,
-                        timeoutMs = PROBE_TIMEOUT_MS,
-                        concurrency = effectiveThreads,
-                        directNetwork = directNetwork,
-                    )
-                    val queue = groupHitQueues.getValue(idx)
-                    samples.forEach { (ip, cidr) ->
-                        launch(probeDispatcher) {
-                            coroutineContext.ensureActive()
-                            val hit = FrontingIpScanner.probeFrontingIp(
-                                ip = ip,
-                                cidr = cidr,
-                                config = scanConfig,
-                                sslFactory = sslFactory,
-                            )
-                            if (hit != null) {
-                                queue.add(hit)
-                            }
+                    val allFallbackTasks = mutableListOf<Triple<Int, Pair<String, String>, FrontingScanConfig>>()
+                    fallbackMatrix.forEachIndexed { idx, (provider, sni, emptySni) ->
+                        val samples = FrontingIpScanner.sampleIpsPer24(
+                            cidrs = provider.priorityCidrs,
+                            maxTargets = FALLBACK_PER_CDN_CANDIDATES,
+                        )
+                        val scanConfig = FrontingScanConfig(
+                            provider = provider,
+                            cidrs = provider.priorityCidrs,
+                            sniDomain = sni,
+                            emptySni = emptySni,
+                            meekFrontingHost = "",
+                            maxTargets = FALLBACK_PER_CDN_CANDIDATES,
+                            timeoutMs = effectiveProbeTimeoutMs,
+                            concurrency = effectiveThreads,
+                            directNetwork = directNetwork,
+                        )
+                        samples.forEach { pair ->
+                            allFallbackTasks.add(Triple(idx, pair, scanConfig))
                         }
                     }
+                    allFallbackTasks.shuffle()
+                    val fbNext = AtomicInteger(0)
+                    val fbWorkers = effectiveThreads.coerceAtMost(allFallbackTasks.size.coerceAtLeast(1))
+                    (0 until fbWorkers).map { wIdx ->
+                        launch(probeDispatcher) {
+                            val ramp = (wIdx / 8).toLong()
+                            if (ramp > 0L) delay(ramp)
+                            while (true) {
+                                coroutineContext.ensureActive()
+                                val pos = fbNext.getAndIncrement()
+                                if (pos >= allFallbackTasks.size) break
+                                val (idx, pair, cfg) = allFallbackTasks[pos]
+                                val (ip, cidr) = pair
+                                val hit = FrontingIpScanner.probeFrontingIp(
+                                    ip = ip,
+                                    cidr = cidr,
+                                    config = cfg,
+                                    sslFactory = sslFactory,
+                                    activeSockets = fallbackSockets,
+                                )
+                                if (hit != null) {
+                                    groupHitQueues.getValue(idx).add(hit)
+                                }
+                            }
+                        }
+                    }.forEach { it.join() }
                 }
             }
+        } finally {
+            fallbackSockets.forEach { sock -> runCatching { sock.close() } }
+            fallbackSockets.clear()
         }
 
         val cdnGroups = fallbackMatrix.mapIndexedNotNull { idx, (provider, sni, emptySni) ->
@@ -897,37 +953,44 @@ object AutoModeOptimizer {
         config: FrontingScanConfig,
         sslFactory: SSLSocketFactory,
     ): List<ScannedIpResult> {
-        val topSlice = candidates.take(20)
-        val remainder = candidates.drop(20)
+        val topSlice = candidates.take(16)
+        val remainder = candidates.drop(16)
         val dispatcher = getCacheVerifyDispatcher()
-        val confirmConfig = config.copy(timeoutMs = 500)
+        val confirmConfig = config.copy(timeoutMs = 1_200)
         val confirmed = ConcurrentLinkedQueue<Pair<ScannedIpResult, Long>>()
+        val confirmSockets = ConcurrentHashMap.newKeySet<Socket>()
 
-        withTimeoutOrNull(520L) {
-            coroutineScope {
-                topSlice.map { firstHit ->
-                    launch(dispatcher) {
-                        coroutineContext.ensureActive()
-                        val secondHit = FrontingIpScanner.probeFrontingIp(
-                            ip = firstHit.ip,
-                            cidr = firstHit.cidr,
-                            config = confirmConfig,
-                            sslFactory = sslFactory,
-                        )
-                        if (secondHit != null) {
-                            val avgMs = (firstHit.latencyMs + secondHit.latencyMs) / 2L
-                            val jitterMs = kotlin.math.abs(firstHit.latencyMs - secondHit.latencyMs)
-                            val stableScore = avgMs + (jitterMs / 2L)
-                            confirmed.add(
-                                firstHit.copy(
-                                    latencyMs = avgMs.coerceAtLeast(1L),
-                                    isClusterMatch = firstHit.isClusterMatch || secondHit.isClusterMatch,
-                                ) to stableScore,
+        try {
+            withTimeoutOrNull(1_350L) {
+                coroutineScope {
+                    topSlice.map { firstHit ->
+                        launch(dispatcher) {
+                            coroutineContext.ensureActive()
+                            val secondHit = FrontingIpScanner.probeFrontingIp(
+                                ip = firstHit.ip,
+                                cidr = firstHit.cidr,
+                                config = confirmConfig,
+                                sslFactory = sslFactory,
+                                activeSockets = confirmSockets,
                             )
+                            if (secondHit != null) {
+                                val avgMs = (firstHit.latencyMs + secondHit.latencyMs) / 2L
+                                val jitterMs = kotlin.math.abs(firstHit.latencyMs - secondHit.latencyMs)
+                                val stableScore = avgMs + (jitterMs / 2L)
+                                confirmed.add(
+                                    firstHit.copy(
+                                        latencyMs = avgMs.coerceAtLeast(1L),
+                                        isClusterMatch = firstHit.isClusterMatch || secondHit.isClusterMatch,
+                                    ) to stableScore,
+                                )
+                            }
                         }
-                    }
-                }.forEach { it.join() }
+                    }.forEach { it.join() }
+                }
             }
+        } finally {
+            confirmSockets.forEach { sock -> runCatching { sock.close() } }
+            confirmSockets.clear()
         }
 
         if (confirmed.isEmpty()) return candidates

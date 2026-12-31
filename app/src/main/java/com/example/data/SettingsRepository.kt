@@ -158,7 +158,7 @@ class SettingsRepository(private val context: Context) {
             multiConnectionCount = (prefs[Keys.MULTI_CONNECTION_COUNT] ?: cachedStrategy?.multiConnectionCount ?: 12).coerceIn(2, 24),
             muxEnabled = prefs[Keys.MUX_ENABLED] ?: true,
             muxConcurrency = (prefs[Keys.MUX_CONCURRENCY] ?: 8).coerceIn(2, 32),
-            ipScanConcurrency = (prefs[Keys.IP_SCAN_CONCURRENCY] ?: 350).coerceIn(20, 1000),
+            ipScanConcurrency = (prefs[Keys.IP_SCAN_CONCURRENCY] ?: 200).coerceIn(20, 500),
             frontingCdnProvider = cdn,
             frontingSniDomain = (prefs[Keys.FRONTING_SNI_DOMAIN] ?: cdn.defaultSni).let { savedSni ->
                 if (cdn == FrontingCdnProvider.AKAMAI && savedSni.equals("a248.e.akamai.net", ignoreCase = true)) {
@@ -470,7 +470,7 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setIpScanConcurrency(concurrency: Int) {
         context.phoenixDataStore.edit { prefs ->
-            prefs[Keys.IP_SCAN_CONCURRENCY] = concurrency.coerceIn(20, 1000)
+            prefs[Keys.IP_SCAN_CONCURRENCY] = concurrency.coerceIn(20, 500)
         }
     }
 
