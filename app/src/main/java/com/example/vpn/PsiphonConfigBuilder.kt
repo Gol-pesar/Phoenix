@@ -607,16 +607,27 @@ object PsiphonConfigBuilder {
             frontedLines.add(encodeHexFast(entry.prefix + patched.toString()))
         }
 
-        // Place clean-IP-patched FRONTED-MEEK entries FIRST so Psiphon dials our lowest-ping
-        // verified Akamai IPs immediately, followed by all remaining entries for full protocol race.
-        val sb = StringBuilder(trimmed.length + 4096)
+        // When FRONTED_MEEK is explicitly selected (e.g. Auto Mode Strategy 1 & 2) and fronted entries
+        // exist, pass ONLY the patched fronted entries! Passing thousands of unusable unfronted entries
+        // forces Psiphon's BoltDB to fsync megabytes synchronously for 10-18 seconds before dialing!
+        val onlyFrontedNeeded = settings.tunnelProtocolPreset == com.example.model.TunnelProtocolPreset.FRONTED_MEEK &&
+            frontedLines.isNotEmpty()
+        val trailingUnfronted = when {
+            onlyFrontedNeeded -> emptyList()
+            frontedLines.isNotEmpty() -> otherLines.take(160)
+            else -> otherLines
+        }
+
+        val sb = StringBuilder(
+            (frontedLines.sumOf { it.length + 1 } + trailingUnfronted.sumOf { it.length + 1 }).coerceAtLeast(4096),
+        )
         var first = true
         for (line in frontedLines) {
             if (!first) sb.append('\n')
             sb.append(line)
             first = false
         }
-        for (line in otherLines) {
+        for (line in trailingUnfronted) {
             if (!first) sb.append('\n')
             sb.append(line)
             first = false

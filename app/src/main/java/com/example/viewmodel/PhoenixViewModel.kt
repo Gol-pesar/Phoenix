@@ -615,19 +615,17 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                             )
                         }
 
-                        // Single-shot fast-connect window without premature 2.0s SSH-handshake kills:
-                        // If the user explicitly chose a country, try it (3.2s) then instant any-country fallback (3.2s);
-                        // if user left country on AUTO, race ANY fastest country directly in one 3.8s shot!
+                        // Single-shot fast-connect window with enough headroom for 300-600ms mobile links:
                         val explicitUserRegion = currentSettings.egressRegion.trim().uppercase()
                         val cachedPhases: List<Pair<String, Long>> = if (explicitUserRegion.isNotBlank() && !currentSettings.isDoubleHopActive) {
-                            listOf(explicitUserRegion to 3_200L, "" to 3_200L)
+                            listOf(explicitUserRegion to 4_500L, "" to 4_500L)
                         } else if (currentSettings.isDoubleHopActive) {
-                            listOf(explicitUserRegion to 4_200L)
+                            listOf(explicitUserRegion to 5_500L)
                         } else {
-                            listOf("" to 3_800L)
+                            listOf("" to 5_000L)
                         }
 
-                        var remainingSec = if (cachedPhases.size > 1) 6 else 4
+                        var remainingSec = if (cachedPhases.size > 1) 9 else 5
                         for ((phaseIdx, phase) in cachedPhases.withIndex()) {
                             if (!isActive) return@launch
                             val (targetRegion, phaseTimeoutMs) = phase
@@ -695,7 +693,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
 
                         TunnelStateHolder.appendLog(
                             LogLevel.INFO,
-                            "Auto Mode: cached fast-track missed (4.5s); switching immediately to fresh Akamai scan (${bgScoutFound.get()} IPs ready)…",
+                            "Auto Mode: cached fast-track missed; switching immediately to fresh Akamai scan (${bgScoutFound.get()} IPs ready)…",
                         )
                     } else {
                         TunnelStateHolder.appendLog(
@@ -804,8 +802,8 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
 
                         val attemptTimeoutMs = when {
                             isFinalAttempt -> Long.MAX_VALUE
-                            targetRegion.isNotBlank() -> 3_400L
-                            else -> 4_200L
+                            targetRegion.isNotBlank() -> 5_500L
+                            else -> 6_500L
                         }
 
                         when (awaitAutoAttemptOutcome(timeoutMs = attemptTimeoutMs)) {

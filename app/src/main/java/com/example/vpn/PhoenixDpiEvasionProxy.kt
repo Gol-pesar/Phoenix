@@ -272,10 +272,11 @@ class PhoenixDpiEvasionProxy(
 
     private fun handleConnectClient(client: Socket) {
         var remote: Socket? = null
+        var tunnelEstablished = false
         try {
             client.tcpNoDelay = true
             runCatching { client.trafficClass = IPTOS_LOWDELAY }
-            client.soTimeout = 10_000
+            client.soTimeout = 8_000
             val cin = BufferedInputStream(client.getInputStream(), 8192)
             val cout = client.getOutputStream()
 
@@ -305,10 +306,11 @@ class PhoenixDpiEvasionProxy(
                 remote.sendBufferSize = 65_536
                 remote.receiveBufferSize = 131_072
             }
-            remote.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
+            remote.connect(InetSocketAddress(host, port), 3_800)
 
             cout.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray(Charsets.US_ASCII))
             cout.flush()
+            tunnelEstablished = true
 
             connectionsHandled.incrementAndGet()
             client.soTimeout = 0
@@ -316,11 +318,10 @@ class PhoenixDpiEvasionProxy(
 
             relayWithDpiEvasion(client, cin, cout, remote)
         } catch (_: Exception) {
-            runCatching {
-                client.getOutputStream().write(
-                    "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n".toByteArray(Charsets.US_ASCII),
-                )
-                client.getOutputStream().flush()
+            // Close client socket silently when a remote server IP is blocked/unreachable instead of
+            // returning HTTP 502 Bad Gateway, which Psiphon misinterprets as an upstream proxy failure.
+            if (!tunnelEstablished) {
+                runCatching { client.close() }
             }
         } finally {
             runCatching { remote?.close() }

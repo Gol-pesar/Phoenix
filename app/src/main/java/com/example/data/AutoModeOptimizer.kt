@@ -673,10 +673,11 @@ object AutoModeOptimizer {
         val bestMs = rankedHits.first().latencyMs
         val maxBandMs = minOf((bestMs * 1.35).toLong(), bestMs + 45L).coerceAtLeast(bestMs + 15L)
         val fastBand = rankedHits.filter { it.latencyMs <= maxBandMs }
-        val chosen = if (fastBand.size >= profile.maxParallelTunnels) {
+        val minPoolTarget = maxOf(profile.maxParallelTunnels, 6)
+        val chosen = if (fastBand.size >= minPoolTarget) {
             fastBand
         } else {
-            rankedHits.take(profile.maxParallelTunnels.coerceAtLeast(6))
+            rankedHits.take(minPoolTarget)
         }
         return chosen.take(profile.maxCleanIpsInPool).map { it.ip }
     }
@@ -853,7 +854,7 @@ object AutoModeOptimizer {
         val dispatcher = getCacheVerifyDispatcher()
         val results = ConcurrentLinkedQueue<OptimalDpiProfile>()
 
-        withTimeoutOrNull(950L) {
+        withTimeoutOrNull(1_450L) {
             coroutineScope {
                 candidates.map { (mode, fragSize, jitterMs) ->
                     launch(dispatcher) {
@@ -913,7 +914,7 @@ object AutoModeOptimizer {
         directNetwork: Network?,
         sslFactory: SSLSocketFactory,
     ): Long? {
-        val timeoutMs = 900
+        val timeoutMs = 1_300
         if (mode == DpiEvasionMode.OFF) {
             var tcp: Socket? = null
             var ssl: SSLSocket? = null

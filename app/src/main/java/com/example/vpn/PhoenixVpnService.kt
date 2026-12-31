@@ -1007,11 +1007,13 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
     }
 
     override fun onUpstreamProxyError(message: String) {
-        emitLog(LogLevel.WARN, "Upstream proxy warning: $message")
-        // Do not tear down immediately when local Anti-DPI proxy reports transient socket resets
+        // When no user Upstream Proxy is configured, UpstreamProxyURL points to Phoenix's internal
+        // local Anti-DPI SNI splitter; transient remote server timeouts/resets are normal during
+        // parallel dialing and must NOT be reported as an Upstream Proxy error.
         if (activeDpiProxyPort > 0 && !activeParams.upstreamEnabled) {
             return
         }
+        emitLog(LogLevel.WARN, "Upstream proxy warning: $message")
         if (isGhostStandby.get()) {
             stopTunnelAndSelf("Ghost Mode killed automatically due to upstream proxy error: $message")
             return
