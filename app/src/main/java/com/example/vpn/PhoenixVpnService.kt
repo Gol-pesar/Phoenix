@@ -405,9 +405,14 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
                     params.psiphonInPsiphon -> "Psiphon in Psiphon (Country Lock)"
                     else -> "Single-Hop"
                 }
+                val regionSummary = when {
+                    params.psiphonInPsiphon -> "Hop1=AUTO -> Hop2=${params.egressRegion.ifBlank { "AUTO" }}"
+                    params.psiphonCloudflare -> "Hop1=AUTO -> CloudFlare"
+                    else -> "Region=${params.egressRegion.ifBlank { "AUTO" }}"
+                }
                 emitLog(
                     LogLevel.INFO,
-                    "Starting Phoenix ($modeTag) | Region=${params.egressRegion.ifBlank { "AUTO" }} | Anti-DPI=${params.dpiEvasionMode.name} | ${params.frontingSummary}",
+                    "Starting Phoenix ($modeTag) | $regionSummary | Anti-DPI=${params.dpiEvasionMode.name} | ${params.frontingSummary}",
                 )
 
                 if (!params.hasBootstrapServers) {
@@ -911,18 +916,27 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
             PsiphonConfigBuilder.buildConfigJson(applicationContext, com.example.model.PhoenixSettings())
         }
         val dpiPort = activeDpiProxyPort
-        val json = if (dpiPort > 0 && !activeParams.upstreamEnabled) {
+        val needsUpstreamDpi = dpiPort > 0 && !activeParams.upstreamEnabled
+        val forceHop1Auto = activeParams.isTwoHop
+        val json = if (needsUpstreamDpi || forceHop1Auto) {
             runCatching {
                 val obj = JSONObject(raw)
-                obj.put("UpstreamProxyURL", "http://127.0.0.1:$dpiPort")
+                if (needsUpstreamDpi) {
+                    obj.put("UpstreamProxyURL", "http://127.0.0.1:$dpiPort")
+                }
+                // In Psiphon-in-Psiphon (and Psiphon+CF), Hop 1 MUST always use AUTO ("")
+                // so the selected country applies strictly to Hop 2.
+                if (forceHop1Auto) {
+                    obj.put("EgressRegion", "")
+                }
                 obj.toString()
             }.getOrDefault(raw)
         } else {
             raw
         }
         val modeLabel = when {
-            activeParams.psiphonCloudflare -> "Psiphon+CF"
-            activeParams.psiphonInPsiphon -> "Psiphon-in-Psiphon"
+            activeParams.psiphonCloudflare -> "Psiphon+CF (Hop1=AUTO)"
+            activeParams.psiphonInPsiphon -> "Psiphon-in-Psiphon (Hop1=AUTO -> Hop2=${activeParams.egressRegion.ifBlank { "AUTO" }})"
             else -> "Direct"
         }
         emitLog(

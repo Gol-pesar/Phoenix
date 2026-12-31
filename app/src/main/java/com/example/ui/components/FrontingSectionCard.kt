@@ -120,7 +120,7 @@ fun FrontingSectionCard(
     var cleanIp by remember(settings.frontingCleanIp) { mutableStateOf(settings.frontingCleanIp) }
     var customCidr by remember(settings.frontingCustomCidr) { mutableStateOf(settings.frontingCustomCidr) }
     var ipScanConcurrency by remember(settings.ipScanConcurrency) {
-        mutableIntStateOf(settings.ipScanConcurrency.coerceIn(20, 500))
+        mutableIntStateOf(settings.ipScanConcurrency.coerceIn(20, 1000))
     }
 
     fun persist(
@@ -639,13 +639,13 @@ fun FrontingSectionCard(
                                     Slider(
                                         value = ipScanConcurrency.toFloat(),
                                         onValueChange = { raw ->
-                                            val snapped = ((raw / 10f).roundToInt() * 10).coerceIn(20, 500)
+                                            val snapped = ((raw / 20f).roundToInt() * 20).coerceIn(20, 1000)
                                             ipScanConcurrency = snapped
                                         },
                                         onValueChangeFinished = {
                                             onSaveIpScanConcurrency(ipScanConcurrency)
                                         },
-                                        valueRange = 20f..500f,
+                                        valueRange = 20f..1000f,
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .testTag("ip_scan_concurrency_slider"),
@@ -655,7 +655,7 @@ fun FrontingSectionCard(
                                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                                         verticalArrangement = Arrangement.spacedBy(4.dp),
                                     ) {
-                                        listOf(50, 100, 200, 300, 400, 500).forEach { preset ->
+                                        listOf(100, 200, 350, 500, 750, 1000).forEach { preset ->
                                             FilterChip(
                                                 selected = ipScanConcurrency == preset,
                                                 onClick = {

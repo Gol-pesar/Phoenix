@@ -273,17 +273,17 @@ object PsiphonConfigBuilder {
             }
         }
 
-        // Low-latency Go dialer concurrency + anti-bufferbloat steady-state pool:
-        // Racing 96-112 parallel dial workers locks onto the lowest-RTT Psiphon server fast,
+        // Ultra-fast Go dialer concurrency + anti-bufferbloat steady-state pool:
+        // Racing 160-224 parallel dial workers locks onto the lowest-RTT Psiphon server near-instantly,
         // while capping steady-state TunnelPoolSize at 4 eliminates mobile uplink bufferbloat & CDN throttling.
         val multiCount = if (settings.multiConnectionEnabled) settings.multiConnectionCount.coerceIn(2, 4) else 1
         val muxPoolTarget = if (settings.muxEnabled) settings.muxConcurrency.coerceIn(2, 4) else 1
         val effectivePoolSize = maxOf(multiCount, muxPoolTarget).coerceIn(1, 4)
         if (effectivePoolSize > 1) {
             root.put("TunnelPoolSize", effectivePoolSize)
-            root.put("ConnectionWorkerPoolSize", (effectivePoolSize * 28).coerceIn(96, 112))
+            root.put("ConnectionWorkerPoolSize", (effectivePoolSize * 56).coerceIn(160, 224))
         } else {
-            root.put("ConnectionWorkerPoolSize", 80)
+            root.put("ConnectionWorkerPoolSize", 140)
         }
 
         if (hasExplicitFrontingPatch) {
@@ -397,7 +397,7 @@ object PsiphonConfigBuilder {
             root.put("NetworkLatencyMultiplier", settings.networkLatencyMultiplier.toDouble())
         }
         root.put("TunnelPoolSize", 2)
-        root.put("ConnectionWorkerPoolSize", 64)
+        root.put("ConnectionWorkerPoolSize", 128)
         root.put("EmitDiagnosticNotices", false)
         root.put("EmitBytesTransferred", true)
         root.put("EmitServerAlerts", true)

@@ -455,7 +455,7 @@ data class PhoenixSettings(
     val multiConnectionCount: Int = 8,
     val muxEnabled: Boolean = true,
     val muxConcurrency: Int = 8,
-    val ipScanConcurrency: Int = 200,
+    val ipScanConcurrency: Int = 350,
     val frontingCdnProvider: FrontingCdnProvider = FrontingCdnProvider.AKAMAI,
     val frontingSniDomain: String = "www.apple.com",
     val frontingEmptySni: Boolean = false,
