@@ -49,6 +49,9 @@ data class OptimalDpiProfile(
         DpiEvasionMode.OFF -> "OFF (Direct)"
         DpiEvasionMode.FRAGMENT -> "FRAGMENT ${fragmentSize}B/${jitterMs}ms"
         DpiEvasionMode.STEALTH -> "STEALTH ${fragmentSize}B/${jitterMs}ms"
+        DpiEvasionMode.ANF -> "ANF (RTT-Adaptive)"
+        DpiEvasionMode.TSFI -> "TSFI (Morph+Noise)"
+        DpiEvasionMode.ANF_TSFI -> "ANF+TSFI Hybrid"
     }
 }
 
@@ -434,9 +437,9 @@ object AutoModeOptimizer {
         }
 
         val (recDpiMode, recFragSize, recJitterMs) = when {
-            grade == NetworkQualityGrade.POOR && dpiDetected -> Triple(DpiEvasionMode.STEALTH, 16, 0)
-            dpiDetected -> Triple(DpiEvasionMode.FRAGMENT, 16, 0)
-            else -> Triple(DpiEvasionMode.FRAGMENT, 16, 0)
+            grade == NetworkQualityGrade.POOR && dpiDetected -> Triple(DpiEvasionMode.ANF_TSFI, 4, 3)
+            dpiDetected -> Triple(DpiEvasionMode.ANF, 2, 3)
+            else -> Triple(DpiEvasionMode.ANF, 4, 2)
         }
 
         val recommendedProtocol = if (grade == NetworkQualityGrade.POOR && lossPct >= 60) {
@@ -789,9 +792,9 @@ object AutoModeOptimizer {
                 }
                 val finalBestMs = akamaiHits.firstOrNull()?.latencyMs ?: 0L
                 val optimalDpi = OptimalDpiProfile(
-                    mode = DpiEvasionMode.FRAGMENT,
-                    fragmentSize = 16,
-                    jitterMs = 0,
+                    mode = DpiEvasionMode.ANF_TSFI,
+                    fragmentSize = 2,
+                    jitterMs = 3,
                     latencyMs = finalBestMs.coerceAtLeast(1L),
                 )
                 onScanProgress?.invoke(finalScanned, totalTargets, akamaiHits.size, effectiveThreads, finalBestMs, akamaiHits)
@@ -907,9 +910,9 @@ object AutoModeOptimizer {
         val allFallbackHits = cdnGroups.flatMap { it.hits }.distinctBy { it.ip }.sortedBy { it.latencyMs }
         val fallbackBestMs = allFallbackHits.firstOrNull()?.latencyMs ?: 0L
         val optimalFallbackDpi = OptimalDpiProfile(
-            mode = DpiEvasionMode.STEALTH,
-            fragmentSize = 16,
-            jitterMs = 0,
+            mode = DpiEvasionMode.ANF_TSFI,
+            fragmentSize = 2,
+            jitterMs = 3,
             latencyMs = fallbackBestMs.coerceAtLeast(1L),
         )
         if (allFallbackHits.isNotEmpty()) {
@@ -1055,12 +1058,11 @@ object AutoModeOptimizer {
         val rawDpiMode = optimalDpi?.mode ?: networkReport?.recommendedDpiMode ?: DpiEvasionMode.FRAGMENT
         val safeDpiMode = if (rawDpiMode == DpiEvasionMode.OFF) DpiEvasionMode.FRAGMENT else rawDpiMode
 
-        // Strategy 1 (Simultaneous Multi-SNI × Multi-DPI 4x Race):
+        // Strategy 1 (Simultaneous Multi-SNI × 6-Profile Anti-DPI Race including ANF & TSFI):
         // One Psiphon launch concurrently dials 5 SNIs (adobe, apple, microsoft, EMPTY, nvidia)
-        // across all 4 live Anti-DPI profiles (Fragment 16B, Stealth 16B, Fragment 32B, Stealth 8B/1ms)
-        // and the lowest-ping confirmed Akamai IPs all the way to full connection in parallel!
+        // across FRAGMENT, ANF (RTT-adaptive), TSFI (web-morph+noise), ANF+TSFI, and STEALTH!
         val akamaiMultiRace = AutoModeStrategy(
-            name = "Akamai Multi-Race ${tunnelPoolCount}x (${selectedIps.size} IPs)",
+            name = "Akamai ANF+TSFI Race ${tunnelPoolCount}x (${selectedIps.size} IPs)",
             scoreMs = bestMs,
             discoveredCleanIps = selectedIps.size,
             settings = baseSettings.copy(
@@ -1075,25 +1077,25 @@ object AutoModeOptimizer {
                 tunnelProtocolPreset = TunnelProtocolPreset.FRONTED_MEEK,
                 tlsProfilePreset = TlsProfilePreset.RANDOMIZED,
                 dpiEvasionMode = safeDpiMode,
-                dpiFragmentSize = 16,
-                dpiFragmentJitterMs = 0,
+                dpiFragmentSize = 2,
+                dpiFragmentJitterMs = 3,
                 networkLatencyMultiplier = MAX_LATENCY_MULTIPLIER,
                 disableTimeouts = false,
             ),
         )
 
-        // Strategy 2 (Full-Spectrum Anti-DPI Rescue — unlocks OSSH, TLS-OSSH, QUIC-OSSH,
+        // Strategy 2 (Full-Spectrum ANF+TSFI Rescue — unlocks OSSH, TLS-OSSH, QUIC-OSSH,
         // UNFRONTED-MEEK, and INPROXY alongside Empty-SNI + Multi-SNI Fronted-Meek for Irancell/strict ISPs):
         val fullSpectrumRescue = AutoModeStrategy(
-            name = "Full-Spectrum Anti-DPI ${tunnelPoolCount}x (All-Proto)",
+            name = "Full-Spectrum ANF+TSFI ${tunnelPoolCount}x (All-Proto)",
             scoreMs = bestMs + 40L,
             discoveredCleanIps = selectedIps.size,
             settings = akamaiMultiRace.settings.copy(
                 frontingSniDomain = "EMPTY,www.adobe.com,www.microsoft.com,www.apple.com",
                 tunnelProtocolPreset = TunnelProtocolPreset.AUTO,
-                dpiEvasionMode = DpiEvasionMode.STEALTH,
-                dpiFragmentSize = 16,
-                dpiFragmentJitterMs = 0,
+                dpiEvasionMode = DpiEvasionMode.ANF_TSFI,
+                dpiFragmentSize = 2,
+                dpiFragmentJitterMs = 3,
                 networkLatencyMultiplier = MAX_LATENCY_MULTIPLIER,
                 disableTimeouts = false,
             ),
@@ -1111,10 +1113,10 @@ object AutoModeOptimizer {
         networkReport: NetworkQualityReport? = null,
     ): List<AutoModeStrategy> {
         val strategies = mutableListOf<AutoModeStrategy>()
-        val rawDpiMode = optimalDpi?.mode ?: networkReport?.recommendedDpiMode ?: DpiEvasionMode.STEALTH
-        val dpiMode = if (rawDpiMode == DpiEvasionMode.OFF) DpiEvasionMode.FRAGMENT else rawDpiMode
-        val dpiFrag = optimalDpi?.fragmentSize ?: 16
-        val dpiJitter = optimalDpi?.jitterMs ?: 0
+        val rawDpiMode = optimalDpi?.mode ?: networkReport?.recommendedDpiMode ?: DpiEvasionMode.ANF_TSFI
+        val dpiMode = if (rawDpiMode == DpiEvasionMode.OFF) DpiEvasionMode.ANF_TSFI else rawDpiMode
+        val dpiFrag = optimalDpi?.fragmentSize ?: 2
+        val dpiJitter = optimalDpi?.jitterMs ?: 3
         val targetTunnels = networkReport?.recommendedTunnels ?: profile.maxParallelTunnels
 
         val rankedCdns = cdnGroups.sortedWith(
@@ -1133,7 +1135,7 @@ object AutoModeOptimizer {
                 "${group.sni},EMPTY"
             }
             AutoModeStrategy(
-                name = "${group.provider.label} Multi-Race ${poolCount}x (${selectedIps.size} IPs)",
+                name = "${group.provider.label} ANF+TSFI ${poolCount}x (${selectedIps.size} IPs)",
                 scoreMs = group.bestLatencyMs,
                 discoveredCleanIps = selectedIps.size,
                 settings = baseSettings.copy(
@@ -1159,11 +1161,11 @@ object AutoModeOptimizer {
         strategies.addAll(cdnStrategies)
 
         // Final Rescue Strategy: Pure Unfronted Full-Protocol (OSSH / TLS-OSSH / QUIC-OSSH /
-        // UNFRONTED-MEEK / INPROXY) routed through 4x Multi-DPI Fragment/Stealth race — works on
+        // UNFRONTED-MEEK / INPROXY) routed through ANF+TSFI 6-profile race — works on
         // Irancell even if all CDN fronting edges are temporarily throttled.
         strategies.add(
             AutoModeStrategy(
-                name = "Psiphon Full-Protocol Multi-DPI ${targetTunnels.coerceAtMost(4)}x",
+                name = "Psiphon Full-Protocol ANF+TSFI ${targetTunnels.coerceAtMost(4)}x",
                 scoreMs = if (directProbe.reachable) directProbe.latencyMs else 900L,
                 discoveredCleanIps = 0,
                 settings = baseSettings.copy(
@@ -1173,9 +1175,9 @@ object AutoModeOptimizer {
                     multiConnectionCount = targetTunnels.coerceAtMost(4),
                     tunnelProtocolPreset = TunnelProtocolPreset.AUTO,
                     tlsProfilePreset = TlsProfilePreset.RANDOMIZED,
-                    dpiEvasionMode = DpiEvasionMode.STEALTH,
-                    dpiFragmentSize = 16,
-                    dpiFragmentJitterMs = 0,
+                    dpiEvasionMode = DpiEvasionMode.ANF_TSFI,
+                    dpiFragmentSize = 2,
+                    dpiFragmentJitterMs = 3,
                     networkLatencyMultiplier = MAX_LATENCY_MULTIPLIER,
                     disableTimeouts = false,
                 ),

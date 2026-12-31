@@ -356,7 +356,7 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
             muxEnabled = intent.getBooleanExtra(PhoenixVpnIpc.EXTRA_MUX_ENABLED, true),
             muxConcurrency = intent.getIntExtra(PhoenixVpnIpc.EXTRA_MUX_CONCURRENCY, 8).coerceIn(2, 32),
             dpiEvasionMode = dpiMode,
-            dpiFragmentSize = intent.getIntExtra(PhoenixVpnIpc.EXTRA_DPI_FRAGMENT_SIZE, 12).coerceIn(4, 64),
+            dpiFragmentSize = intent.getIntExtra(PhoenixVpnIpc.EXTRA_DPI_FRAGMENT_SIZE, 12).coerceIn(1, 64),
             dpiJitterMs = intent.getIntExtra(PhoenixVpnIpc.EXTRA_DPI_JITTER_MS, 2).coerceIn(0, 15),
             dpiMultiRace = intent.getBooleanExtra(PhoenixVpnIpc.EXTRA_DPI_MULTI_RACE, false),
             frontingSummary = intent.getStringExtra(PhoenixVpnIpc.EXTRA_FRONTING_SUMMARY) ?: "Fronting=OFF",
@@ -942,7 +942,7 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
             activeParams.psiphonInPsiphon -> "Psiphon-in-Psiphon (Hop1=AUTO -> Hop2=${activeParams.egressRegion.ifBlank { "AUTO" }})"
             else -> "Direct"
         }
-        val dpiLabel = if (activeParams.dpiMultiRace) "${activeParams.dpiEvasionMode.name}+RACE4x" else activeParams.dpiEvasionMode.name
+        val dpiLabel = if (activeParams.dpiMultiRace) "${activeParams.dpiEvasionMode.name}+RACE6x" else activeParams.dpiEvasionMode.name
         emitLog(
             LogLevel.INFO,
             "Loaded Psiphon config (Mode=$modeLabel, AntiDPI=$dpiLabel, SOCKS=${activeParams.socksPort}, HTTP=${activeParams.httpPort})",

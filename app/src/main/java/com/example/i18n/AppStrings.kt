@@ -192,6 +192,12 @@ interface PhoenixStrings {
     val dpiModeOff: String
     val dpiModeFragment: String
     val dpiModeStealth: String
+    val dpiModeAnf: String
+    val dpiModeTsfi: String
+    val dpiModeAnfTsfi: String
+    val dpiModeAnfHint: String
+    val dpiModeTsfiHint: String
+    val dpiModeAnfTsfiHint: String
     val dpiFragmentSizeLabel: String
     val dpiFragmentJitterLabel: String
     val dpiAutoTlsRotateLabel: String

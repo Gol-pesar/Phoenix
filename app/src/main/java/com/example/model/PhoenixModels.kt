@@ -153,7 +153,10 @@ enum class TlsProfilePreset(
 enum class DpiEvasionMode(val key: String) {
     OFF("off"),
     FRAGMENT("fragment"),
-    STEALTH("stealth");
+    STEALTH("stealth"),
+    ANF("anf"),
+    TSFI("tsfi"),
+    ANF_TSFI("anf_tsfi");
 
     companion object {
         fun fromKey(key: String?): DpiEvasionMode =

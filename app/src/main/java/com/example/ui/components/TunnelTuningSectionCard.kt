@@ -296,6 +296,9 @@ fun TunnelTuningSectionCard(
                                 DpiEvasionMode.OFF -> strings.dpiModeOff
                                 DpiEvasionMode.FRAGMENT -> strings.dpiModeFragment
                                 DpiEvasionMode.STEALTH -> strings.dpiModeStealth
+                                DpiEvasionMode.ANF -> strings.dpiModeAnf
+                                DpiEvasionMode.TSFI -> strings.dpiModeTsfi
+                                DpiEvasionMode.ANF_TSFI -> strings.dpiModeAnfTsfi
                             }
                             FilterChip(
                                 selected = dpiMode == mode,
@@ -314,7 +317,28 @@ fun TunnelTuningSectionCard(
                         }
                     }
 
-                    AnimatedVisibility(visible = dpiMode != DpiEvasionMode.OFF) {
+                    val modeHintText = when (dpiMode) {
+                        DpiEvasionMode.ANF -> strings.dpiModeAnfHint
+                        DpiEvasionMode.TSFI -> strings.dpiModeTsfiHint
+                        DpiEvasionMode.ANF_TSFI -> strings.dpiModeAnfTsfiHint
+                        else -> null
+                    }
+                    AnimatedVisibility(visible = modeHintText != null) {
+                        Surface(
+                            shape = MaterialTheme.shapes.small,
+                            color = cs.secondaryContainer.copy(alpha = 0.45f),
+                            border = BorderStroke(1.dp, cs.secondary.copy(alpha = 0.35f)),
+                        ) {
+                            Text(
+                                text = modeHintText.orEmpty(),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = cs.onSecondaryContainer,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            )
+                        }
+                    }
+
+                    AnimatedVisibility(visible = dpiMode == DpiEvasionMode.FRAGMENT || dpiMode == DpiEvasionMode.STEALTH) {
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text(
                                 text = String.format(strings.dpiFragmentSizeLabel, dpiFragSize),
@@ -335,7 +359,11 @@ fun TunnelTuningSectionCard(
                                     .fillMaxWidth()
                                     .testTag("dpi_fragment_size_slider"),
                             )
+                        }
+                    }
 
+                    AnimatedVisibility(visible = dpiMode != DpiEvasionMode.OFF && dpiMode != DpiEvasionMode.TSFI) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text(
                                 text = String.format(strings.dpiFragmentJitterLabel, dpiJitterMs),
                                 style = MaterialTheme.typography.labelMedium,

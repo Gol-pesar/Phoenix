@@ -301,6 +301,9 @@ fun TunnelDashboardScreen(
                             val dpiLabel = when (settings.dpiEvasionMode) {
                                 DpiEvasionMode.STEALTH -> "STEALTH ${settings.dpiFragmentSize}B"
                                 DpiEvasionMode.FRAGMENT -> "FRAG ${settings.dpiFragmentSize}B"
+                                DpiEvasionMode.ANF -> "ANF"
+                                DpiEvasionMode.TSFI -> "TSFI"
+                                DpiEvasionMode.ANF_TSFI -> "ANF+TSFI"
                                 DpiEvasionMode.OFF -> ""
                             }
                             if (dpiLabel.isNotEmpty()) {

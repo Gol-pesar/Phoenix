@@ -4,32 +4,41 @@ import android.os.Process
 import com.example.model.DpiEvasionMode
 import com.example.model.LogLevel
 import java.io.BufferedInputStream
-import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import javax.net.ssl.SNIHostName
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
 import kotlin.random.Random
 
 /**
  * Local loopback HTTP CONNECT Anti-DPI Evasion Proxy running inside `:vpn`.
  *
  * When enabled (and no external user Upstream Proxy is configured), Psiphon Core connects
- * through `http://127.0.0.1:<port>` and every outbound TLS/HTTP handshake socket is:
+ * through `http://127.0.0.1:<port>` and every outbound TLS/HTTP/OSSH handshake socket is:
  *  1) Protected via `VpnService.protect()` so it always bypasses the Android TUN.
- *  2) In FRAGMENT mode: splits the initial TLS ClientHello / HTTP header into tiny TCP
- *     segments (`fragmentSize` bytes, TCP_NODELAY) with randomized micro-jitter (`jitterMs`)
- *     so DPI inspection engines fail to reassemble the SNI or Host header.
- *  3) In STEALTH mode: performs RFC-valid **TLS Record-Layer Splitting** right across the
- *     ClientHello SNI region (splitting 1 TLS Handshake record into 2 valid TLS Handshake
- *     records) PLUS TCP-level fragmentation and micro-jitter.
- *  4) After the first handshake chunk is dispatched, relays at full wire speed (32 KB buffer).
+ *  2) FRAGMENT: Surgical SNI TCP segmentation (zero-jitter fast path).
+ *  3) STEALTH: RFC-valid TLS Record-Layer Splitting across the ClientHello SNI boundary.
+ *  4) ANF (Adaptive Nested Fragmentation): Measures real per-connection TCP RTT
+ *     (<50ms→1B, <150ms→2B, <300ms→4B, ≥300ms→8B) and performs nested TLS Record-Layer
+ *     splitting + adaptive TCP micro-fragmentation + controlled 1–5ms random jitter.
+ *  5) TSFI (Traffic Morphing via Synthetic Flow Injection): Launches 2 lightweight
+ *     carrier-protected HTTPS Noise Flows to permitted web hosts, shapes outbound TCP
+ *     segments along a real web packet-size distribution (byte-safe without corrupting
+ *     TLS/SSH streams), and applies natural browser burst-idle timing morphing.
+ *  6) ANF_TSFI Hybrid: Combines ANF nested RTT-adaptive handshake evasion with TSFI
+ *     statistical traffic morphing & live HTTPS Noise Flows.
+ *  7) In Auto Mode (`multiProfileRace = true`), each outbound Psiphon dial worker rotates
+ *     across all 6 live evasion profiles simultaneously to win fastest on any ISP.
  */
 class PhoenixDpiEvasionProxy(
     private val mode: DpiEvasionMode,
@@ -41,15 +50,54 @@ class PhoenixDpiEvasionProxy(
 ) {
     companion object {
         private const val CONNECT_TIMEOUT_MS = 5_000
+        private const val NOISE_CONNECT_TIMEOUT_MS = 3_500
         private const val RELAY_BUFFER_SIZE = 32 * 1024
         private const val IPTOS_LOWDELAY = 0x10
+        private const val TSFI_MORPH_FRAME_WINDOW = 16
+        private const val ANF_MAX_NESTED_SLICES = 10
+
+        private val ANF_DSCP_CLASSES = intArrayOf(0x10, 0x00, 0x18, 0x28)
 
         private val RACE_PROFILES = listOf(
             Triple(DpiEvasionMode.FRAGMENT, 16, 0),
+            Triple(DpiEvasionMode.ANF, 2, 3),
+            Triple(DpiEvasionMode.ANF_TSFI, 2, 3),
+            Triple(DpiEvasionMode.TSFI, 16, 0),
             Triple(DpiEvasionMode.STEALTH, 16, 0),
-            Triple(DpiEvasionMode.FRAGMENT, 32, 0),
             Triple(DpiEvasionMode.STEALTH, 8, 1),
         )
+
+        // Realistic browser web packet-size distribution (weights: 5/10/15/20/30/20%)
+        private val WEB_SIZE_DIST: IntArray = buildList {
+            repeat(5) { add(64) }
+            repeat(10) { add(128) }
+            repeat(15) { add(256) }
+            repeat(20) { add(512) }
+            repeat(30) { add(1024) }
+            repeat(20) { add(1400) }
+        }.toIntArray()
+
+        // High-availability permitted web hosts for TSFI concurrent statistical cover traffic
+        private val TSFI_NOISE_TARGETS = listOf(
+            "www.aparat.com",
+            "www.digikala.com",
+            "www.varzesh3.com",
+            "www.google.com",
+            "www.wikipedia.org",
+        )
+
+        private val TSFI_USER_AGENTS = listOf(
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36",
+            "Mozilla/5.0 (Linux; Android 13; SM-S918B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Mobile Safari/537.36",
+            "Mozilla/5.0 (Android 14; Mobile; rv:127.0) Gecko/127.0 Firefox/127.0",
+        )
+
+        fun computeAnfChunkSize(rttMs: Long): Int = when {
+            rttMs < 50L -> 1
+            rttMs < 150L -> 2
+            rttMs < 300L -> 4
+            else -> 8
+        }
 
         fun writeFirstPacketWithEvasion(
             out: OutputStream,
@@ -58,10 +106,27 @@ class PhoenixDpiEvasionProxy(
             mode: DpiEvasionMode,
             fragmentSize: Int,
             jitterMs: Int,
+            connectRttMs: Long = 100L,
         ) {
             if (mode == DpiEvasionMode.OFF) {
                 out.write(data, 0, length)
                 out.flush()
+                return
+            }
+
+            if (mode == DpiEvasionMode.ANF || mode == DpiEvasionMode.ANF_TSFI) {
+                writeAnfFirstPacket(
+                    out = out,
+                    data = data,
+                    length = length,
+                    connectRttMs = connectRttMs,
+                    maxJitterMs = jitterMs.coerceIn(1, 5),
+                )
+                return
+            }
+
+            if (mode == DpiEvasionMode.TSFI) {
+                writeTsfiFirstPacket(out = out, data = data, length = length)
                 return
             }
 
@@ -87,30 +152,13 @@ class PhoenixDpiEvasionProxy(
 
                     if (mode == DpiEvasionMode.STEALTH) {
                         // RFC-valid TLS Record-Layer Split right across the SNI hostname:
-                        // Dispatches in just 2 surgical packets (0ms added delay when jitterMs == 0)
                         val part2Len = recordLen - splitPoint
+                        val rec1 = buildTlsHandshakeRecord(data, 5, splitPoint)
+                        val rec2 = buildTlsHandshakeRecord(data, 5 + splitPoint, part2Len)
 
-                        val rec1 = ByteArray(5 + splitPoint)
-                        rec1[0] = data[0]
-                        rec1[1] = data[1]
-                        rec1[2] = data[2]
-                        rec1[3] = ((splitPoint ushr 8) and 0xFF).toByte()
-                        rec1[4] = (splitPoint and 0xFF).toByte()
-                        System.arraycopy(data, 5, rec1, 5, splitPoint)
-
-                        val rec2 = ByteArray(5 + part2Len)
-                        rec2[0] = data[0]
-                        rec2[1] = data[1]
-                        rec2[2] = data[2]
-                        rec2[3] = ((part2Len ushr 8) and 0xFF).toByte()
-                        rec2[4] = (part2Len and 0xFF).toByte()
-                        System.arraycopy(data, 5 + splitPoint, rec2, 5, part2Len)
-
-                        // Send Record 1 immediately; optionally cut once near the end of SNI prefix
                         out.write(rec1, 0, rec1.size)
                         out.flush()
                         if (maxJitter > 0) sleepMicroJitter(maxJitter.coerceAtMost(2))
-                        // Send Record 2 + any trailing bytes immediately at wire speed
                         out.write(rec2, 0, rec2.size)
                         val consumed = 5 + recordLen
                         if (length > consumed) {
@@ -120,7 +168,7 @@ class PhoenixDpiEvasionProxy(
                         return
                     }
 
-                    // Surgical FRAGMENT mode: slice ONLY across the SNI hostname (2-3 TCP segments total, 0ms sleep when jitter==0)
+                    // Surgical FRAGMENT mode: slice ONLY across the SNI hostname (2-3 TCP segments total)
                     val absSniStart = (5 + (sniRange?.first ?: (splitPoint - 4).coerceAtLeast(8))).coerceIn(8, length - 4)
                     val absSniMid = (5 + splitPoint).coerceIn(absSniStart + 1, length - 1)
                     out.write(data, 0, absSniStart)
@@ -136,6 +184,192 @@ class PhoenixDpiEvasionProxy(
 
             // Non-TLS (HTTP Host header / OSSH): fast 4-cut header split with minimal delay
             writeTcpFragmented(out, data, length, frag, maxJitter.coerceAtMost(1), maxFragments = 4)
+        }
+
+        /**
+         * ANF (Adaptive Nested Fragmentation):
+         * 1) Adapts slice size to live measured per-connection RTT (<50ms→1B, <150ms→2B, <300ms→4B, ≥300ms→8B).
+         * 2) For TLS ClientHello: outer RFC-valid TLS Record-Layer Split across the SNI hostname,
+         *    nested with adaptive TCP micro-slices around the SNI boundary + 1–5ms random timing jitter.
+         * 3) For OSSH/HTTP: adaptive micro-fragmentation across the opening handshake header + jitter.
+         */
+        private fun writeAnfFirstPacket(
+            out: OutputStream,
+            data: ByteArray,
+            length: Int,
+            connectRttMs: Long,
+            maxJitterMs: Int,
+        ) {
+            val anfChunk = computeAnfChunkSize(connectRttMs)
+            val isTlsClientHello = length >= 48 &&
+                data[0] == 0x16.toByte() &&
+                data[1] == 0x03.toByte() &&
+                data[5] == 0x01.toByte()
+
+            if (isTlsClientHello) {
+                val recordLen = ((data[3].toInt() and 0xFF) shl 8) or (data[4].toInt() and 0xFF)
+                if (recordLen in 40..(length - 5)) {
+                    val sniRange = findTlsSniRange(data, 5, recordLen)
+                    val splitPoint = if (sniRange != null) {
+                        ((sniRange.first + sniRange.last) / 2).coerceIn(16, recordLen - 16)
+                    } else {
+                        (recordLen / 2).coerceIn(16, recordLen - 16)
+                    }
+                    val part2Len = recordLen - splitPoint
+                    val rec1 = buildTlsHandshakeRecord(data, 5, splitPoint)
+                    val rec2 = buildTlsHandshakeRecord(data, 5 + splitPoint, part2Len)
+
+                    // Outer TLS Record 1: send pre-SNI prefix fast, then nested adaptive micro-slices across SNI head
+                    val sniTailStart = (rec1.size - (anfChunk * 4).coerceAtLeast(8)).coerceIn(5, rec1.size - 1)
+                    out.write(rec1, 0, sniTailStart)
+                    out.flush()
+                    sleepMicroJitter(maxJitterMs)
+                    writeAdaptiveSlices(
+                        out = out,
+                        data = rec1,
+                        startOffset = sniTailStart,
+                        endOffset = rec1.size,
+                        chunkSize = anfChunk,
+                        maxJitterMs = maxJitterMs,
+                        maxSlices = ANF_MAX_NESTED_SLICES / 2,
+                    )
+
+                    // Outer TLS Record 2: nested adaptive micro-slices across Record2 header + SNI tail, then full flush
+                    val rec2AdaptiveEnd = (5 + (anfChunk * 4).coerceAtLeast(8)).coerceAtMost(rec2.size)
+                    writeAdaptiveSlices(
+                        out = out,
+                        data = rec2,
+                        startOffset = 0,
+                        endOffset = rec2AdaptiveEnd,
+                        chunkSize = anfChunk,
+                        maxJitterMs = maxJitterMs,
+                        maxSlices = ANF_MAX_NESTED_SLICES / 2,
+                    )
+                    if (rec2AdaptiveEnd < rec2.size) {
+                        out.write(rec2, rec2AdaptiveEnd, rec2.size - rec2AdaptiveEnd)
+                    }
+                    val consumed = 5 + recordLen
+                    if (length > consumed) {
+                        out.write(data, consumed, length - consumed)
+                    }
+                    out.flush()
+                    return
+                }
+            }
+
+            // Non-TLS (OSSH / HTTP): nested RTT-adaptive micro-slices on the opening handshake window
+            writeAdaptiveSlices(
+                out = out,
+                data = data,
+                startOffset = 0,
+                endOffset = length,
+                chunkSize = anfChunk,
+                maxJitterMs = maxJitterMs,
+                maxSlices = ANF_MAX_NESTED_SLICES,
+            )
+        }
+
+        private fun writeAdaptiveSlices(
+            out: OutputStream,
+            data: ByteArray,
+            startOffset: Int,
+            endOffset: Int,
+            chunkSize: Int,
+            maxJitterMs: Int,
+            maxSlices: Int,
+        ) {
+            var pos = startOffset
+            var slices = 0
+            while (pos < endOffset && slices < maxSlices) {
+                val step = chunkSize.coerceAtLeast(1).coerceAtMost(endOffset - pos)
+                out.write(data, pos, step)
+                out.flush()
+                pos += step
+                slices++
+                if (pos < endOffset && maxJitterMs > 0) {
+                    sleepMicroJitter(maxJitterMs)
+                }
+            }
+            if (pos < endOffset) {
+                out.write(data, pos, endOffset - pos)
+                out.flush()
+            }
+        }
+
+        /**
+         * TSFI first packet: performs a clean SNI-safe split combined with browser web-distribution
+         * segment sizing so neither content-DPI nor statistical flow-DPI matches a raw tunnel signature.
+         */
+        private fun writeTsfiFirstPacket(
+            out: OutputStream,
+            data: ByteArray,
+            length: Int,
+        ) {
+            val isTlsClientHello = length >= 48 &&
+                data[0] == 0x16.toByte() &&
+                data[1] == 0x03.toByte() &&
+                data[5] == 0x01.toByte()
+            if (isTlsClientHello) {
+                val recordLen = ((data[3].toInt() and 0xFF) shl 8) or (data[4].toInt() and 0xFF)
+                if (recordLen in 40..(length - 5)) {
+                    val sniRange = findTlsSniRange(data, 5, recordLen)
+                    if (sniRange != null) {
+                        val absMid = (5 + ((sniRange.first + sniRange.last) / 2)).coerceIn(16, length - 8)
+                        out.write(data, 0, absMid)
+                        out.flush()
+                        sleepMicroJitter(3)
+                        writeTsfiMorphedFrame(out, data, absMid, length)
+                        return
+                    }
+                }
+            }
+            writeTsfiMorphedFrame(out, data, 0, length)
+        }
+
+        /**
+         * Protocol-safe TSFI Traffic Morphing:
+         * Shapes outbound TCP write segments along the empirical web packet-size distribution
+         * (`WEB_SIZE_DIST`) and injects natural browser burst-idle micro-pauses WITHOUT altering
+         * or appending garbage bytes to Psiphon's encrypted stream.
+         */
+        fun writeTsfiMorphedFrame(
+            out: OutputStream,
+            data: ByteArray,
+            startOffset: Int,
+            endOffset: Int,
+        ) {
+            var pos = startOffset
+            while (pos < endOffset) {
+                val targetSeg = WEB_SIZE_DIST[Random.nextInt(WEB_SIZE_DIST.size)]
+                val step = targetSeg.coerceAtMost(endOffset - pos)
+                out.write(data, pos, step)
+                out.flush()
+                pos += step
+                if (pos < endOffset && Random.nextFloat() < 0.25f) {
+                    val pauseMs = Random.nextLong(4L, 17L)
+                    try {
+                        Thread.sleep(pauseMs)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        return
+                    }
+                }
+            }
+        }
+
+        private fun buildTlsHandshakeRecord(
+            source: ByteArray,
+            payloadOffset: Int,
+            payloadLen: Int,
+        ): ByteArray {
+            val rec = ByteArray(5 + payloadLen)
+            rec[0] = source[0]
+            rec[1] = source[1]
+            rec[2] = source[2]
+            rec[3] = ((payloadLen ushr 8) and 0xFF).toByte()
+            rec[4] = (payloadLen and 0xFF).toByte()
+            System.arraycopy(source, payloadOffset, rec, 5, payloadLen)
+            return rec
         }
 
         private fun findTlsSniRange(data: ByteArray, bodyStart: Int, bodyLen: Int): IntRange? {
@@ -159,7 +393,6 @@ class PhoenixDpiEvasionProxy(
                     val extType = ((data[pos].toInt() and 0xFF) shl 8) or (data[pos + 1].toInt() and 0xFF)
                     val extLen = ((data[pos + 2].toInt() and 0xFF) shl 8) or (data[pos + 3].toInt() and 0xFF)
                     if (extType == 0x0000 && extLen > 6 && pos + 4 + extLen <= extEnd) {
-                        // SNI hostname starts after extHdr(4) + listLen(2) + nameType(1) + nameLen(2) = 9 bytes
                         val hostStart = (pos + 9 - bodyStart).coerceIn(16, bodyLen - 16)
                         val hostEnd = (pos + 4 + extLen - bodyStart).coerceIn(hostStart + 1, bodyLen - 8)
                         return hostStart..hostEnd
@@ -213,6 +446,8 @@ class PhoenixDpiEvasionProxy(
 
     private val running = AtomicBoolean(false)
     private val connectionsHandled = AtomicLong(0L)
+    private val startedAtMs = AtomicLong(0L)
+    private val activeNoiseSockets = ConcurrentHashMap.newKeySet<Socket>()
 
     @Volatile
     private var serverSocket: ServerSocket? = null
@@ -221,10 +456,11 @@ class PhoenixDpiEvasionProxy(
     private var pool: ExecutorService? = null
 
     fun start(): Int {
-        if (mode == DpiEvasionMode.OFF) return 0
+        if (mode == DpiEvasionMode.OFF && !multiProfileRace) return 0
         if (!running.compareAndSet(false, true)) {
             return serverSocket?.localPort ?: 0
         }
+        startedAtMs.set(System.currentTimeMillis())
 
         val server = ServerSocket().apply {
             reuseAddress = true
@@ -247,10 +483,20 @@ class PhoenixDpiEvasionProxy(
         pool = exec
         exec.execute { acceptLoop(server) }
 
+        val enableNoiseFlow = multiProfileRace || mode == DpiEvasionMode.TSFI || mode == DpiEvasionMode.ANF_TSFI
+        if (enableNoiseFlow) {
+            startTsfiNoiseFlows(exec)
+        }
+
         val profileDesc = if (multiProfileRace) {
-            "mode=MULTI-RACE(FRAG16/STEALTH16/FRAG32/STEALTH8)"
+            "mode=MULTI-RACE6x(FRAG/ANF/ANF+TSFI/TSFI/STEALTH) + NoiseFlow"
         } else {
-            "mode=${mode.name}, frag=${fragmentSize}B, jitter=${jitterMs}ms"
+            when (mode) {
+                DpiEvasionMode.ANF -> "mode=ANF(RTT-Adaptive Nested, jitter=${jitterMs.coerceIn(1, 5)}ms)"
+                DpiEvasionMode.TSFI -> "mode=TSFI(WebMorph + 2x HTTPS NoiseFlow)"
+                DpiEvasionMode.ANF_TSFI -> "mode=ANF+TSFI Hybrid(RTT-Adaptive Nested + WebMorph + NoiseFlow)"
+                else -> "mode=${mode.name}, frag=${fragmentSize}B, jitter=${jitterMs}ms"
+            }
         }
         onLog(
             LogLevel.INFO,
@@ -263,8 +509,100 @@ class PhoenixDpiEvasionProxy(
         if (!running.compareAndSet(true, false)) return
         runCatching { serverSocket?.close() }
         serverSocket = null
+        activeNoiseSockets.forEach { sock -> runCatching { sock.close() } }
+        activeNoiseSockets.clear()
         runCatching { pool?.shutdownNow() }
         pool = null
+    }
+
+    /**
+     * TSFI Layer 1: Spawns 2 lightweight background HTTPS Noise Flow workers bound directly to
+     * the carrier link (`protectSocket`), exchanging realistic small HTTPS cover requests with
+     * permitted domestic & global websites to mask Psiphon's statistical flow signature.
+     * Adapts duty cycle automatically: active during handshake burst (first 18s), then low-data
+     * periodic cover cadence so mobile data overhead stays minimal.
+     */
+    private fun startTsfiNoiseFlows(exec: ExecutorService) {
+        val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
+        repeat(2) { workerId ->
+            exec.execute {
+                // Stagger worker startup slightly so the two flows interleave naturally
+                if (workerId > 0) {
+                    runCatching { Thread.sleep(Random.nextLong(200L, 650L)) }
+                }
+                val readBuf = ByteArray(1024)
+                while (running.get() && !Thread.currentThread().isInterrupted) {
+                    val host = TSFI_NOISE_TARGETS[Random.nextInt(TSFI_NOISE_TARGETS.size)]
+                    var rawSock: Socket? = null
+                    var sslSock: SSLSocket? = null
+                    try {
+                        rawSock = Socket()
+                        protectSocket(rawSock)
+                        rawSock.tcpNoDelay = true
+                        activeNoiseSockets.add(rawSock)
+                        rawSock.connect(InetSocketAddress(host, 443), NOISE_CONNECT_TIMEOUT_MS)
+                        rawSock.soTimeout = NOISE_CONNECT_TIMEOUT_MS
+
+                        sslSock = sslFactory.createSocket(rawSock, host, 443, true) as SSLSocket
+                        activeNoiseSockets.add(sslSock)
+                        sslSock.soTimeout = NOISE_CONNECT_TIMEOUT_MS
+                        val params = sslSock.sslParameters
+                        params.serverNames = listOf(SNIHostName(host))
+                        sslSock.sslParameters = params
+                        sslSock.startHandshake()
+
+                        val ua = TSFI_USER_AGENTS[Random.nextInt(TSFI_USER_AGENTS.size)]
+                        val padLen = Random.nextInt(48, 320)
+                        val padChars = "a".repeat(padLen)
+                        val req = buildString {
+                            append("HEAD / HTTP/1.1\r\n")
+                            append("Host: ").append(host).append("\r\n")
+                            append("User-Agent: ").append(ua).append("\r\n")
+                            append("Accept: text/html,application/xhtml+xml,*/*;q=0.8\r\n")
+                            append("X-Client-Pad: ").append(padChars).append("\r\n")
+                            append("Connection: close\r\n\r\n")
+                        }.toByteArray(Charsets.US_ASCII)
+
+                        val out = sslSock.outputStream
+                        writeTsfiMorphedFrame(out, req, 0, req.size)
+
+                        // Read a small realistic response slice (max 2 KB) so downlink pattern looks like normal HTTPS
+                        val inp = sslSock.inputStream
+                        var totalRead = 0
+                        while (running.get() && totalRead < 2048) {
+                            val n = inp.read(readBuf)
+                            if (n <= 0) break
+                            totalRead += n
+                        }
+                    } catch (_: Exception) {
+                        // Ignore transient noise target failures silently
+                    } finally {
+                        sslSock?.let {
+                            activeNoiseSockets.remove(it)
+                            runCatching { it.close() }
+                        }
+                        rawSock?.let {
+                            activeNoiseSockets.remove(it)
+                            runCatching { it.close() }
+                        }
+                    }
+
+                    if (!running.get()) break
+                    val ageMs = System.currentTimeMillis() - startedAtMs.get()
+                    val sleepMs = if (ageMs < 18_000L) {
+                        Random.nextLong(550L, 1_350L)
+                    } else {
+                        Random.nextLong(3_200L, 6_800L)
+                    }
+                    try {
+                        Thread.sleep(sleepMs)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        break
+                    }
+                }
+            }
+        }
     }
 
     private fun acceptLoop(server: ServerSocket) {
@@ -310,29 +648,45 @@ class PhoenixDpiEvasionProxy(
             val (host, port) = splitHostPort(parts[1], 443)
             if (host.isBlank() || port !in 1..65535) return
 
+            val connSeq = connectionsHandled.getAndIncrement()
+            val (effMode, effFrag, effJitter) = resolveEffectiveProfile(connSeq)
+
             remote = Socket()
             protectSocket(remote)
             remote.tcpNoDelay = true
             remote.keepAlive = true
             runCatching {
-                remote.trafficClass = IPTOS_LOWDELAY
+                remote.trafficClass = if (effMode == DpiEvasionMode.ANF || effMode == DpiEvasionMode.ANF_TSFI) {
+                    ANF_DSCP_CLASSES[(connSeq % ANF_DSCP_CLASSES.size).toInt()]
+                } else {
+                    IPTOS_LOWDELAY
+                }
                 remote.sendBufferSize = 65_536
                 remote.receiveBufferSize = 131_072
             }
+
+            val connectStartNs = System.nanoTime()
             remote.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
+            val connectRttMs = ((System.nanoTime() - connectStartNs) / 1_000_000L).coerceAtLeast(1L)
 
             cout.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray(Charsets.US_ASCII))
             cout.flush()
             tunnelEstablished = true
 
-            val connSeq = connectionsHandled.getAndIncrement()
             client.soTimeout = 0
             remote.soTimeout = 0
 
-            relayWithDpiEvasion(client, cin, cout, remote, connSeq)
+            relayWithDpiEvasion(
+                client = client,
+                cin = cin,
+                cout = cout,
+                remote = remote,
+                effMode = effMode,
+                effFrag = effFrag,
+                effJitter = effJitter,
+                connectRttMs = connectRttMs,
+            )
         } catch (_: Exception) {
-            // Close client socket silently when a remote server IP is blocked/unreachable instead of
-            // returning HTTP 502 Bad Gateway, which Psiphon misinterprets as an upstream proxy failure.
             if (!tunnelEstablished) {
                 runCatching { client.close() }
             }
@@ -342,12 +696,23 @@ class PhoenixDpiEvasionProxy(
         }
     }
 
+    private fun resolveEffectiveProfile(connSeq: Long): Triple<DpiEvasionMode, Int, Int> {
+        return if (multiProfileRace) {
+            RACE_PROFILES[(connSeq % RACE_PROFILES.size).toInt()]
+        } else {
+            Triple(mode, fragmentSize, jitterMs)
+        }
+    }
+
     private fun relayWithDpiEvasion(
         client: Socket,
         cin: InputStream,
         cout: OutputStream,
         remote: Socket,
-        connSeq: Long,
+        effMode: DpiEvasionMode,
+        effFrag: Int,
+        effJitter: Int,
+        connectRttMs: Long,
     ) {
         val exec = pool ?: return
         val rout = remote.getOutputStream()
@@ -369,20 +734,35 @@ class PhoenixDpiEvasionProxy(
             }
         }
 
+        val useTsfiMorph = effMode == DpiEvasionMode.TSFI || effMode == DpiEvasionMode.ANF_TSFI
         try {
             val firstBuf = ByteArray(RELAY_BUFFER_SIZE)
             val firstLen = cin.read(firstBuf)
             if (firstLen > 0) {
-                writeFirstPacketWithEvasion(rout, firstBuf, firstLen, connSeq)
+                Companion.writeFirstPacketWithEvasion(
+                    out = rout,
+                    data = firstBuf,
+                    length = firstLen,
+                    mode = effMode,
+                    fragmentSize = effFrag,
+                    jitterMs = effJitter,
+                    connectRttMs = connectRttMs,
+                )
             }
 
             if (firstLen > 0) {
                 val buf = ByteArray(RELAY_BUFFER_SIZE)
+                var frameCount = 0
                 while (running.get()) {
                     val n = cin.read(buf)
                     if (n <= 0) break
-                    rout.write(buf, 0, n)
-                    rout.flush()
+                    if (useTsfiMorph && frameCount < TSFI_MORPH_FRAME_WINDOW) {
+                        writeTsfiMorphedFrame(rout, buf, 0, n)
+                        frameCount++
+                    } else {
+                        rout.write(buf, 0, n)
+                        rout.flush()
+                    }
                 }
             }
         } catch (_: Exception) {
@@ -392,22 +772,6 @@ class PhoenixDpiEvasionProxy(
             runCatching { downFuture.get(1_500L, java.util.concurrent.TimeUnit.MILLISECONDS) }
             downFuture.cancel(true)
         }
-    }
-
-    private fun writeFirstPacketWithEvasion(out: OutputStream, data: ByteArray, length: Int, connSeq: Long) {
-        val (effMode, effFrag, effJitter) = if (multiProfileRace) {
-            RACE_PROFILES[(connSeq % RACE_PROFILES.size).toInt()]
-        } else {
-            Triple(mode, fragmentSize, jitterMs)
-        }
-        Companion.writeFirstPacketWithEvasion(
-            out = out,
-            data = data,
-            length = length,
-            mode = effMode,
-            fragmentSize = effFrag,
-            jitterMs = effJitter,
-        )
     }
 
     private fun splitHostPort(authority: String, defaultPort: Int): Pair<String, Int> {
