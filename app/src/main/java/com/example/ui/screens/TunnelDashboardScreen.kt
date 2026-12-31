@@ -38,6 +38,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -52,6 +54,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -117,6 +120,7 @@ fun TunnelDashboardScreen(
     val strings = LocalAppStrings.current
     val cs = MaterialTheme.colorScheme
     var showRegionSheet by remember { mutableStateOf(false) }
+    var showKillServerConfirmDialog by remember { mutableStateOf(false) }
 
     val activeAccent by animateColorAsState(
         targetValue = when (telemetry.status) {
@@ -365,7 +369,7 @@ fun TunnelDashboardScreen(
                     }
 
                     OutlinedButton(
-                        onClick = onKillServer,
+                        onClick = { showKillServerConfirmDialog = true },
                         modifier = Modifier
                             .weight(1f)
                             .testTag("kill_server_button"),
@@ -1367,6 +1371,56 @@ fun TunnelDashboardScreen(
             }
         }
     }
+
+    if (showKillServerConfirmDialog) {
+        AlertDialog(
+            onDismissRequest = { showKillServerConfirmDialog = false },
+            icon = {
+                Icon(
+                    imageVector = PhoenixIcons.PowerOff,
+                    contentDescription = strings.killServerConfirmTitle,
+                    tint = cs.error,
+                )
+            },
+            title = {
+                Text(
+                    text = strings.killServerConfirmTitle,
+                    style = MaterialTheme.typography.titleLarge,
+                    color = cs.onSurface,
+                )
+            },
+            text = {
+                Text(
+                    text = strings.killServerConfirmMessage,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = cs.onSurfaceVariant,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showKillServerConfirmDialog = false
+                        onKillServer()
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = cs.error,
+                        contentColor = cs.onError,
+                    ),
+                    modifier = Modifier.testTag("confirm_kill_server_button"),
+                ) {
+                    Text(strings.killServerConfirmBtn)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showKillServerConfirmDialog = false },
+                    modifier = Modifier.testTag("cancel_kill_server_button"),
+                ) {
+                    Text(strings.cancel)
+                }
+            },
+        )
+    }
 }
 
 @Composable
@@ -1573,6 +1627,17 @@ private fun ConnectionStageBanner(
 
     val stageMessage = when (stage) {
         is ConnectionStage.Idle -> ""
+        is ConnectionStage.AssessingNetwork -> {
+            if (stage.networkType.isNotBlank() && stage.qualityLabel.isNotBlank()) {
+                if (stage.rttMs > 0L) {
+                    String.format(strings.stageAssessingNetworkResult, stage.networkType, stage.qualityLabel, stage.rttMs)
+                } else {
+                    "${strings.stageAssessingNetwork} (${stage.networkType} • ${stage.qualityLabel})"
+                }
+            } else {
+                strings.stageAssessingNetwork
+            }
+        }
         is ConnectionStage.CheckingCacheIps -> {
             val base = String.format(strings.stageCheckingCache, stage.ipCount)
             if (stage.bgScoutThreads > 0) "$base • +${stage.bgScoutThreads}T" else base
@@ -1618,6 +1683,10 @@ private fun ConnectionStageBanner(
             strings.stageSwitchingCountry,
             formatRegionLabel(stage.failedRegion),
         )
+        is ConnectionStage.Retrying -> String.format(
+            strings.stageRetrying,
+            stage.round,
+        )
         is ConnectionStage.Connected -> String.format(
             strings.stageConnectedSummary,
             formatChainLabel(stage.hop1Region, stage.regionCode),
@@ -1635,9 +1704,9 @@ private fun ConnectionStageBanner(
     val totalSteps = if (isDoubleHopEnabled || stage is ConnectionStage.ConnectingHop2) 6 else 5
 
     val currentStepIndex = when (stage) {
-        is ConnectionStage.CheckingCacheIps -> 1
+        is ConnectionStage.AssessingNetwork, is ConnectionStage.CheckingCacheIps -> 1
         is ConnectionStage.ConnectingCached -> 2
-        is ConnectionStage.CacheFallbackToAuto, is ConnectionStage.ScanningAkamai -> 3
+        is ConnectionStage.CacheFallbackToAuto, is ConnectionStage.ScanningAkamai, is ConnectionStage.Retrying -> 3
         is ConnectionStage.SelectingBestRoute -> 4
         is ConnectionStage.ConnectingRegion, is ConnectionStage.SwitchingCountry -> 5
         is ConnectionStage.ConnectingHop2 -> 6

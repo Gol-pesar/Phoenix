@@ -641,6 +641,13 @@ fun PhoenixApp(
                                                 }
                                             }
                                         },
+                                        onResetAllSettings = {
+                                            viewModel.resetAllSettings {
+                                                coroutineScope.launch {
+                                                    snackbarHostState.showSnackbar(strings.resetSettingsToast)
+                                                }
+                                            }
+                                        },
                                         onSelectLanguagePreference = { pref -> viewModel.setLanguagePreference(pref) },
                                         onSelectThemeMode = { mode -> viewModel.setThemeMode(mode) },
                                         onSelectColorPalette = { palette -> viewModel.setColorPalette(palette) },

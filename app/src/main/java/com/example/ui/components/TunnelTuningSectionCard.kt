@@ -78,7 +78,7 @@ fun TunnelTuningSectionCard(
         dpiMode != DpiEvasionMode.OFF ||
         selectedProtocol != TunnelProtocolPreset.AUTO ||
         selectedTls != TlsProfilePreset.AUTO ||
-        latencyMultiplier > 1.05f ||
+        latencyMultiplier < 2.95f ||
         disableTimeouts
 
     Surface(

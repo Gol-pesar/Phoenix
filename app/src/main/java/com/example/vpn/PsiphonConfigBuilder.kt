@@ -393,6 +393,9 @@ object PsiphonConfigBuilder {
             "LimitTunnelProtocols",
             JSONArray(listOf("OSSH", "SSH", "TLS-OSSH", "UNFRONTED-MEEK-HTTPS-OSSH", "UNFRONTED-MEEK-OSSH")),
         )
+        if (settings.networkLatencyMultiplier > 1.05f) {
+            root.put("NetworkLatencyMultiplier", settings.networkLatencyMultiplier.toDouble())
+        }
         root.put("TunnelPoolSize", 2)
         root.put("ConnectionWorkerPoolSize", 64)
         root.put("EmitDiagnosticNotices", false)

@@ -469,7 +469,7 @@ data class PhoenixSettings(
     val dpiFragmentSize: Int = 12,
     val dpiFragmentJitterMs: Int = 2,
     val dpiAutoTlsRotate: Boolean = true,
-    val networkLatencyMultiplier: Float = 1.0f,
+    val networkLatencyMultiplier: Float = 3.0f,
     val disableTimeouts: Boolean = false,
     val customPsiphonConfigJson: String = "",
     val embeddedServerEntries: String = "",
@@ -609,7 +609,7 @@ data class CachedAutoStrategy(
                     frontingCleanIp = obj.optString("frontingCleanIp", ""),
                     tunnelProtocolPreset = TunnelProtocolPreset.fromName(obj.optString("tunnelProtocolPreset")),
                     tlsProfilePreset = TlsProfilePreset.fromName(obj.optString("tlsProfilePreset")),
-                    networkLatencyMultiplier = obj.optDouble("networkLatencyMultiplier", 1.0).toFloat().coerceIn(1.0f, 3.0f),
+                    networkLatencyMultiplier = obj.optDouble("networkLatencyMultiplier", 3.0).toFloat().coerceIn(1.0f, 3.0f),
                     disableTimeouts = obj.optBoolean("disableTimeouts", false),
                     lastConnectedRegion = obj.optString("lastConnectedRegion", "").trim().uppercase(),
                     dpiEvasionMode = DpiEvasionMode.fromKey(obj.optString("dpiEvasionMode", DpiEvasionMode.FRAGMENT.key)),
@@ -623,6 +623,11 @@ data class CachedAutoStrategy(
 
 sealed class ConnectionStage {
     data object Idle : ConnectionStage()
+    data class AssessingNetwork(
+        val networkType: String = "",
+        val qualityLabel: String = "",
+        val rttMs: Long = 0L,
+    ) : ConnectionStage()
     data class CheckingCacheIps(
         val ipCount: Int,
         val bgScoutThreads: Int = 0,
@@ -654,6 +659,10 @@ sealed class ConnectionStage {
         val ipCount: Int,
     ) : ConnectionStage()
     data class SwitchingCountry(val failedRegion: String) : ConnectionStage()
+    data class Retrying(
+        val round: Int,
+        val reason: String = "",
+    ) : ConnectionStage()
     data class ConnectingHop2(
         val hop1Region: String,
         val targetRegion: String,

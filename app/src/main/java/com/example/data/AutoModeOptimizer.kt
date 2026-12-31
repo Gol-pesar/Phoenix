@@ -2,7 +2,9 @@ package com.example.data
 
 import android.app.ActivityManager
 import android.content.Context
+import android.net.ConnectivityManager
 import android.net.Network
+import android.net.NetworkCapabilities
 import com.example.model.AkamaiIpRanges
 import com.example.model.DpiEvasionMode
 import com.example.model.FrontingCdnProvider
@@ -56,6 +58,47 @@ data class AutoModeStrategy(
     val discoveredCleanIps: Int = 0,
 )
 
+enum class NetworkQualityGrade(val label: String) {
+    EXCELLENT("Excellent"),
+    GOOD("Good"),
+    MODERATE("Moderate"),
+    POOR("Poor / Throttled"),
+    OFFLINE("Offline"),
+}
+
+data class NetworkQualityReport(
+    val transportLabel: String,
+    val isMetered: Boolean,
+    val hasInternet: Boolean,
+    val downBandwidthKbps: Int,
+    val dnsLatencyMs: Long,
+    val edgeRttMs: Long,
+    val jitterMs: Long,
+    val packetLossPercent: Int,
+    val dpiInterferenceDetected: Boolean,
+    val grade: NetworkQualityGrade,
+    val recommendedTunnels: Int,
+    val recommendedScanThreads: Int,
+    val recommendedProbeTimeoutMs: Int,
+    val recommendedAttemptTimeoutMs: Long,
+    val recommendedDpiMode: DpiEvasionMode,
+    val recommendedFragmentSize: Int,
+    val recommendedJitterMs: Int,
+    val recommendedProtocolPreset: TunnelProtocolPreset,
+    val recommendedLatencyMultiplier: Float = 3.0f,
+) {
+    fun summaryLine(): String = buildString {
+        append(transportLabel)
+        append(" • ")
+        append(grade.label)
+        if (edgeRttMs in 1L..9_999L) append(" (RTT=${edgeRttMs}ms, Jitter=${jitterMs}ms)")
+        if (dnsLatencyMs in 1L..9_999L) append(" | DNS=${dnsLatencyMs}ms")
+        if (packetLossPercent > 0) append(" | Loss=${packetLossPercent}%")
+        if (dpiInterferenceDetected) append(" | DPI=Active")
+        append(" → Tunnels=${recommendedTunnels}x, Scan=${recommendedScanThreads}T, DPI=${recommendedDpiMode.name}, LatMult=${recommendedLatencyMultiplier}x")
+    }
+}
+
 data class AutoDiscoveryResult(
     val strategies: List<AutoModeStrategy>,
     val discoveredHits: List<ScannedIpResult>,
@@ -63,6 +106,7 @@ data class AutoDiscoveryResult(
     val scannedCount: Int,
     val totalCount: Int,
     val optimalDpiProfile: OptimalDpiProfile? = null,
+    val networkReport: NetworkQualityReport? = null,
 )
 
 data class DeviceCapabilityProfile(
@@ -95,6 +139,7 @@ object AutoModeOptimizer {
     private const val FALLBACK_SWEEP_BUDGET_MS = 1_150L
     private const val CACHE_VERIFY_TIMEOUT_MS = 1_000
     private const val PRESCAN_FRESH_TTL_MS = 90_000L
+    const val MAX_LATENCY_MULTIPLIER = 3.0f
 
     private data class DirectProbeResult(
         val reachable: Boolean,
@@ -199,6 +244,228 @@ object AutoModeOptimizer {
         val res = lastPrescanResult ?: return null
         val age = System.currentTimeMillis() - lastPrescanTimestampMs
         return if (age in 0L..maxAgeMs && res.discoveredHits.isNotEmpty()) res else null
+    }
+
+    fun clearPrescanCache() {
+        lastPrescanResult = null
+        lastPrescanTimestampMs = 0L
+    }
+
+    /**
+     * Spawns 4 dedicated concurrent assessment threads on Connect tap when Auto Mode is enabled:
+     * 1) Active link transport & bandwidth/metered capabilities (Wi-Fi / Cellular / Ethernet)
+     * 2) Multi-domain DNS resolution speed & reachability
+     * 3) Dual TCP+TLS edge RTT, jitter & packet-loss estimation
+     * 4) Plain-SNI vs Direct-IP DPI/throttling interference detection
+     *
+     * Synthesizes a [NetworkQualityReport] that automatically selects optimal scan threads,
+     * timeouts, DPI evasion profile, tunnel count, and maximum NetworkLatencyMultiplier (3.0x).
+     */
+    suspend fun assessNetworkQuality(
+        context: Context,
+        baseSettings: PhoenixSettings,
+    ): NetworkQualityReport {
+        val profile = detectDeviceProfile(context)
+        val dispatcher = getCacheVerifyDispatcher()
+        val directNetwork = NetworkUtils.findDirectPhysicalNetwork(context)
+        val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
+
+        val transportLabelRef = AtomicReference("Unknown")
+        val isMeteredRef = AtomicBoolean(false)
+        val hasInternetRef = AtomicBoolean(true)
+        val downKbpsRef = AtomicInteger(0)
+
+        val dnsLatencyRef = AtomicLong(-1L)
+        val edgeRtts = ConcurrentLinkedQueue<Long>()
+        val edgeAttempts = AtomicInteger(0)
+        val dpiInterferenceRef = AtomicBoolean(false)
+
+        withTimeoutOrNull(950L) {
+            coroutineScope {
+                // Thread 1: Inspect Android network transport, bandwidth & offline status
+                launch(dispatcher) {
+                    runCatching {
+                        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                        val net = directNetwork ?: cm?.activeNetwork
+                        val caps = net?.let { cm?.getNetworkCapabilities(it) }
+                        if (caps == null) {
+                            hasInternetRef.set(false)
+                            transportLabelRef.set("Offline")
+                        } else {
+                            hasInternetRef.set(caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET))
+                            isMeteredRef.set(!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED))
+                            downKbpsRef.set(caps.linkDownstreamBandwidthKbps.coerceAtLeast(0))
+                            val label = when {
+                                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "Ethernet"
+                                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
+                                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> {
+                                    if (caps.linkDownstreamBandwidthKbps >= 50_000) "5G/LTE" else "Mobile"
+                                }
+                                else -> "ActiveNet"
+                            }
+                            transportLabelRef.set(label)
+                        }
+                    }
+                }
+
+                // Thread 2: Measure real DNS responsiveness across major CDN hosts
+                launch(dispatcher) {
+                    val hosts = listOf("www.apple.com", "www.adobe.com", "www.cloudflare.com")
+                    var bestDns = Long.MAX_VALUE
+                    for (host in hosts) {
+                        coroutineContext.ensureActive()
+                        val t0 = System.currentTimeMillis()
+                        val ok = runCatching {
+                            if (directNetwork != null) {
+                                directNetwork.getAllByName(host).isNotEmpty()
+                            } else {
+                                InetAddress.getAllByName(host).isNotEmpty()
+                            }
+                        }.getOrDefault(false)
+                        if (ok) {
+                            val dt = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
+                            if (dt < bestDns) bestDns = dt
+                            break
+                        }
+                    }
+                    if (bestDns < Long.MAX_VALUE) {
+                        dnsLatencyRef.set(bestDns)
+                    }
+                }
+
+                // Thread 3: Measure TCP edge RTT, jitter & packet loss across 3 fast edge probes
+                launch(dispatcher) {
+                    val probes = listOf(
+                        "1.1.1.1" to 443,
+                        "8.8.8.8" to 443,
+                        "23.212.248.10" to 443,
+                    )
+                    coroutineScope {
+                        probes.map { (host, port) ->
+                            launch(dispatcher) {
+                                edgeAttempts.incrementAndGet()
+                                val t0 = System.currentTimeMillis()
+                                val ok = runCatching {
+                                    val sock = directNetwork?.socketFactory?.createSocket() ?: Socket()
+                                    sock.use { s ->
+                                        s.tcpNoDelay = true
+                                        s.connect(InetSocketAddress(host, port), 750)
+                                    }
+                                    true
+                                }.getOrDefault(false)
+                                if (ok) {
+                                    edgeRtts.add((System.currentTimeMillis() - t0).coerceAtLeast(1L))
+                                }
+                            }
+                        }.forEach { it.join() }
+                    }
+                }
+
+                // Thread 4: Detect active DPI / SNI throttling (compare direct TLS vs SNI handshake)
+                launch(dispatcher) {
+                    val sniBlocked = runCatching {
+                        val sock = directNetwork?.socketFactory?.createSocket() ?: Socket()
+                        sock.use { tcp ->
+                            tcp.tcpNoDelay = true
+                            tcp.connect(InetSocketAddress("1.1.1.1", 443), 650)
+                            tcp.soTimeout = 650
+                            val ssl = sslFactory.createSocket(tcp, "www.google.com", 443, true) as SSLSocket
+                            ssl.use { s ->
+                                s.soTimeout = 650
+                                val p = s.sslParameters
+                                p.serverNames = listOf(SNIHostName("www.google.com"))
+                                s.sslParameters = p
+                                s.startHandshake()
+                            }
+                        }
+                        false
+                    }.getOrDefault(true)
+                    dpiInterferenceRef.set(sniBlocked)
+                }
+            }
+        }
+
+        val rttList = edgeRtts.toList().sorted()
+        val avgRtt = if (rttList.isNotEmpty()) rttList.average().toLong() else -1L
+        val jitter = if (rttList.size >= 2) (rttList.last() - rttList.first()).coerceAtLeast(0L) else 0L
+        val attempted = edgeAttempts.get().coerceAtLeast(1)
+        val lossPct = (((attempted - rttList.size).coerceAtLeast(0) * 100) / attempted).coerceIn(0, 100)
+        val dnsMs = dnsLatencyRef.get()
+        val dpiDetected = dpiInterferenceRef.get()
+        val hasNet = hasInternetRef.get() || rttList.isNotEmpty() || dnsMs > 0L
+        val isMetered = isMeteredRef.get()
+
+        val grade = when {
+            !hasNet -> NetworkQualityGrade.OFFLINE
+            avgRtt in 1L..160L && lossPct == 0 && jitter <= 60L -> NetworkQualityGrade.EXCELLENT
+            avgRtt in 1L..340L && lossPct <= 35 -> NetworkQualityGrade.GOOD
+            avgRtt in 1L..650L || (dnsMs in 1L..600L && lossPct <= 67) -> NetworkQualityGrade.MODERATE
+            else -> NetworkQualityGrade.POOR
+        }
+
+        val userScanThreads = baseSettings.ipScanConcurrency.coerceIn(20, 500)
+        val recommendedScanThreads = when (grade) {
+            NetworkQualityGrade.EXCELLENT -> userScanThreads
+            NetworkQualityGrade.GOOD -> userScanThreads.coerceAtMost(260)
+            NetworkQualityGrade.MODERATE -> userScanThreads.coerceAtMost(200)
+            NetworkQualityGrade.POOR -> userScanThreads.coerceAtMost(140)
+            NetworkQualityGrade.OFFLINE -> userScanThreads.coerceAtMost(100)
+        }.coerceAtLeast(40)
+
+        val recommendedTunnels = when (grade) {
+            NetworkQualityGrade.EXCELLENT -> profile.maxParallelTunnels.coerceAtMost(4)
+            NetworkQualityGrade.GOOD -> if (isMetered) 3 else profile.maxParallelTunnels.coerceAtMost(4)
+            NetworkQualityGrade.MODERATE -> 3
+            NetworkQualityGrade.POOR, NetworkQualityGrade.OFFLINE -> 2
+        }.coerceIn(2, profile.maxParallelTunnels)
+
+        val recommendedProbeTimeoutMs = when (grade) {
+            NetworkQualityGrade.EXCELLENT, NetworkQualityGrade.GOOD -> PROBE_TIMEOUT_MS
+            NetworkQualityGrade.MODERATE -> 1_150
+            NetworkQualityGrade.POOR, NetworkQualityGrade.OFFLINE -> 1_350
+        }
+
+        val recommendedAttemptTimeoutMs = when (grade) {
+            NetworkQualityGrade.EXCELLENT -> 5_200L
+            NetworkQualityGrade.GOOD -> 6_200L
+            NetworkQualityGrade.MODERATE -> 7_500L
+            NetworkQualityGrade.POOR, NetworkQualityGrade.OFFLINE -> 9_000L
+        }
+
+        val (recDpiMode, recFragSize, recJitterMs) = when {
+            grade == NetworkQualityGrade.POOR && dpiDetected -> Triple(DpiEvasionMode.STEALTH, 12, 1)
+            dpiDetected -> Triple(DpiEvasionMode.FRAGMENT, 24, 0)
+            grade == NetworkQualityGrade.MODERATE -> Triple(DpiEvasionMode.FRAGMENT, 32, 0)
+            else -> Triple(DpiEvasionMode.FRAGMENT, 32, 0)
+        }
+
+        val recommendedProtocol = if (grade == NetworkQualityGrade.POOR && lossPct >= 60) {
+            TunnelProtocolPreset.AUTO
+        } else {
+            TunnelProtocolPreset.FRONTED_MEEK
+        }
+
+        return NetworkQualityReport(
+            transportLabel = transportLabelRef.get(),
+            isMetered = isMetered,
+            hasInternet = hasNet,
+            downBandwidthKbps = downKbpsRef.get(),
+            dnsLatencyMs = dnsMs,
+            edgeRttMs = avgRtt,
+            jitterMs = jitter,
+            packetLossPercent = lossPct,
+            dpiInterferenceDetected = dpiDetected,
+            grade = grade,
+            recommendedTunnels = recommendedTunnels,
+            recommendedScanThreads = recommendedScanThreads,
+            recommendedProbeTimeoutMs = recommendedProbeTimeoutMs,
+            recommendedAttemptTimeoutMs = recommendedAttemptTimeoutMs,
+            recommendedDpiMode = recDpiMode,
+            recommendedFragmentSize = recFragSize,
+            recommendedJitterMs = recJitterMs,
+            recommendedProtocolPreset = recommendedProtocol,
+            recommendedLatencyMultiplier = MAX_LATENCY_MULTIPLIER,
+        )
     }
 
     private fun detectSafeSocketConcurrencyCeiling(): Int {
@@ -348,15 +615,18 @@ object AutoModeOptimizer {
     suspend fun discoverRankedStrategies(
         context: Context,
         baseSettings: PhoenixSettings,
+        networkReport: NetworkQualityReport? = null,
         onScanProgress: ((scanned: Int, total: Int, cleanFound: Int, threads: Int, bestLatencyMs: Long, liveHits: List<ScannedIpResult>) -> Unit)? = null,
     ): AutoDiscoveryResult {
         val profile = detectDeviceProfile(context)
-        val effectiveThreads = baseSettings.ipScanConcurrency.coerceIn(20, 500)
+        val effectiveThreads = (networkReport?.recommendedScanThreads ?: baseSettings.ipScanConcurrency).coerceIn(20, 500)
+        val effectiveProbeTimeoutMs = (networkReport?.recommendedProbeTimeoutMs ?: PROBE_TIMEOUT_MS).coerceIn(800, 1_500)
+        val effectiveSweepBudgetMs = (effectiveProbeTimeoutMs.toLong() + 200L).coerceAtLeast(AKAMAI_SWEEP_BUDGET_MS)
         val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
         val directNetwork = NetworkUtils.findDirectPhysicalNetwork(context)
         val probeDispatcher = getFreshScoutDispatcher(effectiveThreads)
 
-        // Phase 1 (Exclusive Top Priority): Single-wave 1-second burst across user's 266 Akamai ranges
+        // Phase 1 (Exclusive Top Priority): Single-wave burst across user's 266 Akamai ranges
         val akamaiCidrsShuffled = (AkamaiIpRanges.PRIORITY_CIDRS.shuffled() + AkamaiIpRanges.ALL_CIDRS.shuffled())
             .distinct()
         val akamaiSamples = FrontingIpScanner.sampleIpsPer24(
@@ -371,7 +641,7 @@ object AutoModeOptimizer {
             emptySni = false,
             meekFrontingHost = "",
             maxTargets = totalTargets,
-            timeoutMs = PROBE_TIMEOUT_MS,
+            timeoutMs = effectiveProbeTimeoutMs,
             concurrency = effectiveThreads,
             directNetwork = directNetwork,
         )
@@ -389,7 +659,7 @@ object AutoModeOptimizer {
 
         onScanProgress?.invoke(0, totalTargets, 0, effectiveThreads, 0L, emptyList())
 
-        withTimeoutOrNull(AKAMAI_SWEEP_BUDGET_MS) {
+        withTimeoutOrNull(effectiveSweepBudgetMs) {
             coroutineScope {
                 val workerJobs = akamaiSamples.map { (ip, cidr) ->
                     launch(probeDispatcher) {
@@ -483,12 +753,13 @@ object AutoModeOptimizer {
                 sslFactory = sslFactory,
             )
             val result = AutoDiscoveryResult(
-                strategies = buildAkamaiPriorityStrategies(baseSettings, akamaiHits, profile, optimalDpi),
+                strategies = buildAkamaiPriorityStrategies(baseSettings, akamaiHits, profile, optimalDpi, networkReport),
                 discoveredHits = akamaiHits,
                 bestLatencyMs = minOf(finalBestMs, optimalDpi.latencyMs.takeIf { it in 1L..5_000L } ?: finalBestMs),
                 scannedCount = finalScanned,
                 totalCount = totalTargets,
                 optimalDpiProfile = optimalDpi,
+                networkReport = networkReport,
             )
             lastPrescanResult = result
             lastPrescanTimestampMs = System.currentTimeMillis()
@@ -586,12 +857,14 @@ object AutoModeOptimizer {
                 cdnGroups = cdnGroups,
                 profile = profile,
                 optimalDpi = optimalFallbackDpi,
+                networkReport = networkReport,
             ),
             discoveredHits = allFallbackHits,
             bestLatencyMs = fallbackBestMs,
             scannedCount = finalScanned,
             totalCount = totalTargets,
             optimalDpiProfile = optimalFallbackDpi,
+            networkReport = networkReport,
         )
         if (allFallbackHits.isNotEmpty()) {
             lastPrescanResult = result
@@ -687,16 +960,19 @@ object AutoModeOptimizer {
         akamaiHits: List<ScannedIpResult>,
         profile: DeviceCapabilityProfile,
         optimalDpi: OptimalDpiProfile? = null,
+        networkReport: NetworkQualityReport? = null,
     ): List<AutoModeStrategy> {
         val clusterHits = akamaiHits.filter { it.isClusterMatch }
         val rankedPool = if (clusterHits.isNotEmpty()) clusterHits else akamaiHits
 
         val selectedIps = selectLowPingCleanPool(rankedPool, profile)
         val bestMs = rankedPool.first().latencyMs
-        val tunnelPoolCount = selectedIps.size.coerceIn(2, profile.maxParallelTunnels)
-        val dpiMode = optimalDpi?.mode ?: baseSettings.dpiEvasionMode
-        val dpiFrag = optimalDpi?.fragmentSize ?: baseSettings.dpiFragmentSize
-        val dpiJitter = optimalDpi?.jitterMs ?: baseSettings.dpiFragmentJitterMs
+        val targetTunnels = networkReport?.recommendedTunnels ?: profile.maxParallelTunnels
+        val tunnelPoolCount = selectedIps.size.coerceIn(2, targetTunnels.coerceAtMost(profile.maxParallelTunnels))
+        val dpiMode = optimalDpi?.mode ?: networkReport?.recommendedDpiMode ?: baseSettings.dpiEvasionMode
+        val dpiFrag = optimalDpi?.fragmentSize ?: networkReport?.recommendedFragmentSize ?: baseSettings.dpiFragmentSize
+        val dpiJitter = optimalDpi?.jitterMs ?: networkReport?.recommendedJitterMs ?: baseSettings.dpiFragmentJitterMs
+        val primaryProtocol = networkReport?.recommendedProtocolPreset ?: TunnelProtocolPreset.FRONTED_MEEK
 
         // Strategy 1 (Primary Akamai Dual-Front — TCP-first FRONTED-MEEK + lowest-latency DPI fragment):
         val akamaiPrimary = AutoModeStrategy(
@@ -712,12 +988,12 @@ object AutoModeOptimizer {
                 frontingSniDomain = FrontingCdnProvider.AKAMAI.defaultSni, // www.apple.com
                 frontingEmptySni = false,
                 frontingCleanIp = selectedIps.joinToString("\n"),
-                tunnelProtocolPreset = TunnelProtocolPreset.FRONTED_MEEK,
+                tunnelProtocolPreset = primaryProtocol,
                 tlsProfilePreset = TlsProfilePreset.RANDOMIZED,
                 dpiEvasionMode = dpiMode,
                 dpiFragmentSize = dpiFrag,
                 dpiFragmentJitterMs = dpiJitter,
-                networkLatencyMultiplier = 1.0f,
+                networkLatencyMultiplier = MAX_LATENCY_MULTIPLIER,
                 disableTimeouts = false,
             ),
         )
@@ -735,7 +1011,7 @@ object AutoModeOptimizer {
             settings = akamaiPrimary.settings.copy(
                 frontingSniDomain = altSni1,
                 dpiEvasionMode = if (dpiMode == DpiEvasionMode.OFF) DpiEvasionMode.FRAGMENT else dpiMode,
-                networkLatencyMultiplier = 1.1f,
+                networkLatencyMultiplier = MAX_LATENCY_MULTIPLIER,
             ),
         )
 
@@ -750,7 +1026,7 @@ object AutoModeOptimizer {
                 dpiEvasionMode = DpiEvasionMode.STEALTH,
                 dpiFragmentSize = 8,
                 dpiFragmentJitterMs = 2,
-                networkLatencyMultiplier = 1.3f,
+                networkLatencyMultiplier = MAX_LATENCY_MULTIPLIER,
                 disableTimeouts = false,
             ),
         )
@@ -764,11 +1040,13 @@ object AutoModeOptimizer {
         cdnGroups: List<CdnProbeGroup>,
         profile: DeviceCapabilityProfile,
         optimalDpi: OptimalDpiProfile? = null,
+        networkReport: NetworkQualityReport? = null,
     ): List<AutoModeStrategy> {
         val strategies = mutableListOf<AutoModeStrategy>()
-        val dpiMode = optimalDpi?.mode ?: baseSettings.dpiEvasionMode
-        val dpiFrag = optimalDpi?.fragmentSize ?: baseSettings.dpiFragmentSize
-        val dpiJitter = optimalDpi?.jitterMs ?: baseSettings.dpiFragmentJitterMs
+        val dpiMode = optimalDpi?.mode ?: networkReport?.recommendedDpiMode ?: baseSettings.dpiEvasionMode
+        val dpiFrag = optimalDpi?.fragmentSize ?: networkReport?.recommendedFragmentSize ?: baseSettings.dpiFragmentSize
+        val dpiJitter = optimalDpi?.jitterMs ?: networkReport?.recommendedJitterMs ?: baseSettings.dpiFragmentJitterMs
+        val targetTunnels = networkReport?.recommendedTunnels ?: profile.maxParallelTunnels
 
         val rankedCdns = cdnGroups.sortedWith(
             compareByDescending<CdnProbeGroup> { it.clusterHits.size >= 2 }
@@ -779,7 +1057,7 @@ object AutoModeOptimizer {
         val cdnStrategies = rankedCdns.take(2).mapIndexed { idx, group ->
             val ranked = if (group.clusterHits.isNotEmpty()) group.clusterHits else group.hits
             val selectedIps = selectLowPingCleanPool(ranked, profile)
-            val poolCount = selectedIps.size.coerceIn(2, profile.maxParallelTunnels)
+            val poolCount = selectedIps.size.coerceIn(2, targetTunnels.coerceAtMost(profile.maxParallelTunnels))
             AutoModeStrategy(
                 name = "${group.provider.label} Turbo Race ${poolCount}x (${selectedIps.size} IPs)",
                 scoreMs = group.bestLatencyMs,
@@ -798,7 +1076,7 @@ object AutoModeOptimizer {
                     dpiEvasionMode = dpiMode,
                     dpiFragmentSize = dpiFrag,
                     dpiFragmentJitterMs = dpiJitter,
-                    networkLatencyMultiplier = 1.0f,
+                    networkLatencyMultiplier = MAX_LATENCY_MULTIPLIER,
                     disableTimeouts = false,
                 ),
             )
@@ -808,14 +1086,14 @@ object AutoModeOptimizer {
 
         strategies.add(
             AutoModeStrategy(
-                name = "Psiphon Full Adaptive ${profile.maxParallelTunnels.coerceAtMost(8)}x",
+                name = "Psiphon Full Adaptive ${targetTunnels.coerceAtMost(8)}x",
                 scoreMs = if (directProbe.reachable) directProbe.latencyMs else 1_200L,
                 discoveredCleanIps = 0,
                 settings = baseSettings.copy(
                     domainFrontingEnabled = true,
                     ipFrontingEnabled = true,
                     multiConnectionEnabled = true,
-                    multiConnectionCount = profile.maxParallelTunnels.coerceAtMost(8),
+                    multiConnectionCount = targetTunnels.coerceAtMost(8),
                     frontingCdnProvider = FrontingCdnProvider.AKAMAI,
                     frontingSniDomain = FrontingCdnProvider.AKAMAI.defaultSni,
                     frontingEmptySni = false,
@@ -824,7 +1102,7 @@ object AutoModeOptimizer {
                     dpiEvasionMode = dpiMode,
                     dpiFragmentSize = dpiFrag,
                     dpiFragmentJitterMs = dpiJitter,
-                    networkLatencyMultiplier = 1.1f,
+                    networkLatencyMultiplier = MAX_LATENCY_MULTIPLIER,
                     disableTimeouts = false,
                 ),
             ),

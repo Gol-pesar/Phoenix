@@ -36,6 +36,7 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -185,6 +186,7 @@ fun ProxySettingsScreen(
     onImportCoreFile: (uri: Uri, isServerEntriesFile: Boolean) -> Unit,
     onImportConfigUrl: (url: String, onDone: (Boolean) -> Unit) -> Unit,
     onResetPsiphonCache: () -> Unit,
+    onResetAllSettings: () -> Unit,
     onSelectLanguagePreference: (LanguagePreference) -> Unit,
     onSelectThemeMode: (ThemeMode) -> Unit,
     onSelectColorPalette: (PhoenixColorPalette) -> Unit,
@@ -233,6 +235,7 @@ fun ProxySettingsScreen(
 
     var showCoreConfigDialog by remember { mutableStateOf(false) }
     var showImportUrlDialog by remember { mutableStateOf(false) }
+    var showResetSettingsDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         onRefreshLanIp()
@@ -254,12 +257,43 @@ fun ProxySettingsScreen(
                     .padding(top = 12.dp, bottom = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Text(
-                    text = strings.settingsScreenTitle,
-                    style = MaterialTheme.typography.headlineMedium,
-                    color = cs.onSurface,
-                    modifier = Modifier.padding(horizontal = 20.dp),
-                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = strings.settingsScreenTitle,
+                        style = MaterialTheme.typography.headlineMedium,
+                        color = cs.onSurface,
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedButton(
+                        onClick = { showResetSettingsDialog = true },
+                        shape = RoundedCornerShape(50),
+                        border = BorderStroke(1.dp, cs.error.copy(alpha = 0.55f)),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            contentColor = cs.error,
+                        ),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        modifier = Modifier.testTag("header_reset_settings_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = strings.resetSettingsBtn,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            text = strings.resetSettingsBtn,
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
 
                 LazyRow(
                     contentPadding = PaddingValues(horizontal = 18.dp),
@@ -1739,6 +1773,23 @@ fun ProxySettingsScreen(
                                         Spacer(Modifier.width(6.dp))
                                         Text(strings.resetCacheBtn, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     }
+
+                                    OutlinedButton(
+                                        onClick = { showResetSettingsDialog = true },
+                                        border = BorderStroke(1.dp, cs.error.copy(alpha = 0.6f)),
+                                        colors = ButtonDefaults.outlinedButtonColors(
+                                            contentColor = cs.error,
+                                        ),
+                                        modifier = Modifier.testTag("core_reset_settings_button"),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Refresh,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(strings.resetSettingsBtn, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
                                 }
 
                                 TextButton(
@@ -1879,6 +1930,56 @@ fun ProxySettingsScreen(
                 TextButton(
                     onClick = { showImportUrlDialog = false },
                     enabled = !isFetching,
+                ) {
+                    Text(strings.cancel)
+                }
+            },
+        )
+    }
+
+    if (showResetSettingsDialog) {
+        AlertDialog(
+            onDismissRequest = { showResetSettingsDialog = false },
+            icon = {
+                Icon(
+                    imageVector = Icons.Rounded.Refresh,
+                    contentDescription = strings.resetSettingsConfirmTitle,
+                    tint = cs.error,
+                )
+            },
+            title = {
+                Text(
+                    text = strings.resetSettingsConfirmTitle,
+                    style = MaterialTheme.typography.titleLarge,
+                    color = cs.onSurface,
+                )
+            },
+            text = {
+                Text(
+                    text = strings.resetSettingsConfirmMessage,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = cs.onSurfaceVariant,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showResetSettingsDialog = false
+                        onResetAllSettings()
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = cs.error,
+                        contentColor = cs.onError,
+                    ),
+                    modifier = Modifier.testTag("confirm_reset_settings_button"),
+                ) {
+                    Text(strings.resetSettingsConfirmBtn)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showResetSettingsDialog = false },
+                    modifier = Modifier.testTag("cancel_reset_settings_button"),
                 ) {
                     Text(strings.cancel)
                 }

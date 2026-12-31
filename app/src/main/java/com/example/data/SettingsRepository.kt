@@ -183,7 +183,7 @@ class SettingsRepository(private val context: Context) {
             dpiFragmentSize = (prefs[Keys.DPI_FRAGMENT_SIZE] ?: 12).coerceIn(4, 32),
             dpiFragmentJitterMs = (prefs[Keys.DPI_FRAGMENT_JITTER_MS] ?: 2).coerceIn(0, 10),
             dpiAutoTlsRotate = prefs[Keys.DPI_AUTO_TLS_ROTATE] ?: true,
-            networkLatencyMultiplier = (prefs[Keys.NETWORK_LATENCY_MULTIPLIER] ?: 1.0f).coerceIn(1.0f, 3.0f),
+            networkLatencyMultiplier = (prefs[Keys.NETWORK_LATENCY_MULTIPLIER] ?: 3.0f).coerceIn(1.0f, 3.0f),
             disableTimeouts = prefs[Keys.DISABLE_TIMEOUTS] ?: false,
             customPsiphonConfigJson = prefs[Keys.CUSTOM_CONFIG_JSON] ?: "",
             embeddedServerEntries = prefs[Keys.EMBEDDED_SERVER_ENTRIES] ?: "",
@@ -527,6 +527,12 @@ class SettingsRepository(private val context: Context) {
         context.phoenixDataStore.edit { prefs ->
             prefs[Keys.CUSTOM_CONFIG_JSON] = configJson
             prefs[Keys.EMBEDDED_SERVER_ENTRIES] = serverEntries
+        }
+    }
+
+    suspend fun resetAllSettings() {
+        context.phoenixDataStore.edit { prefs ->
+            prefs.clear()
         }
     }
 }

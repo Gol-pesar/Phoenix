@@ -281,6 +281,18 @@ interface PhoenixStrings {
     val guidePerformanceBody: String
     val guideTroubleshootTitle: String
     val guideTroubleshootBody: String
+    // Kill Server confirmation, Reset Settings & Network Quality / Retry stages
+    val killServerConfirmTitle: String
+    val killServerConfirmMessage: String
+    val killServerConfirmBtn: String
+    val resetSettingsBtn: String
+    val resetSettingsConfirmTitle: String
+    val resetSettingsConfirmMessage: String
+    val resetSettingsConfirmBtn: String
+    val resetSettingsToast: String
+    val stageAssessingNetwork: String
+    val stageAssessingNetworkResult: String
+    val stageRetrying: String
 
     fun paletteName(palette: PhoenixColorPalette): String = when (palette) {
         PhoenixColorPalette.EMBER -> paletteEmber
