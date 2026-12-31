@@ -150,6 +150,33 @@ enum class TlsProfilePreset(
     }
 }
 
+enum class DpiEvasionMode(val key: String) {
+    OFF("off"),
+    FRAGMENT("fragment"),
+    STEALTH("stealth");
+
+    companion object {
+        fun fromKey(key: String?): DpiEvasionMode =
+            entries.firstOrNull { it.key.equals(key, ignoreCase = true) } ?: FRAGMENT
+    }
+}
+
+enum class Nat64Preset(
+    val key: String,
+    val label: String,
+    val prefix: String,
+) {
+    DISABLED("disabled", "Disabled (Worker-side)", ""),
+    NETHERLAND("nl", "Netherland NAT64 (/96)", "2a02:0898:0146:0064::"),
+    USA_1("us1", "USA NAT64 #1 (/96)", "2602:fc59:00b0:0064::"),
+    USA_2("us2", "USA NAT64 #2 (/96)", "2602:fc59:0011:0064::");
+
+    companion object {
+        fun fromKey(key: String?): Nat64Preset =
+            entries.firstOrNull { it.key.equals(key, ignoreCase = true) } ?: DISABLED
+    }
+}
+
 enum class FrontingCdnProvider(
     val label: String,
     val defaultSni: String,
@@ -320,15 +347,23 @@ data class CloudflareProxyCountryGroup(
     val countryLabel: String,
     val regionCode: String,
     val proxies: List<String>,
+    val ipPings: Map<String, Int?> = emptyMap(),
 ) {
+    fun bestPingMs(): Int? = ipPings.values.filterNotNull().minOrNull()
+
     companion object {
         fun toJsonListString(groups: List<CloudflareProxyCountryGroup>): String {
             val arr = org.json.JSONArray()
             groups.forEach { g ->
+                val pingsObj = org.json.JSONObject()
+                g.ipPings.forEach { (ip, ms) ->
+                    pingsObj.put(ip, ms ?: -1)
+                }
                 val obj = org.json.JSONObject().apply {
                     put("countryLabel", g.countryLabel)
                     put("regionCode", g.regionCode)
                     put("proxies", org.json.JSONArray(g.proxies))
+                    put("ipPings", pingsObj)
                 }
                 arr.put(obj)
             }
@@ -353,8 +388,18 @@ data class CloudflareProxyCountryGroup(
                                 }
                             }
                         }
+                        val pingsMap = LinkedHashMap<String, Int?>()
+                        val pingsObj = obj.optJSONObject("ipPings")
+                        if (pingsObj != null) {
+                            val keys = pingsObj.keys()
+                            while (keys.hasNext()) {
+                                val k = keys.next()
+                                val v = pingsObj.optInt(k, -1)
+                                pingsMap[k] = if (v >= 0) v else null
+                            }
+                        }
                         if (label.isNotEmpty() && proxies.isNotEmpty()) {
-                            add(CloudflareProxyCountryGroup(label, code, proxies))
+                            add(CloudflareProxyCountryGroup(label, code, proxies, pingsMap))
                         }
                     }
                 }
@@ -366,17 +411,22 @@ data class CloudflareProxyCountryGroup(
 sealed class CfProxyScanState {
     data object Idle : CfProxyScanState()
     data object Scanning : CfProxyScanState()
+    data class PingingCountry(val countryCode: String) : CfProxyScanState()
     data class Success(val totalIps: Int, val countryCount: Int) : CfProxyScanState()
     data class Failure(val reason: String) : CfProxyScanState()
 }
 
 data class PhoenixSettings(
     val autoModeEnabled: Boolean = true,
+    val psiphonInPsiphonEnabled: Boolean = false,
     val psiphonCloudflareEnabled: Boolean = false,
-    val cfWorkerUrl: String = "wss://wild-dream-af11.iliaparsa098.workers.dev",
+    val cfWorkerUrl: String = "",
+    val cfWorkerSecret: String = "",
     val cfCleanIp: String = "",
     val cfProxyIpDomain: String = "Bpb.yousef.isegaro.com",
     val cfSelectedCountry: String = "",
+    val cfSelectedProxyIp: String = "",
+    val cfNat64Preset: Nat64Preset = Nat64Preset.DISABLED,
     val cfCachedProxyGroupsJson: String = "",
     val realDelayHost: String = "google.com",
     val wavingFlagBackgroundEnabled: Boolean = true,
@@ -412,14 +462,21 @@ data class PhoenixSettings(
     val frontingMeekHost: String = "",
     val frontingCleanIp: String = "",
     val frontingCustomCidr: String = "",
-    // Shir-o-Khorshid inspired protocol & TLS tuning
+    // Protocol, TLS & Anti-DPI Evasion Engine
     val tunnelProtocolPreset: TunnelProtocolPreset = TunnelProtocolPreset.FRONTED_MEEK,
     val tlsProfilePreset: TlsProfilePreset = TlsProfilePreset.RANDOMIZED,
+    val dpiEvasionMode: DpiEvasionMode = DpiEvasionMode.FRAGMENT,
+    val dpiFragmentSize: Int = 12,
+    val dpiFragmentJitterMs: Int = 2,
+    val dpiAutoTlsRotate: Boolean = true,
     val networkLatencyMultiplier: Float = 1.0f,
     val disableTimeouts: Boolean = false,
     val customPsiphonConfigJson: String = "",
     val embeddedServerEntries: String = "",
 ) {
+    val isDoubleHopActive: Boolean
+        get() = psiphonInPsiphonEnabled || psiphonCloudflareEnabled
+
     fun parsedCfProxyGroups(): List<CloudflareProxyCountryGroup> =
         CloudflareProxyCountryGroup.fromJsonListString(cfCachedProxyGroupsJson)
     val language: AppLanguage
@@ -739,18 +796,26 @@ object EgressRegions {
     private val dynamicRegionCache = java.util.concurrent.ConcurrentHashMap<String, EgressRegionItem>()
 
     fun findByCode(code: String): EgressRegionItem {
-        val clean = code.trim().uppercase(Locale.US)
-        defaultList.firstOrNull { it.code.equals(clean, ignoreCase = true) }?.let { return it }
-        if (clean.isBlank()) return defaultList.first()
+        val raw = code.trim()
+        if (raw.isBlank()) return defaultList.first()
+        val extracted = Regex("""\(([A-Za-z]{2})\)""").find(raw)?.groupValues?.getOrNull(1)
+        val clean = (extracted ?: raw).trim().uppercase(Locale.US)
+        defaultList.firstOrNull {
+            it.code.equals(clean, ignoreCase = true) || it.nameEn.equals(raw, ignoreCase = true)
+        }?.let { return it }
         dynamicRegionCache[clean]?.let { return it }
 
         // Resolve full localized country names via Java Locale so NO country ever shows a bare 2-letter code
         val item = if (clean.length == 2 && clean.all { it in 'A'..'Z' }) {
             val targetLocale = Locale.Builder().setRegion(clean).build()
-            val enName = targetLocale.getDisplayCountry(Locale.ENGLISH).takeIf { it.isNotBlank() && !it.equals(clean, true) } ?: clean
-            val faName = targetLocale.getDisplayCountry(Locale.forLanguageTag("fa")).takeIf { it.isNotBlank() && !it.equals(clean, true) } ?: enName
-            val zhName = targetLocale.getDisplayCountry(Locale.SIMPLIFIED_CHINESE).takeIf { it.isNotBlank() && !it.equals(clean, true) } ?: enName
-            val ruName = targetLocale.getDisplayCountry(Locale.forLanguageTag("ru")).takeIf { it.isNotBlank() && !it.equals(clean, true) } ?: enName
+            val enName = targetLocale.getDisplayCountry(Locale.ENGLISH)
+                .takeIf { it.isNotBlank() && !it.equals(clean, true) } ?: raw
+            val faName = targetLocale.getDisplayCountry(Locale.forLanguageTag("fa"))
+                .takeIf { it.isNotBlank() && !it.equals(clean, true) } ?: enName
+            val zhName = targetLocale.getDisplayCountry(Locale.SIMPLIFIED_CHINESE)
+                .takeIf { it.isNotBlank() && !it.equals(clean, true) } ?: enName
+            val ruName = targetLocale.getDisplayCountry(Locale.forLanguageTag("ru"))
+                .takeIf { it.isNotBlank() && !it.equals(clean, true) } ?: enName
             EgressRegionItem(
                 code = clean,
                 badge = clean,
@@ -761,14 +826,15 @@ object EgressRegions {
                 nameRu = ruName,
             )
         } else {
+            val pretty = raw.replace(Regex("""\s*\([^)]*\)\s*"""), "").trim().ifBlank { raw }
             EgressRegionItem(
-                code = clean,
-                badge = clean,
-                flag = flagForCode(clean),
-                nameEn = clean,
-                nameFa = clean,
-                nameZh = clean,
-                nameRu = clean,
+                code = "",
+                badge = pretty.take(6).uppercase(Locale.US),
+                flag = "\uD83C\uDF10",
+                nameEn = pretty,
+                nameFa = pretty,
+                nameZh = pretty,
+                nameRu = pretty,
             )
         }
         dynamicRegionCache[clean] = item

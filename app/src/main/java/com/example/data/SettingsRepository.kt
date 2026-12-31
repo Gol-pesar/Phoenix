@@ -11,8 +11,10 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.model.CachedAutoStrategy
+import com.example.model.DpiEvasionMode
 import com.example.model.FrontingCdnProvider
 import com.example.model.LanguagePreference
+import com.example.model.Nat64Preset
 import com.example.model.PerAppMode
 import com.example.model.PhoenixColorPalette
 import com.example.model.PhoenixSettings
@@ -30,15 +32,23 @@ class SettingsRepository(private val context: Context) {
 
     private object Keys {
         val AUTO_MODE_ENABLED = booleanPreferencesKey("auto_mode_enabled")
+        val PSIPHON_IN_PSIPHON_ENABLED = booleanPreferencesKey("psiphon_in_psiphon_enabled")
         val PSIPHON_CLOUDFLARE_ENABLED = booleanPreferencesKey("psiphon_cloudflare_enabled")
         val CF_WORKER_URL = stringPreferencesKey("cf_worker_url")
+        val CF_WORKER_SECRET = stringPreferencesKey("cf_worker_secret")
         val CF_CLEAN_IP = stringPreferencesKey("cf_clean_ip")
         val CF_PROXYIP_DOMAIN = stringPreferencesKey("cf_proxyip_domain")
         val CF_SELECTED_COUNTRY = stringPreferencesKey("cf_selected_country")
+        val CF_SELECTED_PROXY_IP = stringPreferencesKey("cf_selected_proxy_ip")
+        val CF_NAT64_PRESET = stringPreferencesKey("cf_nat64_preset")
         val CF_CACHED_PROXY_GROUPS_JSON = stringPreferencesKey("cf_cached_proxy_groups_json")
         val REAL_DELAY_HOST = stringPreferencesKey("real_delay_host")
         val WAVING_FLAG_BG_ENABLED = booleanPreferencesKey("waving_flag_bg_enabled")
         val GHOST_MODE_ENABLED = booleanPreferencesKey("ghost_mode_enabled")
+        val DPI_EVASION_MODE = stringPreferencesKey("dpi_evasion_mode")
+        val DPI_FRAGMENT_SIZE = intPreferencesKey("dpi_fragment_size")
+        val DPI_FRAGMENT_JITTER_MS = intPreferencesKey("dpi_fragment_jitter_ms")
+        val DPI_AUTO_TLS_ROTATE = booleanPreferencesKey("dpi_auto_tls_rotate")
         val LAST_SUCCESSFUL_AUTO_STRATEGY_JSON = stringPreferencesKey("last_successful_auto_strategy_json")
         val LAST_CONNECTED_REGION = stringPreferencesKey("last_connected_region")
         val LANGUAGE_PREF = stringPreferencesKey("language_preference")
@@ -84,17 +94,30 @@ class SettingsRepository(private val context: Context) {
         val cdn = FrontingCdnProvider.fromName(prefs[Keys.FRONTING_CDN_PROVIDER] ?: FrontingCdnProvider.AKAMAI.name)
         val cachedStrategy = CachedAutoStrategy.fromJsonString(prefs[Keys.LAST_SUCCESSFUL_AUTO_STRATEGY_JSON])
         val storedRegion = (prefs[Keys.LAST_CONNECTED_REGION] ?: cachedStrategy?.lastConnectedRegion ?: "").trim().uppercase()
+        val savedWorkerUrl = (prefs[Keys.CF_WORKER_URL] ?: "").trim().let { raw ->
+            // Remove legacy hardcoded default worker URLs so users always enter their own
+            if (raw.equals("wss://wild-dream-af11.iliaparsa098.workers.dev", ignoreCase = true) ||
+                raw.equals("wss://irib3music.aliahmadipisc1.workers.dev/", ignoreCase = true) ||
+                raw.equals("wss://irib3music.aliahmadipisc1.workers.dev", ignoreCase = true)
+            ) {
+                ""
+            } else {
+                raw
+            }
+        }
         PhoenixSettings(
             autoModeEnabled = autoMode,
+            psiphonInPsiphonEnabled = prefs[Keys.PSIPHON_IN_PSIPHON_ENABLED] ?: false,
             psiphonCloudflareEnabled = prefs[Keys.PSIPHON_CLOUDFLARE_ENABLED] ?: false,
-            cfWorkerUrl = (prefs[Keys.CF_WORKER_URL] ?: "wss://wild-dream-af11.iliaparsa098.workers.dev").ifBlank {
-                "wss://wild-dream-af11.iliaparsa098.workers.dev"
-            },
+            cfWorkerUrl = savedWorkerUrl,
+            cfWorkerSecret = prefs[Keys.CF_WORKER_SECRET] ?: "",
             cfCleanIp = prefs[Keys.CF_CLEAN_IP] ?: "",
             cfProxyIpDomain = (prefs[Keys.CF_PROXYIP_DOMAIN] ?: "Bpb.yousef.isegaro.com").ifBlank {
                 "Bpb.yousef.isegaro.com"
             },
             cfSelectedCountry = prefs[Keys.CF_SELECTED_COUNTRY] ?: "",
+            cfSelectedProxyIp = prefs[Keys.CF_SELECTED_PROXY_IP] ?: "",
+            cfNat64Preset = Nat64Preset.fromKey(prefs[Keys.CF_NAT64_PRESET]),
             cfCachedProxyGroupsJson = prefs[Keys.CF_CACHED_PROXY_GROUPS_JSON] ?: "",
             realDelayHost = (prefs[Keys.REAL_DELAY_HOST] ?: "google.com").ifBlank { "google.com" },
             wavingFlagBackgroundEnabled = prefs[Keys.WAVING_FLAG_BG_ENABLED] ?: true,
@@ -156,6 +179,10 @@ class SettingsRepository(private val context: Context) {
                 prefs[Keys.TLS_PROFILE_PRESET]
                     ?: if (autoMode) TlsProfilePreset.RANDOMIZED.name else TlsProfilePreset.AUTO.name,
             ),
+            dpiEvasionMode = DpiEvasionMode.fromKey(prefs[Keys.DPI_EVASION_MODE]),
+            dpiFragmentSize = (prefs[Keys.DPI_FRAGMENT_SIZE] ?: 12).coerceIn(4, 32),
+            dpiFragmentJitterMs = (prefs[Keys.DPI_FRAGMENT_JITTER_MS] ?: 2).coerceIn(0, 10),
+            dpiAutoTlsRotate = prefs[Keys.DPI_AUTO_TLS_ROTATE] ?: true,
             networkLatencyMultiplier = (prefs[Keys.NETWORK_LATENCY_MULTIPLIER] ?: 1.0f).coerceIn(1.0f, 3.0f),
             disableTimeouts = prefs[Keys.DISABLE_TIMEOUTS] ?: false,
             customPsiphonConfigJson = prefs[Keys.CUSTOM_CONFIG_JSON] ?: "",
@@ -184,9 +211,21 @@ class SettingsRepository(private val context: Context) {
         }
     }
 
+    suspend fun setPsiphonInPsiphonEnabled(enabled: Boolean) {
+        context.phoenixDataStore.edit { prefs ->
+            prefs[Keys.PSIPHON_IN_PSIPHON_ENABLED] = enabled
+            if (enabled) {
+                prefs[Keys.PSIPHON_CLOUDFLARE_ENABLED] = false
+            }
+        }
+    }
+
     suspend fun setPsiphonCloudflareEnabled(enabled: Boolean) {
         context.phoenixDataStore.edit { prefs ->
             prefs[Keys.PSIPHON_CLOUDFLARE_ENABLED] = enabled
+            if (enabled) {
+                prefs[Keys.PSIPHON_IN_PSIPHON_ENABLED] = false
+            }
         }
     }
 
@@ -194,23 +233,56 @@ class SettingsRepository(private val context: Context) {
         workerUrl: String,
         cleanIp: String,
         proxyIpDomain: String,
+        workerSecret: String = "",
+        nat64Preset: Nat64Preset? = null,
     ) {
         context.phoenixDataStore.edit { prefs ->
-            prefs[Keys.CF_WORKER_URL] = workerUrl.trim().ifBlank { "wss://wild-dream-af11.iliaparsa098.workers.dev" }
+            prefs[Keys.CF_WORKER_URL] = workerUrl.trim()
             prefs[Keys.CF_CLEAN_IP] = cleanIp.trim()
             prefs[Keys.CF_PROXYIP_DOMAIN] = proxyIpDomain.trim().ifBlank { "Bpb.yousef.isegaro.com" }
+            prefs[Keys.CF_WORKER_SECRET] = workerSecret.trim()
+            if (nat64Preset != null) {
+                prefs[Keys.CF_NAT64_PRESET] = nat64Preset.key
+            }
         }
     }
 
-    suspend fun setCfSelectedCountry(country: String) {
+    suspend fun setCfNat64Preset(preset: Nat64Preset) {
+        context.phoenixDataStore.edit { prefs ->
+            prefs[Keys.CF_NAT64_PRESET] = preset.key
+        }
+    }
+
+    suspend fun setCfSelectedCountry(country: String, selectedProxyIp: String = "") {
         context.phoenixDataStore.edit { prefs ->
             prefs[Keys.CF_SELECTED_COUNTRY] = country.trim()
+            prefs[Keys.CF_SELECTED_PROXY_IP] = selectedProxyIp.trim()
+        }
+    }
+
+    suspend fun setCfSelectedProxyIp(proxyIp: String) {
+        context.phoenixDataStore.edit { prefs ->
+            prefs[Keys.CF_SELECTED_PROXY_IP] = proxyIp.trim()
         }
     }
 
     suspend fun saveCfCachedProxyGroupsJson(json: String) {
         context.phoenixDataStore.edit { prefs ->
             prefs[Keys.CF_CACHED_PROXY_GROUPS_JSON] = json
+        }
+    }
+
+    suspend fun updateDpiEvasionSettings(
+        mode: DpiEvasionMode,
+        fragmentSize: Int,
+        jitterMs: Int,
+        autoTlsRotate: Boolean,
+    ) {
+        context.phoenixDataStore.edit { prefs ->
+            prefs[Keys.DPI_EVASION_MODE] = mode.key
+            prefs[Keys.DPI_FRAGMENT_SIZE] = fragmentSize.coerceIn(4, 32)
+            prefs[Keys.DPI_FRAGMENT_JITTER_MS] = jitterMs.coerceIn(0, 10)
+            prefs[Keys.DPI_AUTO_TLS_ROTATE] = autoTlsRotate
         }
     }
 

@@ -102,10 +102,11 @@ fun TunnelDashboardScreen(
     onKillServer: () -> Unit,
     onTestRealDelay: () -> Unit,
     onToggleAutoMode: (Boolean) -> Unit,
+    onTogglePsiphonInPsiphon: (Boolean) -> Unit,
     onTogglePsiphonCloudflare: (Boolean) -> Unit,
     onToggleMux: (Boolean) -> Unit,
     onSelectRegion: (String) -> Unit,
-    onSelectCfCountry: (String) -> Unit,
+    onSelectCfCountry: (String, String) -> Unit,
     onOpenSettingsTab: () -> Unit,
     onOpenAppsTab: () -> Unit,
     onCopyText: (String) -> Unit,
@@ -156,7 +157,7 @@ fun TunnelDashboardScreen(
     }
     val selectedRegionItem = remember(settings.egressRegion, settings.psiphonCloudflareEnabled, settings.cfSelectedCountry) {
         val code = if (settings.psiphonCloudflareEnabled) {
-            settings.cfSelectedCountry.trim().takeIf { it.length == 2 } ?: ""
+            settings.cfSelectedCountry.trim()
         } else {
             settings.egressRegion
         }
@@ -258,6 +259,34 @@ fun TunnelDashboardScreen(
                         }
                     }
 
+                    if (settings.psiphonInPsiphonEnabled) {
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = cs.secondaryContainer.copy(alpha = 0.80f),
+                            border = BorderStroke(1.dp, cs.secondary.copy(alpha = 0.55f)),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Icon(
+                                    imageVector = PhoenixIcons.DoubleHop,
+                                    contentDescription = strings.psiphonInPsiphonTitle,
+                                    tint = cs.secondary,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                                Text(
+                                    text = strings.psiphonInPsiphonBadge,
+                                    fontFamily = MonoFontFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 11.sp,
+                                    color = cs.onSecondaryContainer,
+                                )
+                            }
+                        }
+                    }
+
                     if (settings.psiphonCloudflareEnabled) {
                         Surface(
                             shape = RoundedCornerShape(50),
@@ -350,6 +379,7 @@ fun TunnelDashboardScreen(
                 actionHint = orbActionHint,
                 connectedRegionCode = telemetry.connectedRegion,
                 hop1RegionCode = telemetry.hop1Region,
+                language = settings.language,
                 onClick = onToggleConnection,
             )
 
@@ -359,7 +389,8 @@ fun TunnelDashboardScreen(
                     stage = connectionStage,
                     language = settings.language,
                     accentColor = activeAccent,
-                    isDoubleHopEnabled = settings.psiphonCloudflareEnabled,
+                    isDoubleHopEnabled = settings.isDoubleHopActive,
+                    isPsiphonInPsiphon = settings.psiphonInPsiphonEnabled,
                 )
             }
 
@@ -577,7 +608,105 @@ fun TunnelDashboardScreen(
                 }
             }
 
-            // Psiphon + CloudFlare (CloudFlare Worker Bridge) Card — right beneath Auto Mode
+            // Psiphon in Psiphon (Country Lock on Hop 2) Card — right beneath Auto Mode
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("psiphon_in_psiphon_card")
+                    .clip(MaterialTheme.shapes.large)
+                    .clickable { onTogglePsiphonInPsiphon(!settings.psiphonInPsiphonEnabled) },
+                shape = MaterialTheme.shapes.large,
+                color = if (settings.psiphonInPsiphonEnabled) cs.secondaryContainer.copy(alpha = 0.45f) else cs.surfaceContainer,
+                border = BorderStroke(
+                    1.dp,
+                    if (settings.psiphonInPsiphonEnabled) cs.secondary.copy(alpha = 0.6f) else cs.outline.copy(alpha = 0.4f),
+                ),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 13.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(RoundedCornerShape(13.dp))
+                            .background(
+                                if (settings.psiphonInPsiphonEnabled) {
+                                    Brush.linearGradient(
+                                        colors = listOf(
+                                            cs.secondary.copy(alpha = 0.28f),
+                                            cs.primary.copy(alpha = 0.22f),
+                                        ),
+                                    )
+                                } else {
+                                    Brush.linearGradient(
+                                        colors = listOf(cs.surfaceContainerHigh, cs.surfaceContainerHigh),
+                                    )
+                                },
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = PhoenixIcons.DoubleHop,
+                            contentDescription = strings.psiphonInPsiphonTitle,
+                            tint = if (settings.psiphonInPsiphonEnabled) cs.secondary else cs.onSurfaceVariant,
+                            modifier = Modifier.size(23.dp),
+                        )
+                    }
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = strings.psiphonInPsiphonTitle,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = cs.onSurface,
+                            )
+                            if (settings.psiphonInPsiphonEnabled) {
+                                Surface(
+                                    shape = RoundedCornerShape(50),
+                                    color = cs.secondary.copy(alpha = 0.18f),
+                                ) {
+                                    Text(
+                                        text = strings.psiphonInPsiphonBadge,
+                                        fontFamily = MonoFontFamily,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 10.sp,
+                                        color = cs.secondary,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                                    )
+                                }
+                            }
+                        }
+                        Text(
+                            text = if (settings.psiphonInPsiphonEnabled) {
+                                strings.psiphonInPsiphonSubtitleOn
+                            } else {
+                                strings.psiphonInPsiphonSubtitleOff
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = cs.onSurfaceVariant,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Switch(
+                        checked = settings.psiphonInPsiphonEnabled,
+                        onCheckedChange = onTogglePsiphonInPsiphon,
+                        modifier = Modifier.testTag("psiphon_in_psiphon_switch"),
+                    )
+                }
+            }
+
+            // Psiphon + CloudFlare (CloudFlare Worker Bridge) Card — right beneath Psiphon in Psiphon
             Surface(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -825,21 +954,32 @@ fun TunnelDashboardScreen(
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f, fill = false),
                             )
-                            Surface(
-                                shape = RoundedCornerShape(6.dp),
-                                color = cs.primary.copy(alpha = 0.14f),
-                            ) {
-                                Text(
-                                    text = selectedRegionItem.badge,
-                                    fontFamily = MonoFontFamily,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = cs.primary,
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                                )
+                            if (selectedRegionItem.code.isBlank()) {
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = cs.primary.copy(alpha = 0.14f),
+                                ) {
+                                    Text(
+                                        text = "AUTO",
+                                        fontFamily = MonoFontFamily,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = cs.primary,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                    )
+                                }
                             }
                         }
-                        if (telemetry.connectedRegion.isNotBlank() && telemetry.status == TunnelStatus.CONNECTED) {
+                        if (settings.psiphonCloudflareEnabled && settings.cfSelectedProxyIp.isNotBlank()) {
+                            Text(
+                                text = "ProxyIP: ${settings.cfSelectedProxyIp}",
+                                fontFamily = MonoFontFamily,
+                                fontSize = 11.sp,
+                                color = cs.tertiary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        } else if (telemetry.connectedRegion.isNotBlank() && telemetry.status == TunnelStatus.CONNECTED) {
                             val liveItem = EgressRegions.findByCode(telemetry.connectedRegion)
                             Text(
                                 text = "${liveItem.flag} ${liveItem.displayName(settings.language)}" +
@@ -1131,7 +1271,7 @@ fun TunnelDashboardScreen(
                                     .fillMaxWidth()
                                     .clip(MaterialTheme.shapes.medium)
                                     .clickable {
-                                        onSelectCfCountry("")
+                                        onSelectCfCountry("", "")
                                         showRegionSheet = false
                                     },
                                 shape = MaterialTheme.shapes.medium,
@@ -1184,19 +1324,20 @@ fun TunnelDashboardScreen(
                         }
                         items(cfProxyGroups, key = { "CF_${it.regionCode}_${it.countryLabel}" }) { group ->
                             val code = group.regionCode
-                            val regionItem = if (code.length == 2) EgressRegions.findByCode(code) else null
-                            val fullName = regionItem?.displayName(settings.language) ?: group.countryLabel
-                            val secondaryName = regionItem?.nameEn?.takeIf { !it.equals(fullName, ignoreCase = true) }
-                            val flag = if (code.length == 2) EgressRegions.flagForCode(code) else "\uD83C\uDF10"
+                            val regionItem = EgressRegions.findByCode(code.ifBlank { group.countryLabel })
+                            val fullName = regionItem.displayName(settings.language)
+                            val secondaryName = regionItem.nameEn.takeIf { !it.equals(fullName, ignoreCase = true) }
+                            val flag = if (code.length == 2) EgressRegions.flagForCode(code) else regionItem.flag
                             val keyToStore = code.ifBlank { group.countryLabel }
                             val isSelected = settings.cfSelectedCountry.equals(keyToStore, ignoreCase = true) ||
                                 settings.cfSelectedCountry.equals(group.countryLabel, ignoreCase = true)
+                            val bestPing = group.bestPingMs()
                             Surface(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(MaterialTheme.shapes.medium)
                                     .clickable {
-                                        onSelectCfCountry(keyToStore)
+                                        onSelectCfCountry(keyToStore, "")
                                         showRegionSheet = false
                                     },
                                 shape = MaterialTheme.shapes.medium,
@@ -1234,6 +1375,7 @@ fun TunnelDashboardScreen(
                                             text = buildString {
                                                 if (!secondaryName.isNullOrBlank()) append(secondaryName).append(" • ")
                                                 append("${group.proxies.size} ProxyIP")
+                                                if (bestPing != null) append(" • ${bestPing}ms")
                                             },
                                             fontFamily = MonoFontFamily,
                                             fontSize = 11.sp,
@@ -1257,9 +1399,9 @@ fun TunnelDashboardScreen(
                             val isSelected = item.code.equals(settings.egressRegion, ignoreCase = true)
                             val primaryName = item.displayName(settings.language)
                             val subtitleLine = when {
-                                item.code.isBlank() -> item.nameEn
-                                settings.language == AppLanguage.EN -> item.code
-                                else -> "${item.nameEn} (${item.code})"
+                                item.code.isBlank() -> item.nameEn.takeIf { !it.equals(primaryName, ignoreCase = true) }.orEmpty()
+                                settings.language == AppLanguage.EN -> ""
+                                else -> item.nameEn.takeIf { !it.equals(primaryName, ignoreCase = true) }.orEmpty()
                             }
                             Surface(
                                 modifier = Modifier
@@ -1303,14 +1445,15 @@ fun TunnelDashboardScreen(
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                         )
-                                        Text(
-                                            text = subtitleLine,
-                                            fontFamily = MonoFontFamily,
-                                            fontSize = 11.sp,
-                                            color = if (isSelected) cs.primary else cs.onSurfaceVariant,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
+                                        if (subtitleLine.isNotBlank()) {
+                                            Text(
+                                                text = subtitleLine,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = if (isSelected) cs.primary else cs.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
                                     }
                                     if (isSelected) {
                                         Icon(
@@ -1337,6 +1480,7 @@ private fun PhoenixConnectOrb(
     actionHint: String,
     connectedRegionCode: String,
     hop1RegionCode: String = "",
+    language: AppLanguage = AppLanguage.EN,
     onClick: () -> Unit,
 ) {
     val cs = MaterialTheme.colorScheme
@@ -1476,17 +1620,20 @@ private fun PhoenixConnectOrb(
                             modifier = Modifier.size(54.dp),
                         )
                         if ((isConnected || isGhost) && connectedRegionCode.isNotBlank()) {
+                            val liveRegion = EgressRegions.findByCode(connectedRegionCode)
                             val badgeText = if (hop1RegionCode.isNotBlank()) {
-                                "${EgressRegions.flagForCode(hop1RegionCode)}→${EgressRegions.flagForCode(connectedRegionCode)} ${connectedRegionCode.uppercase()}"
+                                "${EgressRegions.flagForCode(hop1RegionCode)}→${liveRegion.flag} ${liveRegion.displayName(language)}"
                             } else {
-                                "${EgressRegions.flagForCode(connectedRegionCode)} ${connectedRegionCode.uppercase()}"
+                                "${liveRegion.flag} ${liveRegion.displayName(language)}"
                             }
                             Text(
                                 text = badgeText,
-                                fontFamily = MonoFontFamily,
-                                fontSize = if (hop1RegionCode.isNotBlank()) 11.sp else 12.sp,
+                                style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.Bold,
                                 color = accentColor,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 12.dp),
                             )
                         }
                     }
@@ -1508,6 +1655,7 @@ private fun ConnectionStageBanner(
     language: AppLanguage,
     accentColor: Color,
     isDoubleHopEnabled: Boolean,
+    isPsiphonInPsiphon: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val strings = LocalAppStrings.current
@@ -1567,7 +1715,7 @@ private fun ConnectionStageBanner(
             stage.ipCount,
         )
         is ConnectionStage.ConnectingHop2 -> String.format(
-            strings.stageConnectingHop2,
+            if (isPsiphonInPsiphon) strings.stageConnectingHop2Psiphon else strings.stageConnectingHop2,
             formatRegionLabel(stage.targetRegion),
             formatRegionLabel(stage.hop1Region),
         )

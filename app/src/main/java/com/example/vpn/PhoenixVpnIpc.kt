@@ -11,6 +11,7 @@ object PhoenixVpnIpc {
     const val ACTION_LOG_APPEND = "com.example.vpn.IPC_LOG_APPEND"
     const val ACTION_LOGS_CLEARED = "com.example.vpn.IPC_LOGS_CLEARED"
     const val ACTION_CF_PROXY_GROUPS_UPDATE = "com.example.vpn.IPC_CF_PROXY_GROUPS_UPDATE"
+    const val ACTION_HOP2_EVENT = "com.example.vpn.IPC_HOP2_EVENT"
 
     // Start intent extras (UI process -> :vpn process)
     const val EXTRA_CONFIG_FILE_PATH = "extra_config_file_path"
@@ -25,14 +26,25 @@ object PhoenixVpnIpc {
     const val EXTRA_UPSTREAM_ENABLED = "extra_upstream_enabled"
     const val EXTRA_FRONTING_SUMMARY = "extra_fronting_summary"
     const val EXTRA_ATTEMPT_ID = "extra_attempt_id"
+    const val EXTRA_PSIPHON_IN_PSIPHON = "extra_psiphon_in_psiphon"
+    const val EXTRA_HOP2_CONFIG_FILE_PATH = "extra_hop2_config_file_path"
+    const val EXTRA_HOP2_ENTRIES_FILE_PATH = "extra_hop2_entries_file_path"
+    const val EXTRA_HOP1_HTTP_PORT = "extra_hop1_http_port"
+    const val EXTRA_HOP2_EVENT_TYPE = "extra_hop2_event_type"
     const val EXTRA_PSIPHON_CLOUDFLARE = "extra_psiphon_cloudflare"
     const val EXTRA_CF_WORKER_URL = "extra_cf_worker_url"
+    const val EXTRA_CF_WORKER_SECRET = "extra_cf_worker_secret"
     const val EXTRA_CF_CLEAN_IP = "extra_cf_clean_ip"
     const val EXTRA_CF_PROXYIP_DOMAIN = "extra_cf_proxyip_domain"
     const val EXTRA_CF_SELECTED_COUNTRY = "extra_cf_selected_country"
+    const val EXTRA_CF_SELECTED_PROXY_IP = "extra_cf_selected_proxy_ip"
+    const val EXTRA_CF_NAT64_PRESET = "extra_cf_nat64_preset"
     const val EXTRA_CF_PROXY_GROUPS_JSON = "extra_cf_proxy_groups_json"
     const val EXTRA_MUX_ENABLED = "extra_mux_enabled"
     const val EXTRA_MUX_CONCURRENCY = "extra_mux_concurrency"
+    const val EXTRA_DPI_EVASION_MODE = "extra_dpi_evasion_mode"
+    const val EXTRA_DPI_FRAGMENT_SIZE = "extra_dpi_fragment_size"
+    const val EXTRA_DPI_JITTER_MS = "extra_dpi_jitter_ms"
 
     // Telemetry broadcast extras (:vpn process -> UI process)
     const val EXTRA_STATUS = "extra_status"

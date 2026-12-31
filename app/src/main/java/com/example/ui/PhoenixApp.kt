@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.net.VpnService
 import android.os.Build
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -22,6 +23,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -58,23 +61,20 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import androidx.navigation.NavGraph.Companion.findStartDestination
-import androidx.navigation.compose.NavHost
-import androidx.navigation.compose.composable
-import androidx.navigation.compose.currentBackStackEntryAsState
-import androidx.navigation.compose.rememberNavController
 import com.example.i18n.AppStringsProvider
 import com.example.i18n.LocalAppStrings
 import com.example.model.AppLanguage
 import com.example.model.LanguagePreference
 import com.example.model.ThemeMode
 import com.example.model.TunnelStatus
+import com.example.ui.screens.HelpGuideScreen
 import com.example.ui.screens.LogsScreen
 import com.example.ui.screens.PerAppRoutingScreen
 import com.example.ui.screens.ProxySettingsScreen
@@ -86,13 +86,14 @@ import com.example.ui.theme.PhoenixTheme
 import com.example.viewmodel.PhoenixViewModel
 import kotlinx.coroutines.launch
 
-private const val ROUTE_TUNNEL = "tunnel_dashboard"
-private const val ROUTE_SETTINGS = "phoenix_settings"
-private const val ROUTE_APPS = "per_app_routing"
-private const val ROUTE_LOGS = "diagnostic_logs"
+private const val PAGE_TUNNEL = 0
+private const val PAGE_SETTINGS = 1
+private const val PAGE_APPS = 2
+private const val PAGE_LOGS = 3
+private const val PAGE_GUIDE = 4
 
 private data class NavDestination(
-    val route: String,
+    val pageIndex: Int,
     val selectedIcon: ImageVector,
     val unselectedIcon: ImageVector,
     val labelSelector: (com.example.i18n.PhoenixStrings) -> String,
@@ -100,10 +101,11 @@ private data class NavDestination(
 )
 
 private val PhoenixNavDestinations = listOf(
-    NavDestination(ROUTE_TUNNEL, PhoenixIcons.Shield, PhoenixIcons.ShieldOutlined, { it.navTunnel }, "nav_tunnel"),
-    NavDestination(ROUTE_SETTINGS, PhoenixIcons.Settings, PhoenixIcons.SettingsOutlined, { it.navSettings }, "nav_settings"),
-    NavDestination(ROUTE_APPS, PhoenixIcons.Apps, PhoenixIcons.AppsOutlined, { it.navApps }, "nav_apps"),
-    NavDestination(ROUTE_LOGS, PhoenixIcons.Terminal, PhoenixIcons.TerminalOutlined, { it.navLogs }, "nav_logs"),
+    NavDestination(PAGE_TUNNEL, PhoenixIcons.Shield, PhoenixIcons.ShieldOutlined, { it.navTunnel }, "nav_tunnel"),
+    NavDestination(PAGE_SETTINGS, PhoenixIcons.Settings, PhoenixIcons.SettingsOutlined, { it.navSettings }, "nav_settings"),
+    NavDestination(PAGE_APPS, PhoenixIcons.Apps, PhoenixIcons.AppsOutlined, { it.navApps }, "nav_apps"),
+    NavDestination(PAGE_LOGS, PhoenixIcons.Terminal, PhoenixIcons.TerminalOutlined, { it.navLogs }, "nav_logs"),
+    NavDestination(PAGE_GUIDE, PhoenixIcons.Help, PhoenixIcons.HelpOutlined, { it.navGuide }, "nav_guide"),
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -139,9 +141,14 @@ fun PhoenixApp(
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
     val coroutineScope = rememberCoroutineScope()
-    val navController = rememberNavController()
-    val navBackStackEntry by navController.currentBackStackEntryAsState()
-    val currentRoute = navBackStackEntry?.destination?.route ?: ROUTE_TUNNEL
+    val pagerState = rememberPagerState(initialPage = PAGE_TUNNEL, pageCount = { PhoenixNavDestinations.size })
+
+    // Back gesture from any secondary page returns smoothly to the Tunnel Dashboard
+    BackHandler(enabled = pagerState.currentPage != PAGE_TUNNEL) {
+        coroutineScope.launch {
+            pagerState.animateScrollToPage(PAGE_TUNNEL)
+        }
+    }
 
     var pendingGhostResume by remember { mutableStateOf(false) }
 
@@ -181,20 +188,30 @@ fun PhoenixApp(
         startVpnWithPermissionCheck(false)
     }
 
+    val navigateToPage: (Int) -> Unit = { pageIndex ->
+        coroutineScope.launch {
+            pagerState.animateScrollToPage(pageIndex)
+        }
+    }
+
     val handleToggleConnection: () -> Unit = {
         when (telemetry.status) {
             TunnelStatus.GHOST_STANDBY -> {
                 startVpnWithPermissionCheck(true)
             }
             TunnelStatus.CONNECTED -> {
-                // Enters Ghost Mode if enabled, or kills server if Ghost Mode is disabled
                 viewModel.stopVpnService()
             }
             TunnelStatus.CONNECTING, TunnelStatus.WAITING_FOR_NETWORK -> {
                 viewModel.killVpnServer()
             }
             else -> {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                if (settings.psiphonCloudflareEnabled && settings.cfWorkerUrl.isBlank()) {
+                    coroutineScope.launch {
+                        snackbarHostState.showSnackbar(strings.cfWorkerMissingError)
+                        pagerState.animateScrollToPage(PAGE_SETTINGS)
+                    }
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                     ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
                 ) {
                     notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -210,14 +227,6 @@ fun PhoenixApp(
         clipboard?.setPrimaryClip(ClipData.newPlainText("Phoenix", text))
         coroutineScope.launch {
             snackbarHostState.showSnackbar(strings.copiedToClipboard)
-        }
-    }
-
-    val navigateToTab: (String) -> Unit = { route ->
-        navController.navigate(route) {
-            popUpTo(navController.graph.findStartDestination().id) { saveState = true }
-            launchSingleTop = true
-            restoreState = true
         }
     }
 
@@ -306,11 +315,7 @@ fun PhoenixApp(
                                                 modifier = Modifier.size(17.dp),
                                             )
                                             Text(
-                                                text = if (settings.languagePreference == LanguagePreference.SYSTEM) {
-                                                    resolvedLanguage.shortBadge
-                                                } else {
-                                                    resolvedLanguage.shortBadge
-                                                },
+                                                text = resolvedLanguage.shortBadge,
                                                 fontFamily = MonoFontFamily,
                                                 fontWeight = FontWeight.Bold,
                                                 fontSize = 11.5.sp,
@@ -391,10 +396,10 @@ fun PhoenixApp(
                                     tonalElevation = 0.dp,
                                 ) {
                                     PhoenixNavDestinations.forEach { dest ->
-                                        val selected = currentRoute == dest.route
+                                        val selected = pagerState.currentPage == dest.pageIndex
                                         NavigationBarItem(
                                             selected = selected,
-                                            onClick = { navigateToTab(dest.route) },
+                                            onClick = { navigateToPage(dest.pageIndex) },
                                             colors = NavigationBarItemDefaults.colors(
                                                 selectedIconColor = cs.primary,
                                                 selectedTextColor = cs.primary,
@@ -411,7 +416,9 @@ fun PhoenixApp(
                                             label = {
                                                 Text(
                                                     text = dest.labelSelector(strings),
-                                                    style = MaterialTheme.typography.labelMedium,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
                                                 )
                                             },
                                             modifier = Modifier.testTag(dest.testTag),
@@ -433,10 +440,10 @@ fun PhoenixApp(
                                 modifier = Modifier.fillMaxHeight(),
                             ) {
                                 PhoenixNavDestinations.forEach { dest ->
-                                    val selected = currentRoute == dest.route
+                                    val selected = pagerState.currentPage == dest.pageIndex
                                     NavigationRailItem(
                                         selected = selected,
-                                        onClick = { navigateToTab(dest.route) },
+                                        onClick = { navigateToPage(dest.pageIndex) },
                                         icon = {
                                             Icon(
                                                 imageVector = if (selected) dest.selectedIcon else dest.unselectedIcon,
@@ -446,7 +453,9 @@ fun PhoenixApp(
                                         label = {
                                             Text(
                                                 text = dest.labelSelector(strings),
-                                                style = MaterialTheme.typography.labelMedium,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
                                             )
                                         },
                                         modifier = Modifier.testTag(dest.testTag),
@@ -455,160 +464,177 @@ fun PhoenixApp(
                             }
                         }
 
-                        NavHost(
-                            navController = navController,
-                            startDestination = ROUTE_TUNNEL,
+                        HorizontalPager(
+                            state = pagerState,
+                            beyondViewportPageCount = 1,
                             modifier = Modifier
                                 .weight(1f)
-                                .fillMaxHeight(),
-                        ) {
-                            composable(ROUTE_TUNNEL) {
-                                TunnelDashboardScreen(
-                                    settings = settings,
-                                    telemetry = telemetry,
-                                    connectionStage = connectionStage,
-                                    realDelayState = realDelayState,
-                                    bootstrapStatus = bootstrapStatus,
-                                    lanIp = lanIp,
-                                    elapsedSeconds = elapsedSeconds,
-                                    onToggleConnection = handleToggleConnection,
-                                    onReconnect = { viewModel.reconnectVpnService() },
-                                    onKillServer = { viewModel.killVpnServer() },
-                                    onTestRealDelay = { viewModel.testRealDelay() },
-                                    onToggleAutoMode = { enabled -> viewModel.setAutoModeEnabled(enabled) },
-                                    onTogglePsiphonCloudflare = { enabled -> viewModel.setPsiphonCloudflareEnabled(enabled) },
-                                    onToggleMux = { enabled -> viewModel.updateMuxSettings(enabled, settings.muxConcurrency) },
-                                    onSelectRegion = { code -> viewModel.setEgressRegion(code) },
-                                    onSelectCfCountry = { country -> viewModel.setCfSelectedCountry(country) },
-                                    onOpenSettingsTab = { navigateToTab(ROUTE_SETTINGS) },
-                                    onOpenAppsTab = { navigateToTab(ROUTE_APPS) },
-                                    onCopyText = copyToClipboard,
-                                )
-                            }
-                            composable(ROUTE_SETTINGS) {
-                                ProxySettingsScreen(
-                                    settings = settings,
-                                    bootstrapStatus = bootstrapStatus,
-                                    lanIp = lanIp,
-                                    upstreamTestState = upstreamTestState,
-                                    scanProgress = scanProgress,
-                                    cfProxyScanState = cfProxyScanState,
-                                    onToggleGhostMode = { enabled -> viewModel.setGhostModeEnabled(enabled) },
-                                    onTogglePsiphonCloudflare = { enabled -> viewModel.setPsiphonCloudflareEnabled(enabled) },
-                                    onSaveCloudflareWorker = { url, cleanIp, domain ->
-                                        viewModel.updateCloudflareWorkerSettings(url, cleanIp, domain)
-                                    },
-                                    onScanCfProxyIps = { url, cleanIp, domain ->
-                                        viewModel.scanCloudflareProxyIps(url, cleanIp, domain)
-                                    },
-                                    onSelectCfCountry = { country -> viewModel.setCfSelectedCountry(country) },
-                                    onSaveRealDelayHost = { host -> viewModel.updateRealDelayHost(host) },
-                                    onToggleWavingFlagBg = { enabled -> viewModel.setWavingFlagBackgroundEnabled(enabled) },
-                                    onRefreshLanIp = { viewModel.refreshLanIp() },
-                                    onSaveLanProxy = { enabled, socks, http ->
-                                        viewModel.updateLanProxy(enabled, socks, http)
-                                    },
-                                    onSaveUpstreamProxy = { enabled, proto, host, port, user, pass ->
-                                        viewModel.updateUpstreamProxy(enabled, proto, host, port, user, pass)
-                                    },
-                                    onTestUpstreamProxy = { host, port ->
-                                        viewModel.testUpstreamProxy(host, port)
-                                    },
-                                    onSaveFronting = { dom, ip, cdn, sni, emptySni, meek, cleanIp, cidr ->
-                                        viewModel.updateFrontingSettings(dom, ip, cdn, sni, emptySni, meek, cleanIp, cidr)
-                                    },
-                                    onSaveMultiConnection = { enabled, count ->
-                                        viewModel.updateMultiConnection(enabled, count)
-                                    },
-                                    onStartFrontingScan = { cdn, full, sni, emptySni, meek, cidr ->
-                                        viewModel.startFrontingIpScan(cdn, full, sni, emptySni, meek, cidr)
-                                    },
-                                    onStopFrontingScan = { viewModel.stopFrontingIpScan() },
-                                    onToggleScannedIp = { ip, cdn ->
-                                        viewModel.toggleScannedFrontingIp(ip, cdn)
-                                    },
-                                    onSelectTopScannedIps = { count ->
-                                        viewModel.selectTopScannedIps(count)
-                                    },
-                                    onTestIpUploadSpeed = { ip ->
-                                        viewModel.testScannedIpUploadSpeed(ip)
-                                    },
-                                    onTestAllIpUploads = {
-                                        viewModel.testAllScannedIpsUploadSpeed()
-                                    },
-                                    onImportCleanIpsFile = { uri ->
-                                        viewModel.importCleanIpsFromUri(uri) { count ->
-                                            coroutineScope.launch {
-                                                snackbarHostState.showSnackbar(
-                                                    if (count > 0) String.format(strings.cleanIpsImportedToast, count) else strings.importFailedToast,
-                                                )
-                                            }
-                                        }
-                                    },
-                                    onSaveIpScanConcurrency = { count ->
-                                        viewModel.setIpScanConcurrency(count)
-                                    },
-                                    onSaveTunnelTuning = { proto, tls, latency, disableTimeouts ->
-                                        viewModel.updateTunnelTuning(proto, tls, latency, disableTimeouts)
-                                    },
-                                    onSaveMux = { enabled, concurrency ->
-                                        viewModel.updateMuxSettings(enabled, concurrency)
-                                    },
-                                    onSaveCustomCoreConfig = { json, entries ->
-                                        viewModel.updateCustomCoreConfig(json, entries)
-                                    },
-                                    onImportCoreFile = { uri, isServerEntries ->
-                                        viewModel.importCoreFileFromUri(uri, isServerEntries) { ok ->
-                                            coroutineScope.launch {
-                                                snackbarHostState.showSnackbar(
-                                                    if (ok) strings.importSuccessToast else strings.importFailedToast,
-                                                )
-                                            }
-                                        }
-                                    },
-                                    onImportConfigUrl = { url, onDone ->
-                                        viewModel.importConfigFromUrl(url) { ok ->
-                                            onDone(ok)
-                                            coroutineScope.launch {
-                                                snackbarHostState.showSnackbar(
-                                                    if (ok) strings.importUrlSuccessToast else strings.importUrlFailedToast,
-                                                )
-                                            }
-                                        }
-                                    },
-                                    onResetPsiphonCache = {
-                                        viewModel.resetPsiphonCache { ok ->
-                                            if (ok) {
+                                .fillMaxHeight()
+                                .testTag("main_screen_pager"),
+                        ) { page ->
+                            when (page) {
+                                PAGE_TUNNEL -> {
+                                    TunnelDashboardScreen(
+                                        settings = settings,
+                                        telemetry = telemetry,
+                                        connectionStage = connectionStage,
+                                        realDelayState = realDelayState,
+                                        bootstrapStatus = bootstrapStatus,
+                                        lanIp = lanIp,
+                                        elapsedSeconds = elapsedSeconds,
+                                        onToggleConnection = handleToggleConnection,
+                                        onReconnect = { viewModel.reconnectVpnService() },
+                                        onKillServer = { viewModel.killVpnServer() },
+                                        onTestRealDelay = { viewModel.testRealDelay() },
+                                        onToggleAutoMode = { enabled -> viewModel.setAutoModeEnabled(enabled) },
+                                        onTogglePsiphonInPsiphon = { enabled -> viewModel.setPsiphonInPsiphonEnabled(enabled) },
+                                        onTogglePsiphonCloudflare = { enabled -> viewModel.setPsiphonCloudflareEnabled(enabled) },
+                                        onToggleMux = { enabled -> viewModel.updateMuxSettings(enabled, settings.muxConcurrency) },
+                                        onSelectRegion = { code -> viewModel.setEgressRegion(code) },
+                                        onSelectCfCountry = { country, singleIp ->
+                                            viewModel.setCfSelectedCountry(country, singleIp)
+                                        },
+                                        onOpenSettingsTab = { navigateToPage(PAGE_SETTINGS) },
+                                        onOpenAppsTab = { navigateToPage(PAGE_APPS) },
+                                        onCopyText = copyToClipboard,
+                                    )
+                                }
+                                PAGE_SETTINGS -> {
+                                    ProxySettingsScreen(
+                                        settings = settings,
+                                        bootstrapStatus = bootstrapStatus,
+                                        lanIp = lanIp,
+                                        upstreamTestState = upstreamTestState,
+                                        scanProgress = scanProgress,
+                                        cfProxyScanState = cfProxyScanState,
+                                        onToggleGhostMode = { enabled -> viewModel.setGhostModeEnabled(enabled) },
+                                        onTogglePsiphonCloudflare = { enabled -> viewModel.setPsiphonCloudflareEnabled(enabled) },
+                                        onSaveCloudflareWorker = { url, secret, cleanIp, domain, nat64 ->
+                                            viewModel.updateCloudflareWorkerSettings(url, secret, cleanIp, domain, nat64)
+                                        },
+                                        onScanCfProxyIps = { domain ->
+                                            viewModel.scanCloudflareProxyIps(domain)
+                                        },
+                                        onPingCfCountryIps = { regionCode ->
+                                            viewModel.pingCfCountryIps(regionCode)
+                                        },
+                                        onSelectCfCountry = { country, singleIp ->
+                                            viewModel.setCfSelectedCountry(country, singleIp)
+                                        },
+                                        onSaveRealDelayHost = { host -> viewModel.updateRealDelayHost(host) },
+                                        onToggleWavingFlagBg = { enabled -> viewModel.setWavingFlagBackgroundEnabled(enabled) },
+                                        onRefreshLanIp = { viewModel.refreshLanIp() },
+                                        onSaveLanProxy = { enabled, socks, http ->
+                                            viewModel.updateLanProxy(enabled, socks, http)
+                                        },
+                                        onSaveUpstreamProxy = { enabled, proto, host, port, user, pass ->
+                                            viewModel.updateUpstreamProxy(enabled, proto, host, port, user, pass)
+                                        },
+                                        onTestUpstreamProxy = { host, port ->
+                                            viewModel.testUpstreamProxy(host, port)
+                                        },
+                                        onSaveFronting = { dom, ip, cdn, sni, emptySni, meek, cleanIp, cidr ->
+                                            viewModel.updateFrontingSettings(dom, ip, cdn, sni, emptySni, meek, cleanIp, cidr)
+                                        },
+                                        onSaveMultiConnection = { enabled, count ->
+                                            viewModel.updateMultiConnection(enabled, count)
+                                        },
+                                        onStartFrontingScan = { cdn, full, sni, emptySni, meek, cidr ->
+                                            viewModel.startFrontingIpScan(cdn, full, sni, emptySni, meek, cidr)
+                                        },
+                                        onStopFrontingScan = { viewModel.stopFrontingIpScan() },
+                                        onToggleScannedIp = { ip, cdn ->
+                                            viewModel.toggleScannedFrontingIp(ip, cdn)
+                                        },
+                                        onSelectTopScannedIps = { count ->
+                                            viewModel.selectTopScannedIps(count)
+                                        },
+                                        onTestIpUploadSpeed = { ip ->
+                                            viewModel.testScannedIpUploadSpeed(ip)
+                                        },
+                                        onTestAllIpUploads = {
+                                            viewModel.testAllScannedIpsUploadSpeed()
+                                        },
+                                        onImportCleanIpsFile = { uri ->
+                                            viewModel.importCleanIpsFromUri(uri) { count ->
                                                 coroutineScope.launch {
-                                                    snackbarHostState.showSnackbar(strings.cacheClearedToast)
+                                                    snackbarHostState.showSnackbar(
+                                                        if (count > 0) String.format(strings.cleanIpsImportedToast, count) else strings.importFailedToast,
+                                                    )
                                                 }
                                             }
-                                        }
-                                    },
-                                    onSelectLanguagePreference = { pref -> viewModel.setLanguagePreference(pref) },
-                                    onSelectThemeMode = { mode -> viewModel.setThemeMode(mode) },
-                                    onSelectColorPalette = { palette -> viewModel.setColorPalette(palette) },
-                                    onCopyText = copyToClipboard,
-                                )
-                            }
-                            composable(ROUTE_APPS) {
-                                PerAppRoutingScreen(
-                                    settings = settings,
-                                    installedApps = installedApps,
-                                    isLoading = isLoadingApps,
-                                    onModeChange = { mode -> viewModel.setPerAppMode(mode) },
-                                    onTogglePackage = { pkg -> viewModel.togglePackageSelection(pkg) },
-                                    onSelectAllVisible = { pkgs -> viewModel.selectAllVisiblePackages(pkgs) },
-                                    onClearSelection = { viewModel.clearSelectedPackages() },
-                                    onAddManualPackage = { pkg -> viewModel.addManualPackage(pkg) },
-                                )
-                            }
-                            composable(ROUTE_LOGS) {
-                                LogsScreen(
-                                    logs = logs,
-                                    onCopyLogs = copyToClipboard,
-                                    onClearLogs = { viewModel.clearLogs() },
-                                )
+                                        },
+                                        onSaveIpScanConcurrency = { count ->
+                                            viewModel.setIpScanConcurrency(count)
+                                        },
+                                        onSaveTunnelTuning = { proto, tls, latency, disableTimeouts ->
+                                            viewModel.updateTunnelTuning(proto, tls, latency, disableTimeouts)
+                                        },
+                                        onSaveDpiEvasion = { mode, fragSize, jitterMs, autoTls ->
+                                            viewModel.updateDpiEvasionSettings(mode, fragSize, jitterMs, autoTls)
+                                        },
+                                        onSaveMux = { enabled, concurrency ->
+                                            viewModel.updateMuxSettings(enabled, concurrency)
+                                        },
+                                        onSaveCustomCoreConfig = { json, entries ->
+                                            viewModel.updateCustomCoreConfig(json, entries)
+                                        },
+                                        onImportCoreFile = { uri, isServerEntries ->
+                                            viewModel.importCoreFileFromUri(uri, isServerEntries) { ok ->
+                                                coroutineScope.launch {
+                                                    snackbarHostState.showSnackbar(
+                                                        if (ok) strings.importSuccessToast else strings.importFailedToast,
+                                                    )
+                                                }
+                                            }
+                                        },
+                                        onImportConfigUrl = { url, onDone ->
+                                            viewModel.importConfigFromUrl(url) { ok ->
+                                                onDone(ok)
+                                                coroutineScope.launch {
+                                                    snackbarHostState.showSnackbar(
+                                                        if (ok) strings.importUrlSuccessToast else strings.importUrlFailedToast,
+                                                    )
+                                                }
+                                            }
+                                        },
+                                        onResetPsiphonCache = {
+                                            viewModel.resetPsiphonCache { ok ->
+                                                if (ok) {
+                                                    coroutineScope.launch {
+                                                        snackbarHostState.showSnackbar(strings.cacheClearedToast)
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        onSelectLanguagePreference = { pref -> viewModel.setLanguagePreference(pref) },
+                                        onSelectThemeMode = { mode -> viewModel.setThemeMode(mode) },
+                                        onSelectColorPalette = { palette -> viewModel.setColorPalette(palette) },
+                                        onCopyText = copyToClipboard,
+                                    )
+                                }
+                                PAGE_APPS -> {
+                                    PerAppRoutingScreen(
+                                        settings = settings,
+                                        installedApps = installedApps,
+                                        isLoading = isLoadingApps,
+                                        onModeChange = { mode -> viewModel.setPerAppMode(mode) },
+                                        onTogglePackage = { pkg -> viewModel.togglePackageSelection(pkg) },
+                                        onSelectAllVisible = { pkgs -> viewModel.selectAllVisiblePackages(pkgs) },
+                                        onClearSelection = { viewModel.clearSelectedPackages() },
+                                        onAddManualPackage = { pkg -> viewModel.addManualPackage(pkg) },
+                                    )
+                                }
+                                PAGE_LOGS -> {
+                                    LogsScreen(
+                                        logs = logs,
+                                        onCopyLogs = copyToClipboard,
+                                        onClearLogs = { viewModel.clearLogs() },
+                                    )
+                                }
+                                PAGE_GUIDE -> {
+                                    HelpGuideScreen()
+                                }
                             }
                         }
                     }

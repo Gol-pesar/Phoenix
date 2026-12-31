@@ -2,13 +2,16 @@ package com.example.vpn
 
 import android.content.Context
 import android.os.Build
+import com.example.model.DpiEvasionMode
 import com.example.model.PhoenixSettings
+import com.example.model.TlsProfilePreset
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 data class BootstrapConfigStatus(
     val hasRemoteServerList: Boolean,
@@ -30,8 +33,17 @@ object PsiphonConfigBuilder {
     private const val DEFAULT_SPONSOR_ID = "FFFFFFFFFFFFFFFF"
     private const val PSIPHON_DATA_DIR_NAME = "psiphon_core"
     private const val PSIPHON_FRONTED_DATA_DIR_NAME = "psiphon_fronted_cache"
+    private const val PSIPHON_HOP2_DATA_DIR_NAME = "psiphon_hop2_core"
     private const val FRONTING_FINGERPRINT_FILE = ".fronting_fingerprint"
     private const val IPC_DIR_NAME = "phoenix_ipc"
+
+    private val tlsRotationCounter = AtomicInteger(0)
+    private val autoRotateTlsProfiles = listOf(
+        "Randomized",
+        "Chrome120",
+        "Firefox120",
+        "iOS14",
+    )
 
     private const val BUNDLED_CONFIG_ASSET_JSON = "psiphon_config.json"
     private const val BUNDLED_CONFIG_ASSET_RAW = "psiphon_config"
@@ -201,11 +213,12 @@ object PsiphonConfigBuilder {
             root.put("EstablishTunnelPausePeriodSeconds", 1)
         }
 
-        // Proxy Ports: when Psiphon + CloudFlare is active, Hop 1 binds dedicated internal local ports
-        // so CloudflareWorkerBridge chains through Hop 1 and exposes the user's primary SOCKS/HTTP ports.
+        // Proxy Ports: when a 2nd hop (Psiphon in Psiphon OR Psiphon + CloudFlare) is active,
+        // Hop 1 binds dedicated internal local ports while Hop 2 exposes the user's primary ports.
+        val isTwoHop = settings.psiphonCloudflareEnabled || settings.psiphonInPsiphonEnabled
         val userSocksPort = settings.localSocksPort.takeIf { it in 1024..65535 } ?: 23080
         val userHttpPort = settings.localHttpPort.takeIf { it in 1024..65535 && it != userSocksPort } ?: (userSocksPort + 1)
-        val (socksPort, httpPort) = if (settings.psiphonCloudflareEnabled) {
+        val (socksPort, httpPort) = if (isTwoHop) {
             resolveHop1InternalPorts(userSocksPort, userHttpPort)
         } else {
             userSocksPort to userHttpPort
@@ -216,15 +229,15 @@ object PsiphonConfigBuilder {
         root.put("DisableLocalHTTPProxy", false)
         root.put("DisableLocalSocksProxy", false)
 
-        if (!settings.psiphonCloudflareEnabled && settings.lanProxyEnabled) {
+        if (!isTwoHop && settings.lanProxyEnabled) {
             root.put("ListenInterface", "any")
         } else {
             root.remove("ListenInterface")
         }
 
-        // Egress Region: when Psiphon + CloudFlare is enabled, let Hop 1 connect to the fastest entry server
-        // while CloudflareWorkerBridge routes exit traffic through the user's selected ProxyIP country.
-        val region = if (settings.psiphonCloudflareEnabled) {
+        // Egress Region: when a 2nd hop is enabled, let Hop 1 connect to the fastest reachable server
+        // while Hop 2 (Psiphon #2 or CloudFlare Worker) locks & stabilizes the user's target country.
+        val region = if (isTwoHop) {
             ""
         } else {
             settings.egressRegion.trim().uppercase(Locale.US)
@@ -285,6 +298,12 @@ object PsiphonConfigBuilder {
 
         if (settings.tlsProfilePreset.psiphonProfileName.isNotBlank()) {
             root.put("CustomTLSProfile", settings.tlsProfilePreset.psiphonProfileName)
+        } else if (settings.dpiAutoTlsRotate && settings.tlsProfilePreset == TlsProfilePreset.AUTO) {
+            val rotated = autoRotateTlsProfiles[tlsRotationCounter.getAndIncrement() % autoRotateTlsProfiles.size]
+            root.put("CustomTLSProfile", rotated)
+        }
+        if (settings.dpiEvasionMode != DpiEvasionMode.OFF) {
+            root.put("UseFragmentor", true)
         }
         if (settings.networkLatencyMultiplier > 1.05f) {
             root.put("NetworkLatencyMultiplier", settings.networkLatencyMultiplier.toDouble())
@@ -293,6 +312,88 @@ object PsiphonConfigBuilder {
             root.put("DisableTimeouts", true)
         }
 
+        root.put("EmitDiagnosticNotices", false)
+        root.put("EmitBytesTransferred", true)
+        root.put("EmitServerAlerts", true)
+        root.put("UseIndistinguishableTLS", true)
+
+        return root.toString()
+    }
+
+    /**
+     * Builds the Psiphon configuration for Hop 2 (Psiphon in Psiphon — isolated `:vpn_hop2` process).
+     * Chains over Hop 1's local HTTP proxy (`127.0.0.1:<hop1HttpPort>`) and locks `EgressRegion`
+     * onto the user's chosen country so Hop 2 guarantees the target country even when Hop 1 cannot!
+     */
+    fun buildHop2ConfigJson(
+        context: Context,
+        settings: PhoenixSettings,
+        hop1HttpPort: Int,
+    ): String {
+        val root = JSONObject()
+
+        val bundledJsonText = loadBundledConfigJson(context)
+        if (bundledJsonText.isNotBlank()) {
+            runCatching {
+                val bundledJson = JSONObject(bundledJsonText)
+                val keys = bundledJson.keys()
+                while (keys.hasNext()) {
+                    val key = keys.next()
+                    root.put(key, bundledJson.get(key))
+                }
+            }
+        }
+        if (settings.customPsiphonConfigJson.isNotBlank()) {
+            runCatching {
+                val customJson = JSONObject(settings.customPsiphonConfigJson.trim())
+                val keys = customJson.keys()
+                while (keys.hasNext()) {
+                    val key = keys.next()
+                    root.put(key, customJson.get(key))
+                }
+            }
+        }
+
+        if (!root.has("PropagationChannelId") || root.optString("PropagationChannelId").isBlank()) {
+            root.put("PropagationChannelId", DEFAULT_PROPAGATION_CHANNEL_ID)
+        }
+        if (!root.has("SponsorId") || root.optString("SponsorId").isBlank()) {
+            root.put("SponsorId", DEFAULT_SPONSOR_ID)
+        }
+
+        val hop2DataDir = File(context.filesDir, PSIPHON_HOP2_DATA_DIR_NAME).apply { mkdirs() }
+        root.put("DataRootDirectory", hop2DataDir.absolutePath)
+        root.put("ClientPlatform", "Android_${Build.VERSION.RELEASE}_${Build.VERSION.SDK_INT}")
+        root.put("ClientVersion", "1")
+        root.put("EstablishTunnelTimeoutSeconds", 0)
+        root.put("EstablishTunnelPausePeriodSeconds", 1)
+
+        // Expose user's primary SOCKS5 & HTTP ports (with optional LAN sharing)
+        val userSocksPort = settings.localSocksPort.takeIf { it in 1024..65535 } ?: 23080
+        val userHttpPort = settings.localHttpPort.takeIf { it in 1024..65535 && it != userSocksPort } ?: (userSocksPort + 1)
+        root.put("LocalSocksProxyPort", userSocksPort)
+        root.put("LocalHttpProxyPort", userHttpPort)
+        root.put("DisableLocalHTTPProxy", false)
+        root.put("DisableLocalSocksProxy", false)
+        if (settings.lanProxyEnabled) {
+            root.put("ListenInterface", "any")
+        } else {
+            root.remove("ListenInterface")
+        }
+
+        // Lock Hop 2 onto the user's chosen Egress Region!
+        root.put("EgressRegion", settings.egressRegion.trim().uppercase(Locale.US))
+
+        // Chain Hop 2 through Hop 1's live Psiphon tunnel
+        root.put("UpstreamProxyURL", "http://127.0.0.1:$hop1HttpPort")
+
+        // Since Hop 2 runs inside Hop 1's encrypted tunnel, use fast unfronted TCP protocols (no fronting overhead)
+        root.put(
+            "LimitTunnelProtocols",
+            JSONArray(listOf("OSSH", "SSH", "UNFRONTED-MEEK-HTTPS-OSSH", "UNFRONTED-MEEK-OSSH")),
+        )
+        root.put("TunnelPoolSize", 2)
+        root.put("ConnectionWorkerPoolSize", 32)
         root.put("EmitDiagnosticNotices", false)
         root.put("EmitBytesTransferred", true)
         root.put("EmitServerAlerts", true)
@@ -383,7 +484,7 @@ object PsiphonConfigBuilder {
 
     fun resetPsiphonDataStore(context: Context): Boolean {
         return runCatching {
-            listOf(PSIPHON_DATA_DIR_NAME, PSIPHON_FRONTED_DATA_DIR_NAME).forEach { dirName ->
+            listOf(PSIPHON_DATA_DIR_NAME, PSIPHON_FRONTED_DATA_DIR_NAME, PSIPHON_HOP2_DATA_DIR_NAME).forEach { dirName ->
                 val dir = File(context.filesDir, dirName)
                 if (dir.exists()) {
                     dir.deleteRecursively()
@@ -402,6 +503,22 @@ object PsiphonConfigBuilder {
         val dir = File(context.filesDir, IPC_DIR_NAME).apply { mkdirs() }
         val configFile = File(dir, "active_config.json")
         val entriesFile = File(dir, "active_server_entries.txt")
+        configFile.writeText(configJson, Charsets.UTF_8)
+        entriesFile.writeText(serverEntries, Charsets.UTF_8)
+        return IpcPayloadPaths(
+            configFilePath = configFile.absolutePath,
+            serverEntriesFilePath = entriesFile.absolutePath,
+        )
+    }
+
+    fun writeHop2IpcPayloadFiles(
+        context: Context,
+        configJson: String,
+        serverEntries: String,
+    ): IpcPayloadPaths {
+        val dir = File(context.filesDir, IPC_DIR_NAME).apply { mkdirs() }
+        val configFile = File(dir, "hop2_config.json")
+        val entriesFile = File(dir, "hop2_server_entries.txt")
         configFile.writeText(configJson, Charsets.UTF_8)
         entriesFile.writeText(serverEntries, Charsets.UTF_8)
         return IpcPayloadPaths(

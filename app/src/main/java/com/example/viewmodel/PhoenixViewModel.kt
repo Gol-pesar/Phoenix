@@ -20,12 +20,15 @@ import com.example.model.CachedAutoStrategy
 import com.example.model.CfProxyScanState
 import com.example.model.CloudflareProxyCountryGroup
 import com.example.model.ConnectionStage
+import com.example.model.DpiEvasionMode
+import com.example.model.EgressRegions
 import com.example.model.FrontingCdnProvider
 import com.example.model.InstalledAppInfo
 import com.example.model.IpScanProgress
 import com.example.model.LanguagePreference
 import com.example.model.LogEntry
 import com.example.model.LogLevel
+import com.example.model.Nat64Preset
 import com.example.model.PerAppMode
 import com.example.model.PhoenixColorPalette
 import com.example.model.PhoenixSettings
@@ -386,7 +389,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                     val preferredRegion = currentSettings.egressRegion.trim().uppercase()
                         .ifBlank { lastRegion }
 
-                    if (preferredRegion.isNotBlank() && currentSettings.egressRegion.isBlank()) {
+                    if (preferredRegion.isNotBlank() && currentSettings.egressRegion.isBlank() && !currentSettings.isDoubleHopActive) {
                         _connectionStage.value = ConnectionStage.ConnectingRegion(
                             regionCode = preferredRegion,
                             tunnels = manualTunnels,
@@ -423,7 +426,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                         )
                     } else {
                         _connectionStage.value = ConnectionStage.ConnectingRegion(
-                            regionCode = currentSettings.egressRegion.trim().uppercase(),
+                            regionCode = if (currentSettings.isDoubleHopActive) "" else currentSettings.egressRegion.trim().uppercase(),
                             tunnels = manualTunnels,
                             ipCount = manualIpCount,
                         )
@@ -613,8 +616,10 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                         // If the user explicitly chose a country, try it (3.2s) then instant any-country fallback (3.2s);
                         // if user left country on AUTO, race ANY fastest country directly in one 3.8s shot!
                         val explicitUserRegion = currentSettings.egressRegion.trim().uppercase()
-                        val cachedPhases: List<Pair<String, Long>> = if (explicitUserRegion.isNotBlank() && !currentSettings.psiphonCloudflareEnabled) {
+                        val cachedPhases: List<Pair<String, Long>> = if (explicitUserRegion.isNotBlank() && !currentSettings.isDoubleHopActive) {
                             listOf(explicitUserRegion to 3_200L, "" to 3_200L)
+                        } else if (currentSettings.isDoubleHopActive) {
+                            listOf(explicitUserRegion to 4_200L)
                         } else {
                             listOf("" to 3_800L)
                         }
@@ -760,7 +765,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                     // When user chose Auto country, connect directly to ANY fastest country in 1 single shot
                     // without wasting 3s restarting Psiphon for a stale previous country.
                     val regionAttempts = when {
-                        currentSettings.psiphonCloudflareEnabled -> listOf(explicitRegion)
+                        currentSettings.isDoubleHopActive -> listOf(explicitRegion)
                         explicitRegion.isNotBlank() && index == 0 -> listOf(explicitRegion, "")
                         else -> listOf("")
                     }
@@ -902,8 +907,8 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
         effectiveSettings: PhoenixSettings,
         autoStrategyTag: String?,
     ) {
-        // Build config JSON and parallel-patched server entries concurrently across CPU cores
-        val (bootstrap, ipcPaths) = kotlinx.coroutines.coroutineScope {
+        // Build Hop 1 (and optional Hop 2 for Psiphon-in-Psiphon) config JSON & entries concurrently
+        val (bootstrap, ipcPaths, hop2IpcPaths) = kotlinx.coroutines.coroutineScope {
             val bootstrapDef = async(Dispatchers.Default) {
                 PsiphonConfigBuilder.analyzeBootstrapReadiness(ctx, effectiveSettings)
             }
@@ -913,12 +918,24 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
             val entriesDef = async(Dispatchers.Default) {
                 PsiphonConfigBuilder.resolveEffectiveServerEntries(ctx, effectiveSettings)
             }
+            val hop2Def = if (effectiveSettings.psiphonInPsiphonEnabled) {
+                async(Dispatchers.Default) {
+                    val userSocks = effectiveSettings.localSocksPort.takeIf { it in 1024..65535 } ?: 23080
+                    val userHttp = effectiveSettings.localHttpPort.takeIf { it in 1024..65535 && it != userSocks } ?: (userSocks + 1)
+                    val (_, hop1Http) = PsiphonConfigBuilder.resolveHop1InternalPorts(userSocks, userHttp)
+                    val h2Config = PsiphonConfigBuilder.buildHop2ConfigJson(ctx, effectiveSettings, hop1Http)
+                    val h2Entries = PsiphonConfigBuilder.resolveRawUnfrontedServerEntries(ctx, effectiveSettings)
+                    PsiphonConfigBuilder.writeHop2IpcPayloadFiles(ctx, h2Config, h2Entries)
+                }
+            } else {
+                null
+            }
             val paths = PsiphonConfigBuilder.writeIpcPayloadFiles(
                 context = ctx,
                 configJson = configDef.await(),
                 serverEntries = entriesDef.await(),
             )
-            bootstrapDef.await() to paths
+            Triple(bootstrapDef.await(), paths, hop2Def?.await())
         }
         _bootstrapStatus.value = bootstrap
 
@@ -945,6 +962,12 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
             if (effectiveSettings.muxEnabled) {
                 append(" MUX=${effectiveSettings.muxConcurrency}x")
             }
+            if (effectiveSettings.dpiEvasionMode != DpiEvasionMode.OFF) {
+                append(" DPI=${effectiveSettings.dpiEvasionMode.name}")
+            }
+            if (effectiveSettings.psiphonInPsiphonEnabled) {
+                append(" PsiphonInPsiphon=ON")
+            }
             if (effectiveSettings.psiphonCloudflareEnabled) {
                 append(" Psiphon+CF=ON")
             }
@@ -968,13 +991,24 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
             putExtra(PhoenixVpnIpc.EXTRA_HTTP_PORT, effectiveSettings.localHttpPort)
             putExtra(PhoenixVpnIpc.EXTRA_EGRESS_REGION, effectiveSettings.egressRegion)
             putExtra(PhoenixVpnIpc.EXTRA_UPSTREAM_ENABLED, effectiveSettings.upstreamProxyEnabled)
+            putExtra(PhoenixVpnIpc.EXTRA_PSIPHON_IN_PSIPHON, effectiveSettings.psiphonInPsiphonEnabled)
+            if (hop2IpcPaths != null) {
+                putExtra(PhoenixVpnIpc.EXTRA_HOP2_CONFIG_FILE_PATH, hop2IpcPaths.configFilePath)
+                putExtra(PhoenixVpnIpc.EXTRA_HOP2_ENTRIES_FILE_PATH, hop2IpcPaths.serverEntriesFilePath)
+            }
             putExtra(PhoenixVpnIpc.EXTRA_PSIPHON_CLOUDFLARE, effectiveSettings.psiphonCloudflareEnabled)
             putExtra(PhoenixVpnIpc.EXTRA_CF_WORKER_URL, effectiveSettings.cfWorkerUrl)
+            putExtra(PhoenixVpnIpc.EXTRA_CF_WORKER_SECRET, effectiveSettings.cfWorkerSecret)
             putExtra(PhoenixVpnIpc.EXTRA_CF_CLEAN_IP, effectiveSettings.cfCleanIp)
             putExtra(PhoenixVpnIpc.EXTRA_CF_PROXYIP_DOMAIN, effectiveSettings.cfProxyIpDomain)
             putExtra(PhoenixVpnIpc.EXTRA_CF_SELECTED_COUNTRY, effectiveSettings.cfSelectedCountry)
+            putExtra(PhoenixVpnIpc.EXTRA_CF_SELECTED_PROXY_IP, effectiveSettings.cfSelectedProxyIp)
+            putExtra(PhoenixVpnIpc.EXTRA_CF_NAT64_PRESET, effectiveSettings.cfNat64Preset.key)
             putExtra(PhoenixVpnIpc.EXTRA_MUX_ENABLED, effectiveSettings.muxEnabled)
             putExtra(PhoenixVpnIpc.EXTRA_MUX_CONCURRENCY, effectiveSettings.muxConcurrency)
+            putExtra(PhoenixVpnIpc.EXTRA_DPI_EVASION_MODE, effectiveSettings.dpiEvasionMode.key)
+            putExtra(PhoenixVpnIpc.EXTRA_DPI_FRAGMENT_SIZE, effectiveSettings.dpiFragmentSize)
+            putExtra(PhoenixVpnIpc.EXTRA_DPI_JITTER_MS, effectiveSettings.dpiFragmentJitterMs)
             putExtra(PhoenixVpnIpc.EXTRA_FRONTING_SUMMARY, frontingSummary)
             putExtra(PhoenixVpnIpc.EXTRA_ATTEMPT_ID, attemptId)
         }
@@ -1108,6 +1142,16 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun setPsiphonInPsiphonEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsRepository.setPsiphonInPsiphonEnabled(enabled)
+            TunnelStateHolder.appendLog(
+                LogLevel.INFO,
+                if (enabled) "Psiphon-in-Psiphon (Country Lock on Hop 2) enabled." else "Psiphon-in-Psiphon disabled.",
+            )
+        }
+    }
+
     fun setPsiphonCloudflareEnabled(enabled: Boolean) {
         viewModelScope.launch {
             settingsRepository.setPsiphonCloudflareEnabled(enabled)
@@ -1116,32 +1160,43 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
 
     fun updateCloudflareWorkerSettings(
         workerUrl: String,
+        workerSecret: String,
         cleanIp: String,
         proxyIpDomain: String,
+        nat64Preset: Nat64Preset,
     ) {
         viewModelScope.launch {
-            settingsRepository.updateCloudflareWorkerSettings(workerUrl, cleanIp, proxyIpDomain)
+            settingsRepository.updateCloudflareWorkerSettings(
+                workerUrl = workerUrl,
+                cleanIp = cleanIp,
+                proxyIpDomain = proxyIpDomain,
+                workerSecret = workerSecret,
+                nat64Preset = nat64Preset,
+            )
             TunnelStateHolder.appendLog(
                 LogLevel.INFO,
-                "Updated Psiphon + CloudFlare Worker settings (${workerUrl.trim().ifBlank { "default" }}).",
+                "Saved CloudFlare Worker settings (URL=${workerUrl.trim().ifBlank { "not set" }}, NAT64=${nat64Preset.label}, Secret=${if (workerSecret.isBlank()) "none" else "set"}).",
             )
         }
     }
 
     fun scanCloudflareProxyIps(
-        workerUrlOverride: String? = null,
-        cleanIpOverride: String? = null,
         proxyDomainOverride: String? = null,
     ) {
         cfProxyScanJob?.cancel()
         val s = settings.value
-        val wUrl = (workerUrlOverride ?: s.cfWorkerUrl).trim().ifBlank { CloudflareWorkerBridge.DEFAULT_WORKER_URL }
-        val cIp = (cleanIpOverride ?: s.cfCleanIp).trim()
-        val pDomain = (proxyDomainOverride ?: s.cfProxyIpDomain).trim().ifBlank { CloudflareWorkerBridge.DEFAULT_PROXYIP_DOMAIN }
+        val pDomain = (proxyDomainOverride ?: s.cfProxyIpDomain).trim()
+            .ifBlank { CloudflareWorkerBridge.DEFAULT_PROXYIP_DOMAIN }
 
         cfProxyScanJob = viewModelScope.launch(Dispatchers.IO) {
             _cfProxyScanState.value = CfProxyScanState.Scanning
-            settingsRepository.updateCloudflareWorkerSettings(wUrl, cIp, pDomain)
+            settingsRepository.updateCloudflareWorkerSettings(
+                workerUrl = s.cfWorkerUrl,
+                cleanIp = s.cfCleanIp,
+                proxyIpDomain = pDomain,
+                workerSecret = s.cfWorkerSecret,
+                nat64Preset = s.cfNat64Preset,
+            )
             val state = telemetry.value
             val isAlive = state.status == TunnelStatus.CONNECTED || state.status == TunnelStatus.GHOST_STANDBY
             val activeSocks = if (isAlive) state.activeSocksPort.takeIf { it > 0 } else null
@@ -1149,19 +1204,17 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
 
             TunnelStateHolder.appendLog(
                 LogLevel.INFO,
-                "[CloudFlare] Checking ProxyIPs behind $pDomain (${if (activeSocks != null) "via active tunnel" else "direct HTTPS"})…",
+                "[ProxyIP] Resolving $pDomain via Cloudflare+Google DoH & api.ip.sb (${if (activeSocks != null) "via tunnel" else "direct"})…",
             )
             try {
                 val groups = CloudflareWorkerBridge.fetchCategorizedProxyIps(
-                    workerUrl = wUrl,
-                    cleanCfIp = cIp,
                     proxyIpDomain = pDomain,
                     socksPort = activeSocks,
                     directNetwork = directNet,
                 )
                 if (groups.isEmpty()) {
-                    _cfProxyScanState.value = CfProxyScanState.Failure("No ProxyIPs returned")
-                    TunnelStateHolder.appendLog(LogLevel.WARN, "[CloudFlare] No ProxyIPs returned for $pDomain.")
+                    _cfProxyScanState.value = CfProxyScanState.Failure("No ProxyIPs returned from DoH")
+                    TunnelStateHolder.appendLog(LogLevel.WARN, "[ProxyIP] No A-record IPs resolved for $pDomain.")
                 } else {
                     val json = CloudflareProxyCountryGroup.toJsonListString(groups)
                     settingsRepository.saveCfCachedProxyGroupsJson(json)
@@ -1169,7 +1222,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                     _cfProxyScanState.value = CfProxyScanState.Success(totalIps = total, countryCount = groups.size)
                     TunnelStateHolder.appendLog(
                         LogLevel.TUNNEL,
-                        "[CloudFlare] Categorized $total ProxyIPs across ${groups.size} countries.",
+                        "[ProxyIP] Categorized $total IPs across ${groups.size} countries (DoH + api.ip.sb).",
                     )
                 }
             } catch (e: CancellationException) {
@@ -1177,15 +1230,71 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
             } catch (e: Exception) {
                 val msg = e.message ?: e.javaClass.simpleName
                 _cfProxyScanState.value = CfProxyScanState.Failure(msg)
-                TunnelStateHolder.appendLog(LogLevel.WARN, "[CloudFlare] ProxyIP scan failed: $msg")
+                TunnelStateHolder.appendLog(LogLevel.WARN, "[ProxyIP] DoH/GeoIP scan failed: $msg")
             }
         }
     }
 
-    fun setCfSelectedCountry(country: String) {
+    fun pingCfCountryIps(regionCode: String) {
+        val targetKey = regionCode.trim()
+        if (targetKey.isBlank()) return
+        cfProxyScanJob?.cancel()
+        cfProxyScanJob = viewModelScope.launch(Dispatchers.IO) {
+            val currentGroups = settings.value.parsedCfProxyGroups()
+            val idx = currentGroups.indexOfFirst {
+                it.regionCode.equals(targetKey, ignoreCase = true) ||
+                    it.countryLabel.equals(targetKey, ignoreCase = true)
+            }
+            if (idx < 0) return@launch
+            val group = currentGroups[idx]
+            val countryDisplay = EgressRegions.findByCode(group.regionCode.ifBlank { group.countryLabel }).nameEn
+
+            _cfProxyScanState.value = CfProxyScanState.PingingCountry(targetKey)
+            val state = telemetry.value
+            val isAlive = state.status == TunnelStatus.CONNECTED || state.status == TunnelStatus.GHOST_STANDBY
+            val activeSocks = if (isAlive) state.activeSocksPort.takeIf { it > 0 } else null
+            val directNet = if (activeSocks == null) NetworkUtils.findDirectPhysicalNetwork(getApplication()) else null
+
+            TunnelStateHolder.appendLog(
+                LogLevel.INFO,
+                "[ProxyIP] TCP-443 pinging ${group.proxies.size} IPs in $countryDisplay (1200ms timeout)…",
+            )
+            try {
+                val (sortedIps, rawPings) = CloudflareWorkerBridge.pingCountryIps(
+                    ips = group.proxies,
+                    socksPort = activeSocks,
+                    directNetwork = directNet,
+                )
+                val nullablePings: Map<String, Int?> = rawPings.mapValues { (_, ms) -> if (ms >= 0) ms else null }
+                val updatedGroup = group.copy(proxies = sortedIps, ipPings = nullablePings)
+                val updatedGroups = currentGroups.toMutableList().apply { set(idx, updatedGroup) }
+                settingsRepository.saveCfCachedProxyGroupsJson(
+                    CloudflareProxyCountryGroup.toJsonListString(updatedGroups),
+                )
+                val reachable = nullablePings.values.count { it != null }
+                val best = updatedGroup.bestPingMs()
+                _cfProxyScanState.value = CfProxyScanState.Success(
+                    totalIps = updatedGroups.sumOf { it.proxies.size },
+                    countryCount = updatedGroups.size,
+                )
+                TunnelStateHolder.appendLog(
+                    LogLevel.TUNNEL,
+                    "[ProxyIP] $countryDisplay TCP-443 ping complete: $reachable/${sortedIps.size} reachable" +
+                        if (best != null) " (fastest ${best}ms)." else ".",
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _cfProxyScanState.value = CfProxyScanState.Failure(e.message ?: "Ping failed")
+            }
+        }
+    }
+
+    fun setCfSelectedCountry(country: String, selectedProxyIp: String = "") {
         val clean = country.trim()
+        val cleanIp = selectedProxyIp.trim()
         viewModelScope.launch {
-            settingsRepository.setCfSelectedCountry(clean)
+            settingsRepository.setCfSelectedCountry(clean, cleanIp)
             val state = telemetry.value
             val isAlive = state.status == TunnelStatus.CONNECTED || state.status == TunnelStatus.GHOST_STANDBY
             if (isAlive && settings.value.psiphonCloudflareEnabled) {
@@ -1193,9 +1302,25 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                 val intent = Intent(ctx, PhoenixVpnService::class.java).apply {
                     action = PhoenixVpnService.ACTION_SWITCH_CF_COUNTRY
                     putExtra(PhoenixVpnIpc.EXTRA_CF_SELECTED_COUNTRY, clean)
+                    putExtra(PhoenixVpnIpc.EXTRA_CF_SELECTED_PROXY_IP, cleanIp)
                 }
                 ctx.startService(intent)
             }
+        }
+    }
+
+    fun updateDpiEvasionSettings(
+        mode: DpiEvasionMode,
+        fragmentSize: Int,
+        jitterMs: Int,
+        autoTlsRotate: Boolean,
+    ) {
+        viewModelScope.launch {
+            settingsRepository.updateDpiEvasionSettings(mode, fragmentSize, jitterMs, autoTlsRotate)
+            TunnelStateHolder.appendLog(
+                LogLevel.INFO,
+                "Anti-DPI updated: Mode=${mode.name}, Frag=${fragmentSize}B, Jitter=${jitterMs}ms, AutoTlsRotate=$autoTlsRotate.",
+            )
         }
     }
 

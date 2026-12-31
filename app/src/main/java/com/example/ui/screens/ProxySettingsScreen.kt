@@ -74,10 +74,12 @@ import com.example.i18n.LocalAppStrings
 import com.example.i18n.PhoenixStrings
 import com.example.model.AppLanguage
 import com.example.model.CfProxyScanState
+import com.example.model.DpiEvasionMode
 import com.example.model.EgressRegions
 import com.example.model.FrontingCdnProvider
 import com.example.model.IpScanProgress
 import com.example.model.LanguagePreference
+import com.example.model.Nat64Preset
 import com.example.model.PhoenixColorPalette
 import com.example.model.PhoenixSettings
 import com.example.model.ThemeMode
@@ -117,9 +119,16 @@ fun ProxySettingsScreen(
     cfProxyScanState: CfProxyScanState,
     onToggleGhostMode: (Boolean) -> Unit,
     onTogglePsiphonCloudflare: (Boolean) -> Unit,
-    onSaveCloudflareWorker: (workerUrl: String, cleanIp: String, proxyIpDomain: String) -> Unit,
-    onScanCfProxyIps: (workerUrl: String, cleanIp: String, proxyIpDomain: String) -> Unit,
-    onSelectCfCountry: (String) -> Unit,
+    onSaveCloudflareWorker: (
+        workerUrl: String,
+        workerSecret: String,
+        cleanIp: String,
+        proxyIpDomain: String,
+        nat64Preset: Nat64Preset,
+    ) -> Unit,
+    onScanCfProxyIps: (proxyIpDomain: String) -> Unit,
+    onPingCfCountryIps: (regionCode: String) -> Unit,
+    onSelectCfCountry: (country: String, singleIp: String) -> Unit,
     onSaveRealDelayHost: (String) -> Unit,
     onToggleWavingFlagBg: (Boolean) -> Unit,
     onRefreshLanIp: () -> Unit,
@@ -165,6 +174,12 @@ fun ProxySettingsScreen(
         latencyMultiplier: Float,
         disableTimeouts: Boolean,
     ) -> Unit,
+    onSaveDpiEvasion: (
+        mode: DpiEvasionMode,
+        fragmentSize: Int,
+        jitterMs: Int,
+        autoTlsRotate: Boolean,
+    ) -> Unit,
     onSaveMux: (enabled: Boolean, concurrency: Int) -> Unit,
     onSaveCustomCoreConfig: (configJson: String, serverEntries: String) -> Unit,
     onImportCoreFile: (uri: Uri, isServerEntriesFile: Boolean) -> Unit,
@@ -207,10 +222,14 @@ fun ProxySettingsScreen(
     var showPassword by remember { mutableStateOf(false) }
 
     var cfWorkerUrlText by remember(settings.cfWorkerUrl) { mutableStateOf(settings.cfWorkerUrl) }
+    var cfWorkerSecretText by remember(settings.cfWorkerSecret) { mutableStateOf(settings.cfWorkerSecret) }
+    var showCfSecret by remember { mutableStateOf(false) }
     var cfCleanIpText by remember(settings.cfCleanIp) { mutableStateOf(settings.cfCleanIp) }
     var cfProxyIpDomainText by remember(settings.cfProxyIpDomain) { mutableStateOf(settings.cfProxyIpDomain) }
+    var cfNat64Preset by remember(settings.cfNat64Preset) { mutableStateOf(settings.cfNat64Preset) }
     var realDelayHostText by remember(settings.realDelayHost) { mutableStateOf(settings.realDelayHost) }
     val cfProxyGroups = remember(settings.cfCachedProxyGroupsJson) { settings.parsedCfProxyGroups() }
+    var expandedCfCountry by remember { mutableStateOf(settings.cfSelectedCountry) }
 
     var showCoreConfigDialog by remember { mutableStateOf(false) }
     var showImportUrlDialog by remember { mutableStateOf(false) }
@@ -312,6 +331,7 @@ fun ProxySettingsScreen(
                         TunnelTuningSectionCard(
                             settings = settings,
                             onSaveTunnelTuning = onSaveTunnelTuning,
+                            onSaveDpiEvasion = onSaveDpiEvasion,
                             onSaveMux = onSaveMux,
                         )
                     }
@@ -430,10 +450,36 @@ fun ProxySettingsScreen(
                                     value = cfWorkerUrlText,
                                     onValueChange = { cfWorkerUrlText = it },
                                     label = { Text(strings.cfWorkerUrlLabel) },
+                                    placeholder = {
+                                        Text(
+                                            text = strings.cfWorkerUrlPlaceholder,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = cs.onSurfaceVariant.copy(alpha = 0.7f),
+                                        )
+                                    },
                                     singleLine = true,
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .testTag("cf_worker_url_input"),
+                                )
+
+                                OutlinedTextField(
+                                    value = cfWorkerSecretText,
+                                    onValueChange = { cfWorkerSecretText = it },
+                                    label = { Text(strings.cfWorkerSecretOptionalLabel) },
+                                    singleLine = true,
+                                    visualTransformation = if (showCfSecret) VisualTransformation.None else PasswordVisualTransformation(),
+                                    trailingIcon = {
+                                        IconButton(onClick = { showCfSecret = !showCfSecret }) {
+                                            Icon(
+                                                imageVector = if (showCfSecret) PhoenixIcons.VisibilityOff else PhoenixIcons.Visibility,
+                                                contentDescription = strings.cfWorkerSecretOptionalLabel,
+                                            )
+                                        }
+                                    },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("cf_worker_secret_input"),
                                 )
 
                                 OutlinedTextField(
@@ -456,6 +502,43 @@ fun ProxySettingsScreen(
                                         .testTag("cf_proxyip_domain_input"),
                                 )
 
+                                // NAT64 /96 Prefix Presets (Rust Worker protocol)
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(
+                                        text = strings.cfNat64Label,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = cs.onSurfaceVariant,
+                                    )
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Nat64Preset.entries.forEach { preset ->
+                                            FilterChip(
+                                                selected = cfNat64Preset == preset,
+                                                onClick = {
+                                                    cfNat64Preset = preset
+                                                    onSaveCloudflareWorker(
+                                                        cfWorkerUrlText,
+                                                        cfWorkerSecretText,
+                                                        cfCleanIpText,
+                                                        cfProxyIpDomainText,
+                                                        preset,
+                                                    )
+                                                },
+                                                label = {
+                                                    Text(
+                                                        text = preset.label,
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                    )
+                                                },
+                                                modifier = Modifier.testTag("cf_nat64_chip_${preset.key}"),
+                                            )
+                                        }
+                                    }
+                                }
+
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -464,8 +547,10 @@ fun ProxySettingsScreen(
                                         onClick = {
                                             onSaveCloudflareWorker(
                                                 cfWorkerUrlText,
+                                                cfWorkerSecretText,
                                                 cfCleanIpText,
                                                 cfProxyIpDomainText,
+                                                cfNat64Preset,
                                             )
                                         },
                                         modifier = Modifier
@@ -477,11 +562,7 @@ fun ProxySettingsScreen(
 
                                     Button(
                                         onClick = {
-                                            onScanCfProxyIps(
-                                                cfWorkerUrlText,
-                                                cfCleanIpText,
-                                                cfProxyIpDomainText,
-                                            )
+                                            onScanCfProxyIps(cfProxyIpDomainText)
                                         },
                                         enabled = cfProxyScanState !is CfProxyScanState.Scanning,
                                         modifier = Modifier
@@ -541,41 +622,155 @@ fun ProxySettingsScreen(
                                         color = cs.tertiary,
                                     )
 
-                                    FlowRow(
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    // All countries (auto) pill
+                                    FilterChip(
+                                        selected = settings.cfSelectedCountry.isBlank(),
+                                        onClick = {
+                                            expandedCfCountry = ""
+                                            onSelectCfCountry("", "")
+                                        },
+                                        label = {
+                                            Text(
+                                                text = "\uD83C\uDF10 ${strings.cfProxyMixedAll}",
+                                                style = MaterialTheme.typography.labelMedium,
+                                            )
+                                        },
+                                        modifier = Modifier.testTag("cf_country_mixed"),
+                                    )
+
+                                    // Per-country Rust ProxyIP cards with TCP-443 Ping & specific IP selection
+                                    Column(
                                         verticalArrangement = Arrangement.spacedBy(8.dp),
                                         modifier = Modifier.fillMaxWidth(),
                                     ) {
-                                        FilterChip(
-                                            selected = settings.cfSelectedCountry.isBlank(),
-                                            onClick = { onSelectCfCountry("") },
-                                            label = {
-                                                Text(
-                                                    text = "\uD83C\uDF10 ${strings.cfProxyMixedAll}",
-                                                    style = MaterialTheme.typography.labelMedium,
-                                                )
-                                            },
-                                            modifier = Modifier.testTag("cf_country_mixed"),
-                                        )
                                         cfProxyGroups.forEach { group ->
                                             val code = group.regionCode
-                                            val regionItem = if (code.length == 2) EgressRegions.findByCode(code) else null
-                                            val fullName = regionItem?.displayName(settings.language) ?: group.countryLabel
-                                            val flag = if (code.length == 2) EgressRegions.flagForCode(code) else "\uD83C\uDF10"
+                                            val regionItem = EgressRegions.findByCode(code.ifBlank { group.countryLabel })
+                                            val fullName = regionItem.displayName(settings.language)
+                                            val flag = if (code.length == 2) EgressRegions.flagForCode(code) else regionItem.flag
                                             val keyToStore = code.ifBlank { group.countryLabel }
                                             val isSelected = settings.cfSelectedCountry.equals(keyToStore, ignoreCase = true) ||
                                                 settings.cfSelectedCountry.equals(group.countryLabel, ignoreCase = true)
-                                            FilterChip(
-                                                selected = isSelected,
-                                                onClick = { onSelectCfCountry(keyToStore) },
-                                                label = {
-                                                    Text(
-                                                        text = "$flag $fullName (${group.proxies.size})",
-                                                        style = MaterialTheme.typography.labelMedium,
-                                                    )
-                                                },
-                                                modifier = Modifier.testTag("cf_country_${keyToStore.lowercase()}"),
-                                            )
+                                            val isExpanded = expandedCfCountry.equals(keyToStore, ignoreCase = true)
+                                            val isPingingThis = (cfProxyScanState as? CfProxyScanState.PingingCountry)
+                                                ?.countryCode?.equals(keyToStore, ignoreCase = true) == true
+                                            val bestPing = group.bestPingMs()
+
+                                            Surface(
+                                                shape = MaterialTheme.shapes.medium,
+                                                color = if (isSelected) cs.tertiaryContainer.copy(alpha = 0.5f) else cs.surfaceContainerHigh,
+                                                border = BorderStroke(
+                                                    1.dp,
+                                                    if (isSelected) cs.tertiary else cs.outline.copy(alpha = 0.28f),
+                                                ),
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .testTag("cf_country_${keyToStore.lowercase()}"),
+                                            ) {
+                                                Column(
+                                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                                ) {
+                                                    Row(
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .clickable {
+                                                                expandedCfCountry = if (isExpanded) "" else keyToStore
+                                                                onSelectCfCountry(keyToStore, "")
+                                                            },
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                    ) {
+                                                        Text(text = flag, fontSize = 20.sp)
+                                                        Column(modifier = Modifier.weight(1f)) {
+                                                            Text(
+                                                                text = fullName,
+                                                                style = MaterialTheme.typography.titleSmall,
+                                                                fontWeight = FontWeight.SemiBold,
+                                                                color = cs.onSurface,
+                                                                maxLines = 1,
+                                                                overflow = TextOverflow.Ellipsis,
+                                                            )
+                                                            Text(
+                                                                text = buildString {
+                                                                    append("${group.proxies.size} IP")
+                                                                    if (bestPing != null) append(" • ${bestPing}ms")
+                                                                    if (isSelected && settings.cfSelectedProxyIp.isNotBlank()) {
+                                                                        append(" • ${settings.cfSelectedProxyIp}")
+                                                                    }
+                                                                },
+                                                                fontFamily = MonoFontFamily,
+                                                                fontSize = 11.sp,
+                                                                color = if (bestPing != null) cs.tertiary else cs.onSurfaceVariant,
+                                                                maxLines = 1,
+                                                                overflow = TextOverflow.Ellipsis,
+                                                            )
+                                                        }
+
+                                                        OutlinedButton(
+                                                            onClick = {
+                                                                expandedCfCountry = keyToStore
+                                                                onPingCfCountryIps(keyToStore)
+                                                            },
+                                                            enabled = !isPingingThis,
+                                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                                            modifier = Modifier.testTag("cf_ping_${keyToStore.lowercase()}"),
+                                                        ) {
+                                                            if (isPingingThis) {
+                                                                CircularProgressIndicator(
+                                                                    modifier = Modifier.size(14.dp),
+                                                                    strokeWidth = 2.dp,
+                                                                )
+                                                            } else {
+                                                                Text(
+                                                                    text = strings.cfPingCountryIpsBtn,
+                                                                    style = MaterialTheme.typography.labelSmall,
+                                                                    maxLines = 1,
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+
+                                                    AnimatedVisibility(visible = isExpanded || isSelected) {
+                                                        FlowRow(
+                                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                                                            modifier = Modifier.fillMaxWidth(),
+                                                        ) {
+                                                            FilterChip(
+                                                                selected = isSelected && settings.cfSelectedProxyIp.isBlank(),
+                                                                onClick = { onSelectCfCountry(keyToStore, "") },
+                                                                label = {
+                                                                    Text(
+                                                                        text = strings.cfAutoFastestIpLabel,
+                                                                        style = MaterialTheme.typography.labelSmall,
+                                                                    )
+                                                                },
+                                                            )
+                                                            group.proxies.take(12).forEach { ip ->
+                                                                val pingMs = group.ipPings[ip]
+                                                                val hasPingRecord = group.ipPings.containsKey(ip)
+                                                                val pingSuffix = when {
+                                                                    pingMs != null -> " [${pingMs}ms]"
+                                                                    hasPingRecord -> " [${strings.cfTimeoutLabel}]"
+                                                                    else -> ""
+                                                                }
+                                                                FilterChip(
+                                                                    selected = isSelected && settings.cfSelectedProxyIp == ip,
+                                                                    onClick = { onSelectCfCountry(keyToStore, ip) },
+                                                                    label = {
+                                                                        Text(
+                                                                            text = "$ip$pingSuffix",
+                                                                            fontFamily = MonoFontFamily,
+                                                                            style = MaterialTheme.typography.labelSmall,
+                                                                        )
+                                                                    },
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }

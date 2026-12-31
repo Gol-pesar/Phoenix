@@ -4,6 +4,7 @@ import android.net.Network
 import android.util.Base64
 import com.example.model.CloudflareProxyCountryGroup
 import com.example.model.LogLevel
+import com.example.model.Nat64Preset
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
@@ -24,12 +25,17 @@ import java.net.URLEncoder
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocket
@@ -39,13 +45,15 @@ import javax.net.ssl.X509TrustManager
 
 /**
  * Native Kotlin implementation of the "Psiphon + CloudFlare" client bridge
- * (100% protocol-compatible with PSIPHON_to_Cloud_Flare_cbdd8582.py).
+ * combining the Rust Worker Client architecture (DoH + api.ip.sb GeoIP + TCP-443 ping,
+ * NAT64 /96 synthesis, optional Secret + HMAC-SHA256 ACK, pre-warmed WS pool, 64 KB chunks)
+ * with full backward compatibility for secretless chat.v2 Workers.
  *
  * Architecture:
  *  Device / Tun2Socks / LAN -> Local SOCKS5 (:localSocksPort) & HTTP (:localHttpPort)
- *    -> WebSocket (wss://<worker>, subprotocol "chat.v2", 16-byte XOR framing)
+ *    -> Pre-warmed WebSocket Pool (wss://<worker>, subprotocol "chat.v2", 16-byte XOR framing)
  *    -> Dialed THROUGH Hop 1 Psiphon's local SOCKS5 proxy (127.0.0.1:<hop1SocksPort>)
- *    -> Cloudflare Worker -> ProxyIP (resolved via /resolve-proxies?domain=...) -> Open Internet
+ *    -> Cloudflare Worker -> Selected ProxyIP (or NAT64 /96) -> Open Internet
  */
 class CloudflareWorkerBridge(
     private val hop1SocksPort: Int,
@@ -53,24 +61,33 @@ class CloudflareWorkerBridge(
     private val localHttpPort: Int,
     private val lanProxyEnabled: Boolean,
     private val workerUrl: String,
+    private val workerSecret: String = "",
     private val cleanCfIp: String,
     private val proxyIpDomain: String,
     private val preferredRegionCode: String,
     private val selectedCountry: String = "",
+    private val selectedSingleProxyIp: String = "",
+    private val nat64Preset: Nat64Preset = Nat64Preset.DISABLED,
     private val onProxyGroupsDiscovered: (List<CloudflareProxyCountryGroup>) -> Unit = {},
     private val onLog: (LogLevel, String) -> Unit,
     private val onBytesUpdate: (sent: Long, received: Long) -> Unit,
 ) {
     companion object {
-        const val DEFAULT_WORKER_URL = "wss://wild-dream-af11.iliaparsa098.workers.dev"
+        // No default Worker URL: user must provide their own Worker endpoint.
+        const val DEFAULT_WORKER_URL = ""
         const val DEFAULT_PROXYIP_DOMAIN = "Bpb.yousef.isegaro.com"
 
         private const val WS_SUBPROTOCOL = "chat.v2"
         private const val WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-        private const val CONNECT_TIMEOUT_MS = 10_000
-        private const val ACK_TIMEOUT_MS = 10_000
-        private const val RESOLVE_TIMEOUT_MS = 12_000
-        private const val RELAY_BUFFER_SIZE = 32 * 1024
+        private const val CONNECT_TIMEOUT_MS = 8_000
+        private const val ACK_TIMEOUT_MS = 8_000
+        private const val DOH_TIMEOUT_MS = 6_000
+        private const val GEOIP_TIMEOUT_MS = 5_000
+        private const val TCP_PROBE_PORT = 443
+        private const val TCP_PROBE_TIMEOUT_MS = 1_200
+        private const val RELAY_BUFFER_SIZE = 64 * 1024 // 64 KB (matches Rust CHUNK_SIZE)
+        private const val WS_POOL_SIZE = 4
+        private const val WS_POOL_MAX_AGE_MS = 28_000L
         private const val WS_PING_INTERVAL_SEC = 20L
         private const val MAX_PROXY_IPS = 12
 
@@ -93,9 +110,6 @@ class CloudflareWorkerBridge(
             SSLSocketFactory.getDefault() as SSLSocketFactory
         }
 
-        /**
-         * Fast repeating 16-byte XOR matching Python's `xor_bytes(data, key)`.
-         */
         fun xorBytes(data: ByteArray, key: ByteArray, offset: Int = 0, length: Int = data.size): ByteArray {
             if (length <= 0) return ByteArray(0)
             val out = ByteArray(length)
@@ -107,53 +121,95 @@ class CloudflareWorkerBridge(
         }
 
         /**
-         * Builds the Worker init packet matching Python `build_init_packet`:
-         *   key (16 bytes) + xor( [0x01][port:2 BE][atype:1][addr][proxyLen:2 BE][proxyBytes], key )
-         * where atype: 1=IPv4 (4 bytes), 2=Domain (1-byte len + UTF-8), 3=IPv6 (16 bytes).
+         * Derives 16-byte stream key from `nonce` and `secret` (matches Rust `derive_key`).
+         * When `secret` is blank, returns `nonce` directly (matches secretless Python Worker).
+         */
+        fun deriveKey(nonce: ByteArray, secret: String): ByteArray {
+            val sb = secret.trim().toByteArray(Charsets.UTF_8)
+            if (sb.isEmpty()) return nonce.copyOf(16)
+            val k = ByteArray(16)
+            for (i in 0 until 16) {
+                k[i] = (sb[i % sb.size].toInt() xor nonce[i].toInt()).toByte()
+            }
+            return k
+        }
+
+        private fun hmacSha256Prefix16(key: ByteArray, message: ByteArray): ByteArray {
+            val mac = Mac.getInstance("HmacSHA256")
+            mac.init(SecretKeySpec(key, "HmacSHA256"))
+            return mac.doFinal(message).copyOf(16)
+        }
+
+        /**
+         * Converts IPv4 bytes into a NAT64 /96 IPv6 address (matches Rust `ipv4_to_nat64`).
+         */
+        fun ipv4ToNat64(prefix96: String, ipv4: ByteArray): ByteArray? {
+            if (prefix96.isBlank() || ipv4.size != 4) return null
+            val base = runCatching { InetAddress.getByName(prefix96).address }.getOrNull() ?: return null
+            if (base.size != 16) return null
+            val out = base.copyOf()
+            System.arraycopy(ipv4, 0, out, 12, 4)
+            return out
+        }
+
+        /**
+         * Builds the Worker init packet matching both Rust `build_init` (with secret) and
+         * Python `build_init_packet` (without secret).
+         * Returns Pair(initPacketBytes, derivedXorKey).
          */
         fun buildInitPacket(
-            key: ByteArray,
+            secret: String,
             workerAtype: Int,
             targetHost: String,
             targetPort: Int,
             proxyIpStr: String,
-        ): ByteArray {
+            nat64V6Bytes: ByteArray? = null,
+        ): Pair<ByteArray, ByteArray> {
+            val nonce = ByteArray(16).also { secureRandom.nextBytes(it) }
+            val key = deriveKey(nonce, secret)
+
             val body = ByteArrayOutputStream(64 + proxyIpStr.length)
             body.write(1) // cmd = 1 (TCP)
             body.write((targetPort ushr 8) and 0xFF)
             body.write(targetPort and 0xFF)
-            body.write(workerAtype and 0xFF)
 
-            when (workerAtype) {
-                1 -> {
-                    val addr = InetAddress.getByName(targetHost).address
-                    if (addr.size != 4) throw IOException("Invalid IPv4 target: $targetHost")
-                    body.write(addr)
+            if (nat64V6Bytes != null && nat64V6Bytes.size == 16) {
+                body.write(3)
+                body.write(nat64V6Bytes)
+            } else {
+                body.write(workerAtype and 0xFF)
+                when (workerAtype) {
+                    1 -> {
+                        val addr = InetAddress.getByName(targetHost).address
+                        if (addr.size != 4) throw IOException("Invalid IPv4 target: $targetHost")
+                        body.write(addr)
+                    }
+                    2 -> {
+                        val hostBytes = targetHost.toByteArray(Charsets.UTF_8)
+                        val clamped = hostBytes.size.coerceAtMost(255)
+                        body.write(clamped)
+                        body.write(hostBytes, 0, clamped)
+                    }
+                    3 -> {
+                        val addr = InetAddress.getByName(targetHost).address
+                        if (addr.size != 16) throw IOException("Invalid IPv6 target: $targetHost")
+                        body.write(addr)
+                    }
+                    else -> throw IOException("Unsupported address type: $workerAtype")
                 }
-                2 -> {
-                    val hostBytes = targetHost.toByteArray(Charsets.UTF_8)
-                    if (hostBytes.size > 255) throw IOException("Domain too long: $targetHost")
-                    body.write(hostBytes.size)
-                    body.write(hostBytes)
-                }
-                3 -> {
-                    val addr = InetAddress.getByName(targetHost).address
-                    if (addr.size != 16) throw IOException("Invalid IPv6 target: $targetHost")
-                    body.write(addr)
-                }
-                else -> throw IOException("Unsupported address type: $workerAtype")
             }
 
-            val proxyBytes = proxyIpStr.toByteArray(Charsets.UTF_8)
-            body.write((proxyBytes.size ushr 8) and 0xFF)
-            body.write(proxyBytes.size and 0xFF)
-            body.write(proxyBytes)
+            val proxyBytes = proxyIpStr.trim().toByteArray(Charsets.UTF_8)
+            val proxyLen = proxyBytes.size.coerceAtMost(65535)
+            body.write((proxyLen ushr 8) and 0xFF)
+            body.write(proxyLen and 0xFF)
+            body.write(proxyBytes, 0, proxyLen)
 
             val encryptedBody = xorBytes(body.toByteArray(), key)
-            val packet = ByteArray(key.size + encryptedBody.size)
-            System.arraycopy(key, 0, packet, 0, key.size)
-            System.arraycopy(encryptedBody, 0, packet, key.size, encryptedBody.size)
-            return packet
+            val packet = ByteArray(16 + encryptedBody.size)
+            System.arraycopy(nonce, 0, packet, 0, 16)
+            System.arraycopy(encryptedBody, 0, packet, 16, encryptedBody.size)
+            return packet to key
         }
 
         fun extractTwoLetterCodeStatic(countryLabel: String): String {
@@ -165,104 +221,358 @@ class CloudflareWorkerBridge(
             return ""
         }
 
+        private fun isLiteralIp(value: String): Boolean {
+            val v = value.trim()
+            if (v.matches(Regex("""^\d{1,3}(\.\d{1,3}){3}$"""))) {
+                val parts = v.split('.')
+                return parts.all { p -> p.toIntOrNull()?.let { it in 0..255 } == true }
+            }
+            if (v.contains(':') && v.length >= 3) {
+                return runCatching { InetAddress.getByName(v) is Inet6Address }.getOrDefault(false)
+            }
+            return false
+        }
+
         /**
-         * Standalone ProxyIP country fetcher callable from UI Settings (both when connected via local
-         * SOCKS5 OR directly over HTTPS when disconnected) to categorize all IPs behind `proxyIpDomain`.
+         * Rust-exact Step 1 (`get_ips_from_doh`):
+         * Queries both Cloudflare DoH (`cloudflare-dns.com/dns-query`) and Google DoH
+         * (`dns.google/resolve`) with `Accept: application/dns-json`, collects all valid A-record IPs,
+         * and falls back to system DNS lookup if DoH returns empty.
+         */
+        fun fetchIpsFromDoh(
+            domainInput: String,
+            socksPort: Int? = null,
+            directNetwork: Network? = null,
+            timeoutMs: Int = DOH_TIMEOUT_MS,
+        ): List<String> {
+            val trimmed = domainInput.trim()
+                .removePrefix("https://")
+                .removePrefix("http://")
+                .substringBefore("/")
+                .substringBefore(":")
+                .ifBlank { DEFAULT_PROXYIP_DOMAIN }
+
+            // Allow pasting raw comma/whitespace-separated IPs directly
+            if (isLiteralIp(trimmed)) return listOf(trimmed)
+            val pastedIps = trimmed.split(',', ' ', '\n', ';')
+                .map { it.trim() }
+                .filter { isLiteralIp(it) }
+                .distinct()
+            if (pastedIps.isNotEmpty() && pastedIps.size == trimmed.split(',', ' ', '\n', ';').count { it.isNotBlank() }) {
+                return pastedIps
+            }
+
+            val ips = LinkedHashSet<String>()
+            val encodedDomain = runCatching { URLEncoder.encode(trimmed, "UTF-8") }.getOrDefault(trimmed)
+            val endpoints = listOf(
+                Triple("cloudflare-dns.com", 443, "/dns-query?name=$encodedDomain&type=A"),
+                Triple("dns.google", 443, "/resolve?name=$encodedDomain&type=A"),
+            )
+
+            val pool = Executors.newFixedThreadPool(2)
+            try {
+                val futures = endpoints.map { (host, port, path) ->
+                    pool.submit<List<String>> {
+                        val found = mutableListOf<String>()
+                        runCatching {
+                            val (status, body) = simpleHttpsGetStatic(
+                                host = host,
+                                port = port,
+                                path = path,
+                                headers = mapOf(
+                                    "Accept" to "application/dns-json",
+                                    "User-Agent" to "Mozilla/5.0",
+                                ),
+                                socksPort = socksPort,
+                                directNetwork = directNetwork,
+                                timeoutMs = timeoutMs,
+                            )
+                            if (status == 200 && body.isNotBlank()) {
+                                val json = JSONObject(body)
+                                val answers = json.optJSONArray("Answer")
+                                if (answers != null) {
+                                    for (i in 0 until answers.length()) {
+                                        val data = answers.optJSONObject(i)?.optString("data", "")?.trim().orEmpty()
+                                        if (isLiteralIp(data)) {
+                                            found.add(data)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        found
+                    }
+                }
+                for (f in futures) {
+                    runCatching { ips.addAll(f.get((timeoutMs + 1500L), TimeUnit.MILLISECONDS)) }
+                }
+            } finally {
+                pool.shutdownNow()
+            }
+
+            // Fallback to system DNS just like Rust `tokio::net::lookup_host((domain, 443))`
+            if (ips.isEmpty()) {
+                runCatching {
+                    val addrs = if (directNetwork != null) {
+                        directNetwork.getAllByName(trimmed)
+                    } else {
+                        InetAddress.getAllByName(trimmed)
+                    }
+                    addrs.mapNotNull { it.hostAddress?.trim() }
+                        .filter { isLiteralIp(it) }
+                        .forEach { ips.add(it) }
+                }
+            }
+            return ips.toList()
+        }
+
+        /**
+         * Rust-exact Step 2 (`get_country_ip_sb`):
+         * Queries `https://api.ip.sb/geoip/<ip>` with `User-Agent: Mozilla/5.0` and
+         * `Accept: application/json` (5s timeout). Falls back to `https://ipwho.is/<ip>` if unavailable.
+         */
+        private fun lookupCountryIpSb(
+            ip: String,
+            socksPort: Int?,
+            directNetwork: Network?,
+            timeoutMs: Int = GEOIP_TIMEOUT_MS,
+        ): Triple<String, String, String> {
+            // Primary: api.ip.sb/geoip/<ip> (exact Rust method)
+            runCatching {
+                val (status, body) = simpleHttpsGetStatic(
+                    host = "api.ip.sb",
+                    port = 443,
+                    path = "/geoip/$ip",
+                    headers = mapOf(
+                        "User-Agent" to "Mozilla/5.0",
+                        "Accept" to "application/json",
+                    ),
+                    socksPort = socksPort,
+                    directNetwork = directNetwork,
+                    timeoutMs = timeoutMs,
+                )
+                if (status in 200..299 && body.isNotBlank()) {
+                    val json = JSONObject(body)
+                    val code = json.optString("country_code", "").trim().uppercase()
+                    val country = json.optString("country", "").trim()
+                    if (code.length == 2) {
+                        return Triple(ip, code, country.ifBlank { code })
+                    }
+                }
+            }
+            // Secondary fallback: ipwho.is/<ip>
+            runCatching {
+                val (status, body) = simpleHttpsGetStatic(
+                    host = "ipwho.is",
+                    port = 443,
+                    path = "/$ip",
+                    headers = mapOf(
+                        "User-Agent" to "Mozilla/5.0",
+                        "Accept" to "application/json",
+                    ),
+                    socksPort = socksPort,
+                    directNetwork = directNetwork,
+                    timeoutMs = timeoutMs,
+                )
+                if (status in 200..299 && body.isNotBlank()) {
+                    val json = JSONObject(body)
+                    val code = json.optString("country_code", "").trim().uppercase()
+                    val country = json.optString("country", "").trim()
+                    if (code.length == 2) {
+                        return Triple(ip, code, country.ifBlank { code })
+                    }
+                }
+            }
+            return Triple(ip, "XX", "Unknown")
+        }
+
+        /**
+         * Rust-exact ProxyIP Scanner & Categorizer:
+         * 1) Resolve all A-record IPs via Cloudflare + Google DoH (`get_ips_from_doh`)
+         * 2) Concurrently lookup country via `https://api.ip.sb/geoip/<ip>` (`group_ips_by_country`)
+         * 3) Group by ISO country code and sort descending by IP count.
+         * Works WITHOUT needing a Worker URL — works both through active SOCKS5 or direct network!
          */
         fun fetchCategorizedProxyIps(
-            workerUrl: String,
-            cleanCfIp: String,
             proxyIpDomain: String,
             socksPort: Int? = null,
             directNetwork: Network? = null,
-            timeoutMs: Int = RESOLVE_TIMEOUT_MS,
         ): List<CloudflareProxyCountryGroup> {
-            val trimmedWorker = workerUrl.trim().ifBlank { DEFAULT_WORKER_URL }
-            val normalized = when {
-                trimmedWorker.startsWith("wss://", true) || trimmedWorker.startsWith("ws://", true) -> trimmedWorker
-                trimmedWorker.startsWith("https://", true) -> "wss://" + trimmedWorker.substring(8)
-                trimmedWorker.startsWith("http://", true) -> "ws://" + trimmedWorker.substring(7)
-                else -> "wss://$trimmedWorker"
-            }
-            val uri = runCatching { URI(normalized) }.getOrNull()
-            val isTls = !normalized.startsWith("ws://", true)
-            val host = uri?.host?.takeIf { it.isNotBlank() }
-                ?: normalized.substringAfter("://").substringBefore("/").substringBefore(":")
-            val port = uri?.port?.takeIf { it in 1..65535 } ?: if (isTls) 443 else 80
-            val cleanIp = cleanCfIp.trim()
-            val connectHost = cleanIp.ifBlank { host }
-            val domain = proxyIpDomain.trim().ifBlank { DEFAULT_PROXYIP_DOMAIN }
-            val encodedDomain = runCatching { URLEncoder.encode(domain, "UTF-8") }.getOrDefault(domain)
-            val requestPath = "/resolve-proxies?domain=$encodedDomain"
+            val ips = fetchIpsFromDoh(
+                domainInput = proxyIpDomain,
+                socksPort = socksPort,
+                directNetwork = directNetwork,
+            )
+            if (ips.isEmpty()) return emptyList()
 
+            val concurrency = ips.size.coerceIn(1, 16)
+            val pool = Executors.newFixedThreadPool(concurrency) { r ->
+                Thread(r, "phoenix-geoip").apply { isDaemon = true }
+            }
+            val grouped = LinkedHashMap<String, Pair<String, MutableList<String>>>()
+            try {
+                val futures: List<Future<Triple<String, String, String>>> = ips.map { ip ->
+                    pool.submit<Triple<String, String, String>> {
+                        lookupCountryIpSb(ip, socksPort, directNetwork)
+                    }
+                }
+                for (f in futures) {
+                    val (ip, code, country) = runCatching {
+                        f.get(GEOIP_TIMEOUT_MS + 3_000L, TimeUnit.MILLISECONDS)
+                    }.getOrNull() ?: continue
+                    val entry = grouped.getOrPut(code) { country to mutableListOf() }
+                    entry.second.add(ip)
+                }
+            } finally {
+                pool.shutdownNow()
+            }
+
+            return grouped.entries.map { (code, pair) ->
+                val (countryName, list) = pair
+                val normalizedCode = if (code == "XX") "" else code
+                CloudflareProxyCountryGroup(
+                    countryLabel = if (normalizedCode.isNotEmpty()) "$countryName ($normalizedCode)" else countryName,
+                    regionCode = normalizedCode,
+                    proxies = list.distinct(),
+                )
+            }.sortedByDescending { it.proxies.size }
+        }
+
+        /**
+         * Rust-exact Step 3 (`probe_tcp_ping` + `ping_ips_last_priority`):
+         * Concurrently probes TCP port 443 for every IP in a country with 1200ms timeout,
+         * sorting fastest reachable IPs first and timeouts (-1) last.
+         */
+        fun pingCountryIps(
+            ips: List<String>,
+            socksPort: Int? = null,
+            directNetwork: Network? = null,
+            timeoutMs: Int = TCP_PROBE_TIMEOUT_MS,
+        ): Pair<List<String>, Map<String, Int>> {
+            val distinct = ips.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+            if (distinct.isEmpty()) return emptyList<String>() to emptyMap()
+
+            val concurrency = distinct.size.coerceIn(1, 24)
+            val pool = Executors.newFixedThreadPool(concurrency) { r ->
+                Thread(r, "phoenix-cf-ping").apply { isDaemon = true }
+            }
+            val results = ConcurrentHashMap<String, Int>()
+            try {
+                val futures = distinct.map { ip ->
+                    pool.submit {
+                        val ms = probeTcpPing443(ip, socksPort, directNetwork, timeoutMs)
+                        results[ip] = ms
+                    }
+                }
+                for (f in futures) {
+                    runCatching { f.get(timeoutMs + 1500L, TimeUnit.MILLISECONDS) }
+                }
+            } finally {
+                pool.shutdownNow()
+            }
+
+            val sortedIps = distinct.sortedWith(
+                compareBy<String> { ip ->
+                    val p = results[ip] ?: -1
+                    if (p >= 0) 0 else 1
+                }.thenBy { ip ->
+                    val p = results[ip] ?: -1
+                    if (p >= 0) p else Int.MAX_VALUE
+                },
+            )
+            return sortedIps to results.toMap()
+        }
+
+        private fun probeTcpPing443(
+            ip: String,
+            socksPort: Int?,
+            directNetwork: Network?,
+            timeoutMs: Int,
+        ): Int {
+            val startNs = System.nanoTime()
+            var sock: Socket? = null
+            return try {
+                if (socksPort != null && socksPort > 0) {
+                    sock = openSocks5SocketStatic(
+                        socksPort = socksPort,
+                        targetHost = ip,
+                        targetPort = TCP_PROBE_PORT,
+                        sniHost = ip,
+                        isTls = false,
+                        allowUntrustedCert = true,
+                        timeoutMs = timeoutMs,
+                    )
+                } else {
+                    sock = directNetwork?.socketFactory?.createSocket() ?: Socket()
+                    sock.tcpNoDelay = true
+                    sock.soTimeout = timeoutMs
+                    sock.connect(InetSocketAddress(ip, TCP_PROBE_PORT), timeoutMs)
+                }
+                val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).toInt().coerceAtLeast(1)
+                elapsedMs
+            } catch (_: Exception) {
+                -1
+            } finally {
+                runCatching { sock?.close() }
+            }
+        }
+
+        private fun simpleHttpsGetStatic(
+            host: String,
+            port: Int,
+            path: String,
+            headers: Map<String, String>,
+            socksPort: Int?,
+            directNetwork: Network?,
+            timeoutMs: Int,
+        ): Pair<Int, String> {
             var sock: Socket? = null
             try {
                 sock = if (socksPort != null && socksPort > 0) {
                     openSocks5SocketStatic(
                         socksPort = socksPort,
-                        targetHost = connectHost,
+                        targetHost = host,
                         targetPort = port,
                         sniHost = host,
-                        isTls = isTls,
-                        allowUntrustedCert = cleanIp.isNotEmpty(),
+                        isTls = true,
+                        allowUntrustedCert = false,
                         timeoutMs = timeoutMs,
                     )
                 } else {
                     val raw = directNetwork?.socketFactory?.createSocket() ?: Socket()
                     raw.tcpNoDelay = true
                     raw.soTimeout = timeoutMs
-                    raw.connect(InetSocketAddress(connectHost, port), timeoutMs)
-                    if (!isTls) {
-                        raw
+                    val addr = if (directNetwork != null) {
+                        InetSocketAddress(directNetwork.getByName(host), port)
                     } else {
-                        val factory = if (cleanIp.isNotEmpty()) trustAllSslFactory else defaultSslFactory
-                        val ssl = factory.createSocket(raw, host, port, true) as SSLSocket
-                        ssl.tcpNoDelay = true
-                        ssl.soTimeout = timeoutMs
-                        runCatching {
-                            val params = ssl.sslParameters
-                            params.serverNames = listOf(SNIHostName(host))
-                            if (cleanIp.isEmpty()) params.endpointIdentificationAlgorithm = "HTTPS"
-                            ssl.sslParameters = params
-                        }
-                        ssl.startHandshake()
-                        ssl
+                        InetSocketAddress(host, port)
                     }
+                    raw.connect(addr, timeoutMs)
+                    val ssl = defaultSslFactory.createSocket(raw, host, port, true) as SSLSocket
+                    ssl.tcpNoDelay = true
+                    ssl.soTimeout = timeoutMs
+                    runCatching {
+                        val params = ssl.sslParameters
+                        params.serverNames = listOf(SNIHostName(host))
+                        params.endpointIdentificationAlgorithm = "HTTPS"
+                        ssl.sslParameters = params
+                    }
+                    ssl.startHandshake()
+                    ssl
                 }
 
                 val out = BufferedOutputStream(sock.getOutputStream())
                 val req = buildString {
-                    append("GET ").append(requestPath).append(" HTTP/1.1\r\n")
+                    append("GET ").append(path).append(" HTTP/1.1\r\n")
                     append("Host: ").append(host).append("\r\n")
-                    append("User-Agent: Phoenix-CF/1.0\r\n")
-                    append("Accept: application/json\r\n")
+                    for ((k, v) in headers) {
+                        append(k).append(": ").append(v).append("\r\n")
+                    }
                     append("Connection: close\r\n\r\n")
                 }
                 out.write(req.toByteArray(Charsets.US_ASCII))
                 out.flush()
-
-                val resp = readHttpBodyStatic(sock.getInputStream())
-                if (resp.first != 200 || resp.second.isBlank()) {
-                    throw IOException("Worker HTTP ${resp.first}")
-                }
-                val json = JSONObject(resp.second)
-                val arr = json.optJSONArray("list") ?: return emptyList()
-                val grouped = LinkedHashMap<String, MutableList<String>>()
-                for (i in 0 until arr.length()) {
-                    val item = arr.optJSONObject(i) ?: continue
-                    val country = item.optString("country", "Unknown (??)").ifBlank { "Unknown (??)" }
-                    val proxy = item.optString("proxy", "").trim()
-                    if (proxy.isNotEmpty()) {
-                        grouped.getOrPut(country) { mutableListOf() }.add(proxy)
-                    }
-                }
-                return grouped.entries.map { (label, proxies) ->
-                    CloudflareProxyCountryGroup(
-                        countryLabel = label,
-                        regionCode = extractTwoLetterCodeStatic(label),
-                        proxies = proxies.distinct(),
-                    )
-                }.sortedByDescending { it.proxies.size }
+                return readHttpBodyStatic(sock.getInputStream())
             } finally {
                 runCatching { sock?.close() }
             }
@@ -415,12 +725,18 @@ class CloudflareWorkerBridge(
         val pathAndQuery: String,
     )
 
+    private data class PooledWs(
+        val ws: WorkerWebSocket,
+        val createdAtMs: Long,
+    )
+
     private val running = AtomicBoolean(false)
     private val bytesSent = AtomicLong(0L)
     private val bytesReceived = AtomicLong(0L)
+    private val wsPool = ArrayBlockingQueue<PooledWs>(WS_POOL_SIZE)
 
     @Volatile
-    private var selectedProxyIp: String = proxyIpDomain.ifBlank { DEFAULT_PROXYIP_DOMAIN }
+    private var selectedProxyIp: String = selectedSingleProxyIp.trim().ifBlank { proxyIpDomain.ifBlank { DEFAULT_PROXYIP_DOMAIN } }
 
     @Volatile
     private var discoveredGroups: List<CloudflareProxyCountryGroup> = emptyList()
@@ -437,17 +753,21 @@ class CloudflareWorkerBridge(
     @Volatile
     private var scheduler: ScheduledExecutorService? = null
 
-    private val endpoint: ParsedWorkerEndpoint = parseWorkerEndpoint(workerUrl.ifBlank { DEFAULT_WORKER_URL })
+    private val secretTrimmed: String = workerSecret.trim()
     private val cleanIpTrimmed: String = cleanCfIp.trim()
     private val domainTrimmed: String = proxyIpDomain.trim().ifBlank { DEFAULT_PROXYIP_DOMAIN }
+    private val endpoint: ParsedWorkerEndpoint = parseWorkerEndpoint(workerUrl)
 
     fun isRunning(): Boolean = running.get()
 
     /**
-     * Resolves ProxyIPs via Cloudflare Worker (through Hop 1 Psiphon SOCKS5) and starts
-     * the local SOCKS5 + HTTP proxy servers. Throws IOException if servers fail to bind.
+     * Resolves ProxyIPs via Rust DoH + api.ip.sb method (through Hop 1 Psiphon SOCKS5),
+     * launches the pre-warmed WebSocket pool, and starts local SOCKS5 + HTTP proxy servers.
      */
     fun start(): StartResult {
+        if (endpoint.host.isBlank()) {
+            throw IOException("CloudFlare Worker URL is empty — set your Worker URL in Settings → Network & Proxy.")
+        }
         if (!running.compareAndSet(false, true)) {
             return StartResult(
                 actualSocksPort = socksServer?.localPort ?: localSocksPort,
@@ -458,7 +778,7 @@ class CloudflareWorkerBridge(
             )
         }
 
-        val (resolvedProxyStr, countryLabel, regionCode, proxyCount) = resolveProxyIpsThroughWorker()
+        val (resolvedProxyStr, countryLabel, regionCode, proxyCount) = resolveProxyIpsRustStyle()
         selectedProxyIp = resolvedProxyStr
 
         val bindAddress = if (lanProxyEnabled) {
@@ -492,13 +812,20 @@ class CloudflareWorkerBridge(
             TimeUnit.SECONDS,
         )
 
+        // Start pre-warmed WebSocket pool workers (matching Rust start_ws_pool(WS_POOL_SIZE))
+        repeat(WS_POOL_SIZE) { idx ->
+            pool.execute { wsPoolFillerLoop(idx) }
+        }
+
         pool.execute { acceptLoop(sServer, isHttp = false) }
         pool.execute { acceptLoop(hServer, isHttp = true) }
 
         val hostDisplay = if (lanProxyEnabled) "0.0.0.0" else "127.0.0.1"
+        val nat64Tag = if (nat64Preset != Nat64Preset.DISABLED) " | NAT64=${nat64Preset.label}" else ""
+        val secTag = if (secretTrimmed.isNotEmpty()) " | HMAC-Secret" else ""
         onLog(
             LogLevel.TUNNEL,
-            "[CloudFlare] Ready! Worker=${endpoint.host} | Exit=$countryLabel ($proxyCount ProxyIPs) | SOCKS5 $hostDisplay:${sServer.localPort} • HTTP $hostDisplay:${hServer.localPort}",
+            "[CloudFlare] Ready! Worker=${endpoint.host} | Exit=$countryLabel ($proxyCount ProxyIP)$nat64Tag$secTag | SOCKS5 $hostDisplay:${sServer.localPort} • HTTP $hostDisplay:${hServer.localPort}",
         )
 
         return StartResult(
@@ -512,6 +839,10 @@ class CloudflareWorkerBridge(
 
     fun stop() {
         if (!running.compareAndSet(true, false)) return
+        while (true) {
+            val item = wsPool.poll() ?: break
+            runCatching { item.ws.close() }
+        }
         runCatching { socksServer?.close() }
         socksServer = null
         runCatching { httpServer?.close() }
@@ -520,6 +851,46 @@ class CloudflareWorkerBridge(
         scheduler = null
         runCatching { workerPool?.shutdownNow() }
         workerPool = null
+    }
+
+    private fun wsPoolFillerLoop(workerIdx: Int) {
+        while (running.get()) {
+            try {
+                if (wsPool.size >= WS_POOL_SIZE) {
+                    Thread.sleep(150L)
+                    continue
+                }
+                val ws = openWorkerWebSocket()
+                val offered = wsPool.offer(PooledWs(ws, System.currentTimeMillis()), 250L, TimeUnit.MILLISECONDS)
+                if (!offered) {
+                    runCatching { ws.close() }
+                }
+            } catch (_: InterruptedException) {
+                break
+            } catch (_: Exception) {
+                try {
+                    Thread.sleep(300L + workerIdx * 75L)
+                } catch (_: InterruptedException) {
+                    break
+                }
+            }
+        }
+    }
+
+    private fun borrowPooledWebSocket(): WorkerWebSocket {
+        val now = System.currentTimeMillis()
+        while (true) {
+            val pooled = wsPool.poll() ?: break
+            if ((now - pooled.createdAtMs) <= WS_POOL_MAX_AGE_MS && !pooled.ws.isClosed()) {
+                return pooled.ws
+            }
+            runCatching { pooled.ws.close() }
+        }
+        val waited = runCatching { wsPool.poll(350L, TimeUnit.MILLISECONDS) }.getOrNull()
+        if (waited != null && !waited.ws.isClosed()) {
+            return waited.ws
+        }
+        return openWorkerWebSocket()
     }
 
     private fun bindServerSocket(bindAddr: InetAddress, preferredPort: Int): ServerSocket {
@@ -537,7 +908,10 @@ class CloudflareWorkerBridge(
     }
 
     private fun parseWorkerEndpoint(raw: String): ParsedWorkerEndpoint {
-        val trimmed = raw.trim().ifBlank { DEFAULT_WORKER_URL }
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) {
+            return ParsedWorkerEndpoint(isTls = true, host = "", port = 443, pathAndQuery = "/")
+        }
         val normalized = when {
             trimmed.startsWith("wss://", ignoreCase = true) ||
                 trimmed.startsWith("ws://", ignoreCase = true) -> trimmed
@@ -563,57 +937,41 @@ class CloudflareWorkerBridge(
     )
 
     /**
-     * Fetches `/resolve-proxies?domain=<domain>` via Hop 1 Psiphon SOCKS5 -> Worker HTTPS,
-     * categorizing ProxyIPs by country just like `fetch_and_categorize_proxyips()` in the Python client.
+     * Resolves ProxyIPs using the Rust DoH + api.ip.sb + TCP-443 ping pipeline through Hop 1 Psiphon.
+     * Respects an explicitly picked single ProxyIP (`selectedSingleProxyIp`) if provided!
      */
-    private fun resolveProxyIpsThroughWorker(): ResolvedProxySelection {
-        onLog(
-            LogLevel.INFO,
-            "[CloudFlare] Resolving ProxyIPs ($domainTrimmed) via ${endpoint.host} through Psiphon Hop 1…",
-        )
-        val connectHost = cleanIpTrimmed.ifBlank { endpoint.host }
-        val encodedDomain = runCatching { URLEncoder.encode(domainTrimmed, "UTF-8") }.getOrDefault(domainTrimmed)
-        val requestPath = "/resolve-proxies?domain=$encodedDomain"
-
-        val categorized = LinkedHashMap<String, MutableList<String>>()
-        var socket: Socket? = null
-        try {
-            socket = openTunnelSocketToWorker(connectHost, endpoint.port, RESOLVE_TIMEOUT_MS)
-            val out = BufferedOutputStream(socket.getOutputStream())
-            val req = buildString {
-                append("GET ").append(requestPath).append(" HTTP/1.1\r\n")
-                append("Host: ").append(endpoint.host).append("\r\n")
-                append("User-Agent: Phoenix-CF/1.0\r\n")
-                append("Accept: application/json\r\n")
-                append("Connection: close\r\n\r\n")
-            }
-            out.write(req.toByteArray(Charsets.US_ASCII))
-            out.flush()
-
-            val rawResp = readHttpResponseBody(socket.getInputStream())
-            if (rawResp.statusCode == 200 && rawResp.body.isNotBlank()) {
-                val json = JSONObject(rawResp.body)
-                val arr = json.optJSONArray("list")
-                if (arr != null) {
-                    for (i in 0 until arr.length()) {
-                        val item = arr.optJSONObject(i) ?: continue
-                        val country = item.optString("country", "Unknown (??)").ifBlank { "Unknown (??)" }
-                        val proxy = item.optString("proxy", "").trim()
-                        if (proxy.isNotEmpty()) {
-                            categorized.getOrPut(country) { mutableListOf() }.add(proxy)
-                        }
-                    }
-                }
-            } else {
-                onLog(LogLevel.WARN, "[CloudFlare] /resolve-proxies returned HTTP ${rawResp.statusCode}; falling back to $domainTrimmed.")
-            }
-        } catch (e: Exception) {
-            onLog(LogLevel.WARN, "[CloudFlare] ProxyIP list fetch fallback (${e.message}); delegating $domainTrimmed to Worker.")
-        } finally {
-            runCatching { socket?.close() }
+    private fun resolveProxyIpsRustStyle(): ResolvedProxySelection {
+        val singleOverride = selectedSingleProxyIp.trim()
+        if (singleOverride.isNotEmpty() && isLiteralIp(singleOverride)) {
+            val code = selectedCountry.trim().uppercase().ifBlank { preferredRegionCode.trim().uppercase() }
+            onLog(
+                LogLevel.INFO,
+                "[CloudFlare] Using selected ProxyIP $singleOverride (${code.ifBlank { "CF" }}) directly.",
+            )
+            return ResolvedProxySelection(
+                proxyIpCsv = singleOverride,
+                countryLabel = if (code.isNotEmpty()) code else singleOverride,
+                regionCode = code.ifBlank { "CF" },
+                count = 1,
+            )
         }
 
-        if (categorized.isEmpty()) {
+        onLog(
+            LogLevel.INFO,
+            "[CloudFlare] Resolving ProxyIPs ($domainTrimmed) via Cloudflare+Google DoH + api.ip.sb…",
+        )
+        val groups = runCatching {
+            fetchCategorizedProxyIps(
+                proxyIpDomain = domainTrimmed,
+                socksPort = hop1SocksPort,
+                directNetwork = null,
+            )
+        }.getOrElse { e ->
+            onLog(LogLevel.WARN, "[CloudFlare] DoH/GeoIP fallback (${e.message}); delegating $domainTrimmed to Worker.")
+            emptyList()
+        }
+
+        if (groups.isEmpty()) {
             return ResolvedProxySelection(
                 proxyIpCsv = domainTrimmed,
                 countryLabel = "CloudFlare Auto",
@@ -622,20 +980,13 @@ class CloudflareWorkerBridge(
             )
         }
 
-        val groups = categorized.entries.map { (label, proxies) ->
-            CloudflareProxyCountryGroup(
-                countryLabel = label,
-                regionCode = extractTwoLetterCode(label),
-                proxies = proxies.distinct(),
-            )
-        }.sortedByDescending { it.proxies.size }
         discoveredGroups = groups
         runCatching { onProxyGroupsDiscovered(groups) }
 
         val totalDiscovered = groups.sumOf { it.proxies.size }
         onLog(
             LogLevel.INFO,
-            "[CloudFlare] Discovered $totalDiscovered ProxyIPs across ${groups.size} countries.",
+            "[CloudFlare] Rust Scanner found $totalDiscovered ProxyIPs across ${groups.size} countries.",
         )
 
         val pref = selectedCountry.trim().ifBlank { preferredRegionCode.trim() }
@@ -655,7 +1006,12 @@ class CloudflareWorkerBridge(
                     g.countryLabel.contains("($prefUpper)", ignoreCase = true)
             }
             if (matched != null && matched.proxies.isNotEmpty()) {
-                val picked = matched.proxies.distinct().take(MAX_PROXY_IPS)
+                // Sort by TCP-443 ping if available, else keep discovered order
+                val sorted = matched.proxies.distinct().sortedBy { ip ->
+                    val p = matched.ipPings[ip]
+                    if (p != null && p >= 0) p else Int.MAX_VALUE
+                }
+                val picked = sorted.take(MAX_PROXY_IPS)
                 val code = matched.regionCode.ifBlank { prefUpper.take(2) }
                 return ResolvedProxySelection(
                     proxyIpCsv = picked.joinToString(","),
@@ -666,22 +1022,27 @@ class CloudflareWorkerBridge(
             }
         }
 
-        // Combined mode across all countries (matches Python choice 0)
         val combined = groups.flatMap { it.proxies }.distinct().take(MAX_PROXY_IPS)
         val firstCountryCode = groups.firstOrNull()?.regionCode?.ifBlank { "CF" } ?: "CF"
         return ResolvedProxySelection(
             proxyIpCsv = combined.joinToString(","),
-            countryLabel = "CloudFlare Mixed (${groups.size} regions)",
+            countryLabel = "CloudFlare Mixed (${groups.size})",
             regionCode = firstCountryCode,
             count = combined.size,
         )
     }
 
     /**
-     * Live-switches the active CloudFlare ProxyIP country without disconnecting Hop 1 Psiphon!
-     * Returns (countryLabel, regionCode).
+     * Live-switches the active CloudFlare ProxyIP country or single IP without disconnecting Hop 1 Psiphon!
      */
-    fun switchSelectedCountry(newCountry: String): Pair<String, String> {
+    fun switchSelectedCountry(newCountry: String, singleIp: String = ""): Pair<String, String> {
+        val single = singleIp.trim()
+        if (single.isNotEmpty() && isLiteralIp(single)) {
+            selectedProxyIp = single
+            val code = newCountry.trim().uppercase().ifBlank { "CF" }
+            onLog(LogLevel.TUNNEL, "[CloudFlare] Live-switched ProxyIP -> $single ($code).")
+            return single to code
+        }
         val groups = discoveredGroups
         if (groups.isEmpty()) return "CloudFlare Auto" to newCountry.trim().uppercase().ifBlank { "CF" }
         val sel = selectFromGroups(groups, newCountry)
@@ -693,85 +1054,27 @@ class CloudflareWorkerBridge(
         return sel.countryLabel to sel.regionCode
     }
 
-    private fun extractTwoLetterCode(countryLabel: String): String =
-        extractTwoLetterCodeStatic(countryLabel)
-
-    private data class SimpleHttpResponse(val statusCode: Int, val body: String)
-
-    private fun readHttpResponseBody(input: InputStream): SimpleHttpResponse {
-        val bis = BufferedInputStream(input, 8192)
-        val statusLine = readAsciiLine(bis) ?: return SimpleHttpResponse(0, "")
-        val parts = statusLine.split(' ')
-        val statusCode = parts.getOrNull(1)?.toIntOrNull() ?: 0
-        var isChunked = false
-        var contentLength = -1
-
-        while (true) {
-            val line = readAsciiLine(bis) ?: break
-            if (line.isEmpty()) break
-            val colon = line.indexOf(':')
-            if (colon > 0) {
-                val k = line.substring(0, colon).trim().lowercase()
-                val v = line.substring(colon + 1).trim()
-                when (k) {
-                    "transfer-encoding" -> if (v.contains("chunked", ignoreCase = true)) isChunked = true
-                    "content-length" -> contentLength = v.toIntOrNull() ?: -1
-                }
+    private fun resolveNat64V6(targetHost: String, workerAtype: Int): ByteArray? {
+        if (nat64Preset == Nat64Preset.DISABLED || nat64Preset.prefix.isBlank()) return null
+        return when (workerAtype) {
+            1 -> {
+                val v4 = runCatching { InetAddress.getByName(targetHost).address }.getOrNull()
+                if (v4 != null && v4.size == 4) ipv4ToNat64(nat64Preset.prefix, v4) else null
             }
+            2 -> {
+                val v4 = runCatching {
+                    InetAddress.getAllByName(targetHost).firstOrNull { it is Inet4Address }?.address
+                }.getOrNull()
+                if (v4 != null && v4.size == 4) ipv4ToNat64(nat64Preset.prefix, v4) else null
+            }
+            else -> null
         }
-
-        val bodyBytes = if (isChunked) {
-            readChunkedBody(bis)
-        } else if (contentLength >= 0) {
-            val buf = ByteArray(contentLength.coerceAtMost(2 * 1024 * 1024))
-            var pos = 0
-            while (pos < buf.size) {
-                val n = bis.read(buf, pos, buf.size - pos)
-                if (n <= 0) break
-                pos += n
-            }
-            buf.copyOf(pos)
-        } else {
-            val baos = ByteArrayOutputStream()
-            val tmp = ByteArray(4096)
-            var total = 0
-            while (total < 2 * 1024 * 1024) {
-                val n = bis.read(tmp)
-                if (n <= 0) break
-                baos.write(tmp, 0, n)
-                total += n
-            }
-            baos.toByteArray()
-        }
-        return SimpleHttpResponse(statusCode, String(bodyBytes, Charsets.UTF_8))
     }
 
-    private fun readChunkedBody(bis: InputStream): ByteArray {
-        val out = ByteArrayOutputStream()
-        while (true) {
-            val sizeLine = readAsciiLine(bis) ?: break
-            val chunkSize = sizeLine.substringBefore(';').trim().toIntOrNull(16) ?: break
-            if (chunkSize <= 0) break
-            var remaining = chunkSize
-            val buf = ByteArray(4096)
-            while (remaining > 0) {
-                val n = bis.read(buf, 0, minOf(buf.size, remaining))
-                if (n <= 0) break
-                out.write(buf, 0, n)
-                remaining -= n
-            }
-            readAsciiLine(bis) // trailing CRLF
-        }
-        return out.toByteArray()
-    }
-
-    /**
-     * Opens a TCP socket through Hop 1 Psiphon's local SOCKS5 proxy (`127.0.0.1:<hop1SocksPort>`)
-     * to `(connectHost, connectPort)` and wraps it in TLS with SNI = `endpoint.host` if `endpoint.isTls`.
-     */
     private fun openTunnelSocketToWorker(connectHost: String, connectPort: Int, timeoutMs: Int): Socket {
         val raw = Socket()
         raw.tcpNoDelay = true
+        raw.keepAlive = true
         raw.soTimeout = timeoutMs
         raw.connect(InetSocketAddress("127.0.0.1", hop1SocksPort), timeoutMs)
 
@@ -779,18 +1082,16 @@ class CloudflareWorkerBridge(
             val out = raw.getOutputStream()
             val inp = DataInputStream(raw.getInputStream())
 
-            // SOCKS5 Greeting: NO AUTH
             out.write(byteArrayOf(0x05, 0x01, 0x00))
             out.flush()
             val v = inp.readUnsignedByte()
             val m = inp.readUnsignedByte()
             if (v != 5 || m != 0) throw IOException("Hop 1 SOCKS5 auth failed ($v/$m)")
 
-            // SOCKS5 CONNECT to connectHost:connectPort
             val connectReq = ByteArrayOutputStream(32)
             connectReq.write(0x05)
-            connectReq.write(0x01) // CONNECT
-            connectReq.write(0x00) // RSV
+            connectReq.write(0x01)
+            connectReq.write(0x00)
             val literalIp = parseLiteralIp(connectHost)
             if (literalIp is Inet4Address) {
                 connectReq.write(0x01)
@@ -811,7 +1112,7 @@ class CloudflareWorkerBridge(
 
             val repVer = inp.readUnsignedByte()
             val repCode = inp.readUnsignedByte()
-            inp.readUnsignedByte() // RSV
+            inp.readUnsignedByte()
             val repAtype = inp.readUnsignedByte()
             if (repVer != 5 || repCode != 0) {
                 throw IOException("Hop 1 SOCKS5 CONNECT to $connectHost:$connectPort failed (rep=$repCode)")
@@ -824,7 +1125,7 @@ class CloudflareWorkerBridge(
                 }
                 4 -> inp.readFully(ByteArray(16))
             }
-            inp.readUnsignedShort() // BND.PORT
+            inp.readUnsignedShort()
 
             if (!endpoint.isTls) {
                 return raw
@@ -833,6 +1134,7 @@ class CloudflareWorkerBridge(
             val sslFactory = if (cleanIpTrimmed.isNotEmpty()) trustAllSslFactory else defaultSslFactory
             val sslSock = sslFactory.createSocket(raw, endpoint.host, connectPort, true) as SSLSocket
             sslSock.tcpNoDelay = true
+            sslSock.keepAlive = true
             sslSock.soTimeout = timeoutMs
             runCatching {
                 val params = sslSock.sslParameters
@@ -880,16 +1182,24 @@ class CloudflareWorkerBridge(
         }
     }
 
-    /**
-     * Handles an incoming SOCKS5 connection identically to Python's `handle_socks_client`.
-     */
+    private fun verifyWorkerAck(ack: ByteArray?, key: ByteArray): Boolean {
+        if (ack == null || ack.size < 16) return false
+        if (secretTrimmed.isEmpty()) return true
+        val decrypted = xorBytes(ack, key)
+        val expected = hmacSha256Prefix16(key, "OK".toByteArray(Charsets.US_ASCII))
+        for (i in 0 until 16) {
+            if (decrypted[i] != expected[i]) return false
+        }
+        return true
+    }
+
     private fun handleSocksClient(client: Socket) {
         var ws: WorkerWebSocket? = null
         try {
             client.tcpNoDelay = true
             client.soTimeout = 15_000
-            val cin = DataInputStream(BufferedInputStream(client.getInputStream(), 16384))
-            val cout = BufferedOutputStream(client.getOutputStream(), 16384)
+            val cin = DataInputStream(BufferedInputStream(client.getInputStream(), 32768))
+            val cout = BufferedOutputStream(client.getOutputStream(), 32768)
 
             val ver = cin.readUnsignedByte()
             val nMethods = cin.readUnsignedByte()
@@ -897,13 +1207,12 @@ class CloudflareWorkerBridge(
             val methods = ByteArray(nMethods)
             cin.readFully(methods)
 
-            // Reply: NO AUTH (0x05 0x00)
             cout.write(byteArrayOf(0x05, 0x00))
             cout.flush()
 
             val reqVer = cin.readUnsignedByte()
             val cmd = cin.readUnsignedByte()
-            cin.readUnsignedByte() // RSV
+            cin.readUnsignedByte()
             val socksAtype = cin.readUnsignedByte()
             if (reqVer != 5) return
             if (cmd != 1) {
@@ -938,21 +1247,26 @@ class CloudflareWorkerBridge(
             }
             val targetPort = cin.readUnsignedShort()
 
-            val key = ByteArray(16).also { secureRandom.nextBytes(it) }
-            val initPacket = buildInitPacket(key, workerAtype, targetHost, targetPort, selectedProxyIp)
+            val nat64V6 = resolveNat64V6(targetHost, workerAtype)
+            val (initPacket, key) = buildInitPacket(
+                secret = secretTrimmed,
+                workerAtype = workerAtype,
+                targetHost = targetHost,
+                targetPort = targetPort,
+                proxyIpStr = selectedProxyIp,
+                nat64V6Bytes = nat64V6,
+            )
 
-            ws = openWorkerWebSocket()
+            ws = borrowPooledWebSocket()
             ws.sendBinary(initPacket)
             val ack = ws.readBinaryMessage(ACK_TIMEOUT_MS)
-            if (ack == null || ack.size != 16) {
+            if (!verifyWorkerAck(ack, key)) {
                 throw IOException("Invalid handshake ACK from worker")
             }
 
-            // SOCKS5 Success Reply
             cout.write(byteArrayOf(0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
             cout.flush()
 
-            // Clear idle read timeout for long-lived streams
             client.soTimeout = 0
             relayClientAndWorker(client, cin, cout, ws, key, initialPayload = null)
         } catch (_: Exception) {
@@ -967,18 +1281,13 @@ class CloudflareWorkerBridge(
         }
     }
 
-    /**
-     * Handles HTTP CONNECT and plain HTTP proxy requests on `localHttpPort` so Android's
-     * `setHttpProxy`, Real Delay test, and LAN HTTP clients route through the exact same
-     * Cloudflare Worker tunnel.
-     */
     private fun handleHttpProxyClient(client: Socket) {
         var ws: WorkerWebSocket? = null
         try {
             client.tcpNoDelay = true
             client.soTimeout = 15_000
-            val cin = BufferedInputStream(client.getInputStream(), 16384)
-            val cout = BufferedOutputStream(client.getOutputStream(), 16384)
+            val cin = BufferedInputStream(client.getInputStream(), 32768)
+            val cout = BufferedOutputStream(client.getOutputStream(), 32768)
 
             val requestLine = readAsciiLine(cin) ?: return
             val parts = requestLine.split(' ')
@@ -1034,13 +1343,20 @@ class CloudflareWorkerBridge(
             }
 
             val workerAtype = classifyWorkerAtype(targetHost)
-            val key = ByteArray(16).also { secureRandom.nextBytes(it) }
-            val initPacket = buildInitPacket(key, workerAtype, targetHost, targetPort, selectedProxyIp)
+            val nat64V6 = resolveNat64V6(targetHost, workerAtype)
+            val (initPacket, key) = buildInitPacket(
+                secret = secretTrimmed,
+                workerAtype = workerAtype,
+                targetHost = targetHost,
+                targetPort = targetPort,
+                proxyIpStr = selectedProxyIp,
+                nat64V6Bytes = nat64V6,
+            )
 
-            ws = openWorkerWebSocket()
+            ws = borrowPooledWebSocket()
             ws.sendBinary(initPacket)
             val ack = ws.readBinaryMessage(ACK_TIMEOUT_MS)
-            if (ack == null || ack.size != 16) {
+            if (!verifyWorkerAck(ack, key)) {
                 throw IOException("Invalid handshake ACK from worker")
             }
 
@@ -1090,11 +1406,6 @@ class CloudflareWorkerBridge(
         }
     }
 
-    /**
-     * Full-duplex relay matching Python's `local_to_ws()` + `ws_to_local()`.
-     * Each chunk sent to WS and each binary message received from WS is XORed with `key`
-     * starting at index 0.
-     */
     private fun relayClientAndWorker(
         client: Socket,
         cin: InputStream,
@@ -1164,10 +1475,6 @@ class CloudflareWorkerBridge(
         }
     }
 
-    /**
-     * Opens an RFC 6455 WebSocket connection (`Sec-WebSocket-Protocol: chat.v2`)
-     * to the Cloudflare Worker through Hop 1 Psiphon's local SOCKS5 proxy.
-     */
     private fun openWorkerWebSocket(): WorkerWebSocket {
         val connectHost = cleanIpTrimmed.ifBlank { endpoint.host }
         val socket = openTunnelSocketToWorker(connectHost, endpoint.port, CONNECT_TIMEOUT_MS)
@@ -1189,11 +1496,11 @@ class CloudflareWorkerBridge(
                 append("Sec-WebSocket-Key: ").append(secKey).append("\r\n")
                 append("Sec-WebSocket-Version: 13\r\n")
                 append("Sec-WebSocket-Protocol: ").append(WS_SUBPROTOCOL).append("\r\n")
-                append("User-Agent: Phoenix-CF/1.0\r\n\r\n")
+                append("User-Agent: Phoenix-CF/2.0\r\n\r\n")
             }
 
-            val out = BufferedOutputStream(socket.getOutputStream(), 32 * 1024)
-            val inp = BufferedInputStream(socket.getInputStream(), 32 * 1024)
+            val out = BufferedOutputStream(socket.getOutputStream(), 64 * 1024)
+            val inp = BufferedInputStream(socket.getInputStream(), 64 * 1024)
             out.write(upgradeReq.toByteArray(Charsets.US_ASCII))
             out.flush()
 
@@ -1238,10 +1545,6 @@ class CloudflareWorkerBridge(
         return sb.toString()
     }
 
-    /**
-     * Minimal, thread-safe RFC 6455 WebSocket binary framer with client masking,
-     * fragmented message reassembly, Ping/Pong, and Close frames.
-     */
     private class WorkerWebSocket(
         private val socket: Socket,
         private val input: DataInputStream,
@@ -1249,6 +1552,8 @@ class CloudflareWorkerBridge(
     ) {
         private val writeLock = Any()
         private val closed = AtomicBoolean(false)
+
+        fun isClosed(): Boolean = closed.get() || socket.isClosed
 
         fun sendBinary(payload: ByteArray) {
             sendFrame(opcode = 0x02, payload = payload)
@@ -1296,10 +1601,6 @@ class CloudflareWorkerBridge(
             }
         }
 
-        /**
-         * Reads the next complete Binary WebSocket message (reassembling fragmented frames
-         * and transparently replying to server Pings). Returns null on clean Close / EOF.
-         */
         fun readBinaryMessage(timeoutMs: Int): ByteArray? {
             socket.soTimeout = timeoutMs
             var fragmented: ByteArrayOutputStream? = null
@@ -1343,16 +1644,13 @@ class CloudflareWorkerBridge(
                 }
 
                 when (opcode) {
-                    0x08 -> { // CLOSE
+                    0x08 -> {
                         close()
                         return null
                     }
-                    0x09 -> { // PING -> reply PONG
-                        runCatching { sendPong(payload) }
-                    }
-                    0x0A -> { // PONG -> ignore
-                    }
-                    0x02, 0x01 -> { // BINARY (or TEXT fallback)
+                    0x09 -> runCatching { sendPong(payload) }
+                    0x0A -> Unit
+                    0x02, 0x01 -> {
                         if (fin && fragmented == null) {
                             return if (opcode == 0x02) payload else continue
                         }
@@ -1366,7 +1664,7 @@ class CloudflareWorkerBridge(
                             }
                         }
                     }
-                    0x00 -> { // CONTINUATION
+                    0x00 -> {
                         val acc = fragmented
                         if (acc != null) {
                             acc.write(payload)
@@ -1387,8 +1685,8 @@ class CloudflareWorkerBridge(
             runCatching {
                 synchronized(writeLock) {
                     val mask = ByteArray(4).also { secureRandom.nextBytes(it) }
-                    output.write(0x88) // FIN + CLOSE
-                    output.write(0x80) // MASK + len 0
+                    output.write(0x88)
+                    output.write(0x80)
                     output.write(mask)
                     output.flush()
                 }

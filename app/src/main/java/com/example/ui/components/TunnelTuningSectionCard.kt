@@ -33,6 +33,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.i18n.LocalAppStrings
+import com.example.model.DpiEvasionMode
 import com.example.model.PhoenixSettings
 import com.example.model.TlsProfilePreset
 import com.example.model.TunnelProtocolPreset
@@ -50,6 +51,12 @@ fun TunnelTuningSectionCard(
         latencyMultiplier: Float,
         disableTimeouts: Boolean,
     ) -> Unit,
+    onSaveDpiEvasion: (
+        mode: DpiEvasionMode,
+        fragmentSize: Int,
+        jitterMs: Int,
+        autoTlsRotate: Boolean,
+    ) -> Unit,
     onSaveMux: (enabled: Boolean, concurrency: Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -62,8 +69,13 @@ fun TunnelTuningSectionCard(
     var disableTimeouts by remember(settings.disableTimeouts) { mutableStateOf(settings.disableTimeouts) }
     var muxEnabled by remember(settings.muxEnabled) { mutableStateOf(settings.muxEnabled) }
     var muxConcurrency by remember(settings.muxConcurrency) { mutableIntStateOf(settings.muxConcurrency.coerceIn(2, 32)) }
+    var dpiMode by remember(settings.dpiEvasionMode) { mutableStateOf(settings.dpiEvasionMode) }
+    var dpiFragSize by remember(settings.dpiFragmentSize) { mutableIntStateOf(settings.dpiFragmentSize.coerceIn(4, 32)) }
+    var dpiJitterMs by remember(settings.dpiFragmentJitterMs) { mutableIntStateOf(settings.dpiFragmentJitterMs.coerceIn(0, 10)) }
+    var dpiAutoTlsRotate by remember(settings.dpiAutoTlsRotate) { mutableStateOf(settings.dpiAutoTlsRotate) }
 
     val isCustomized = muxEnabled ||
+        dpiMode != DpiEvasionMode.OFF ||
         selectedProtocol != TunnelProtocolPreset.AUTO ||
         selectedTls != TlsProfilePreset.AUTO ||
         latencyMultiplier > 1.05f ||
@@ -212,6 +224,159 @@ fun TunnelTuningSectionCard(
                                 }
                             }
                         }
+                    }
+                }
+            }
+
+            // Anti-DPI Evasion Engine Control Block
+            Surface(
+                shape = MaterialTheme.shapes.medium,
+                color = if (dpiMode != DpiEvasionMode.OFF) cs.primaryContainer.copy(alpha = 0.34f) else cs.surfaceContainerHigh,
+                border = BorderStroke(
+                    1.dp,
+                    if (dpiMode != DpiEvasionMode.OFF) cs.primary.copy(alpha = 0.45f) else cs.outline.copy(alpha = 0.3f),
+                ),
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = PhoenixIcons.Shield,
+                            contentDescription = strings.dpiSectionTitle,
+                            tint = if (dpiMode != DpiEvasionMode.OFF) cs.primary else cs.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = strings.dpiSectionTitle,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = cs.onSurface,
+                                )
+                                if (dpiMode != DpiEvasionMode.OFF) {
+                                    Surface(
+                                        shape = RoundedCornerShape(50),
+                                        color = cs.primary.copy(alpha = 0.18f),
+                                    ) {
+                                        Text(
+                                            text = strings.dpiActiveBadge,
+                                            fontFamily = MonoFontFamily,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 10.sp,
+                                            color = cs.primary,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                        )
+                                    }
+                                }
+                            }
+                            Text(
+                                text = strings.dpiSectionSubtitle,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = cs.onSurfaceVariant,
+                            )
+                        }
+                    }
+
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        DpiEvasionMode.entries.forEach { mode ->
+                            val modeLabel = when (mode) {
+                                DpiEvasionMode.OFF -> strings.dpiModeOff
+                                DpiEvasionMode.FRAGMENT -> strings.dpiModeFragment
+                                DpiEvasionMode.STEALTH -> strings.dpiModeStealth
+                            }
+                            FilterChip(
+                                selected = dpiMode == mode,
+                                onClick = {
+                                    dpiMode = mode
+                                    onSaveDpiEvasion(mode, dpiFragSize, dpiJitterMs, dpiAutoTlsRotate)
+                                },
+                                label = {
+                                    Text(
+                                        text = modeLabel,
+                                        style = MaterialTheme.typography.labelMedium,
+                                    )
+                                },
+                                modifier = Modifier.testTag("dpi_mode_chip_${mode.key}"),
+                            )
+                        }
+                    }
+
+                    AnimatedVisibility(visible = dpiMode != DpiEvasionMode.OFF) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = String.format(strings.dpiFragmentSizeLabel, dpiFragSize),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = cs.primary,
+                            )
+                            Slider(
+                                value = dpiFragSize.toFloat(),
+                                onValueChange = { raw ->
+                                    dpiFragSize = raw.roundToInt().coerceIn(4, 32)
+                                },
+                                onValueChangeFinished = {
+                                    onSaveDpiEvasion(dpiMode, dpiFragSize, dpiJitterMs, dpiAutoTlsRotate)
+                                },
+                                valueRange = 4f..32f,
+                                steps = 13,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("dpi_fragment_size_slider"),
+                            )
+
+                            Text(
+                                text = String.format(strings.dpiFragmentJitterLabel, dpiJitterMs),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = cs.onSurface,
+                            )
+                            Slider(
+                                value = dpiJitterMs.toFloat(),
+                                onValueChange = { raw ->
+                                    dpiJitterMs = raw.roundToInt().coerceIn(0, 10)
+                                },
+                                onValueChangeFinished = {
+                                    onSaveDpiEvasion(dpiMode, dpiFragSize, dpiJitterMs, dpiAutoTlsRotate)
+                                },
+                                valueRange = 0f..10f,
+                                steps = 9,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("dpi_jitter_slider"),
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = strings.dpiAutoTlsRotateLabel,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = cs.onSurface,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Switch(
+                            checked = dpiAutoTlsRotate,
+                            onCheckedChange = { checked ->
+                                dpiAutoTlsRotate = checked
+                                onSaveDpiEvasion(dpiMode, dpiFragSize, dpiJitterMs, checked)
+                            },
+                            modifier = Modifier.testTag("dpi_auto_tls_rotate_switch"),
+                        )
                     }
                 }
             }

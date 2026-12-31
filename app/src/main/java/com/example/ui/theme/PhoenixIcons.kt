@@ -879,4 +879,40 @@ object PhoenixIcons {
             }
         }
     }
+
+    val Help: ImageVector by lazy {
+        icon("Help") {
+            path(fill = FillBrush, pathFillType = PathFillType.EvenOdd) {
+                moveTo(12f, 2.2f)
+                arcTo(9.8f, 9.8f, 0f, true, true, 11.99f, 2.2f)
+                close()
+            }
+            path(stroke = SolidColor(Color.White), strokeLineWidth = 2f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                moveTo(9.4f, 9.2f)
+                curveTo(9.7f, 7.7f, 10.9f, 6.8f, 12.3f, 7f)
+                curveTo(13.8f, 7.2f, 14.8f, 8.4f, 14.6f, 9.8f)
+                curveTo(14.4f, 11.1f, 12.9f, 11.6f, 12.2f, 12.5f)
+                verticalLineTo(13.6f)
+                moveTo(12.2f, 16.8f)
+                horizontalLineTo(12.22f)
+            }
+        }
+    }
+
+    val HelpOutlined: ImageVector by lazy {
+        icon("HelpOutlined") {
+            path(stroke = FillBrush, strokeLineWidth = 1.9f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                moveTo(12f, 2.6f)
+                arcTo(9.4f, 9.4f, 0f, true, true, 11.99f, 2.6f)
+                close()
+                moveTo(9.5f, 9.2f)
+                curveTo(9.8f, 7.8f, 11f, 7f, 12.3f, 7.2f)
+                curveTo(13.7f, 7.4f, 14.6f, 8.5f, 14.4f, 9.8f)
+                curveTo(14.2f, 11f, 12.8f, 11.6f, 12.1f, 12.4f)
+                verticalLineTo(13.5f)
+                moveTo(12.1f, 16.7f)
+                horizontalLineTo(12.12f)
+            }
+        }
+    }
 }

@@ -1,5 +1,11 @@
 package com.example.ui.components
 
+import android.graphics.Bitmap
+import android.graphics.Canvas as AndroidCanvas
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RectF
+import android.util.LruCache
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -21,21 +27,25 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import java.util.Locale
 import kotlin.math.PI
-import kotlin.math.abs
 import kotlin.math.cos
-import kotlin.math.hypot
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
- * Matte, softly waving country flag backdrop rendered behind the Tunnel Dashboard
- * whenever the tunnel is connected to a country.
+ * High-definition, matte waving country flag background rendered behind the Tunnel Dashboard.
  *
- * Uses continuous 2-harmonic cloth wave physics across 56 vertical strips with directional
- * fabric fold highlight/shadow shading and a seamless gradient fade into `MaterialTheme.colorScheme.background`.
+ * Renders each country flag ONCE onto an anti-aliased 960x640 offscreen Bitmap (authentic emblems,
+ * stars, Union Jack, Brazilian globe, Canadian maple leaf, South Korean Taegeuk & trigrams,
+ * Turkish crescent, Ashoka Chakra, Iranian emblem, Nordic crosses, etc.) and warps it smoothly
+ * across 120 overlapping cloth-wave strips with specular silk highlights and matte theme blend.
  */
 @Composable
 fun WavingFlagBackground(
@@ -54,17 +64,17 @@ fun WavingFlagBackground(
     ) {
         val cs = MaterialTheme.colorScheme
         val isDark = cs.background.luminance() < 0.5f
-        val flagPattern = remember(cleanCode) { FlagPaletteRegistry.resolve(cleanCode) }
+        val flagBitmap = remember(cleanCode) { HighResFlagRenderer.getOrRender(cleanCode) }
 
-        val infinite = rememberInfiniteTransition(label = "waving_flag_cloth")
+        val infinite = rememberInfiniteTransition(label = "hd_waving_flag")
         val phase by infinite.animateFloat(
             initialValue = 0f,
             targetValue = (2.0 * PI).toFloat(),
             animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 4400, easing = LinearEasing),
+                animation = tween(durationMillis = 4600, easing = LinearEasing),
                 repeatMode = RepeatMode.Restart,
             ),
-            label = "flag_wave_phase",
+            label = "hd_flag_phase",
         )
 
         Box(modifier = Modifier.fillMaxSize()) {
@@ -73,74 +83,83 @@ fun WavingFlagBackground(
                 val h = size.height
                 if (w <= 0f || h <= 0f) return@Canvas
 
-                // Render flag across upper ~64% of viewport so it sits heroically behind the connect orb
-                val flagTop = -h * 0.03f
-                val flagHeight = h * 0.66f
-                val strips = 56
-                val stripW = (w / strips) + 1.5f
-                val baseAlpha = if (isDark) 0.25f else 0.21f
-                val primaryAmp = flagHeight * 0.032f
-                val secondaryAmp = flagHeight * 0.012f
+                val srcW = flagBitmap.width
+                val srcH = flagBitmap.height
+                val flagTop = -h * 0.025f
+                val flagHeight = h * 0.65f
+                val strips = 120
+                val baseAlpha = if (isDark) 0.34f else 0.28f
+                val primaryAmp = flagHeight * 0.030f
+                val secondaryAmp = flagHeight * 0.011f
 
                 for (i in 0 until strips) {
-                    val u = i.toFloat() / (strips - 1).toFloat() // 0..1 across width
-                    val x = i * (w / strips)
-                    val flutterScale = 0.28f + 0.72f * u
+                    val u0 = i.toFloat() / strips.toFloat()
+                    val u1 = (i + 1).toFloat() / strips.toFloat()
+                    val uMid = (u0 + u1) * 0.5f
 
-                    val angle1 = (u * 2.15f * PI.toFloat()) - phase
-                    val angle2 = (u * 4.30f * PI.toFloat()) - (phase * 1.45f)
-                    val dy = (sin(angle1) * primaryAmp + sin(angle2) * secondaryAmp) * flutterScale
-                    val slope = (cos(angle1) * 0.72f + cos(angle2) * 0.28f) * flutterScale
+                    val flutter = 0.24f + 0.76f * uMid
+                    val a1 = (uMid * 2.15f * PI.toFloat()) - phase
+                    val a2 = (uMid * 4.35f * PI.toFloat()) - (phase * 1.45f)
+                    val dy = (sin(a1) * primaryAmp + sin(a2) * secondaryAmp) * flutter
+                    val slope = (cos(a1) * 0.72f + cos(a2) * 0.28f) * flutter
 
-                    val stripTop = flagTop + dy
-                    drawFlagStrip(
-                        pattern = flagPattern,
-                        u = u,
-                        x = x,
-                        top = stripTop,
-                        width = stripW,
-                        height = flagHeight,
+                    val sX = (u0 * srcW).toInt().coerceIn(0, srcW - 1)
+                    val sW = ((u1 - u0) * srcW).roundToInt().coerceAtLeast(1).coerceAtMost(srcW - sX)
+
+                    val dX = (u0 * w).toInt()
+                    val dNextX = (u1 * w).toInt()
+                    val dW = (dNextX - dX + 2).coerceAtLeast(2)
+                    val dY = (flagTop + dy).roundToInt()
+                    val dH = flagHeight.roundToInt()
+
+                    drawImage(
+                        image = flagBitmap,
+                        srcOffset = IntOffset(sX, 0),
+                        srcSize = IntSize(sW, srcH),
+                        dstOffset = IntOffset(dX, dY),
+                        dstSize = IntSize(dW, dH),
                         alpha = baseAlpha,
+                        filterQuality = FilterQuality.High,
                     )
 
-                    // Cloth fold lighting: crisp matte highlight on crests, subtle velvet shadow in troughs
+                    // Directional cloth fold shading (specular crest highlight + soft shadow trough)
                     if (slope > 0f) {
-                        val hiAlpha = (slope * if (isDark) 0.09f else 0.14f).coerceIn(0f, 0.18f)
+                        val hiAlpha = (slope * if (isDark) 0.10f else 0.15f).coerceIn(0f, 0.18f)
                         drawRect(
                             color = Color.White.copy(alpha = hiAlpha),
-                            topLeft = Offset(x, stripTop),
-                            size = Size(stripW, flagHeight),
+                            topLeft = Offset(dX.toFloat(), dY.toFloat()),
+                            size = Size(dW.toFloat(), dH.toFloat()),
                         )
                     } else {
-                        val shAlpha = (-slope * if (isDark) 0.16f else 0.10f).coerceIn(0f, 0.22f)
+                        val shAlpha = (-slope * if (isDark) 0.17f else 0.11f).coerceIn(0f, 0.22f)
                         drawRect(
                             color = Color.Black.copy(alpha = shAlpha),
-                            topLeft = Offset(x, stripTop),
-                            size = Size(stripW, flagHeight),
+                            topLeft = Offset(dX.toFloat(), dY.toFloat()),
+                            size = Size(dW.toFloat(), dH.toFloat()),
                         )
                     }
                 }
 
-                // Matte atmospheric veil + smooth vertical blend into the theme background
+                // Matte frosted atmospheric veil fading seamlessly into theme background
                 drawRect(
                     brush = Brush.verticalGradient(
-                        0.00f to cs.background.copy(alpha = if (isDark) 0.26f else 0.22f),
-                        0.32f to cs.background.copy(alpha = if (isDark) 0.34f else 0.32f),
-                        0.56f to cs.background.copy(alpha = 0.86f),
-                        0.72f to cs.background,
+                        0.00f to cs.background.copy(alpha = if (isDark) 0.22f else 0.20f),
+                        0.30f to cs.background.copy(alpha = if (isDark) 0.30f else 0.28f),
+                        0.55f to cs.background.copy(alpha = 0.85f),
+                        0.70f to cs.background,
                         1.00f to cs.background,
                     ),
                     topLeft = Offset.Zero,
                     size = size,
                 )
 
-                // Soft lateral vignette so edges feel frosted and matte
+                // Soft lateral matte vignette
                 drawRect(
                     brush = Brush.horizontalGradient(
-                        0.00f to cs.background.copy(alpha = 0.38f),
-                        0.18f to Color.Transparent,
-                        0.82f to Color.Transparent,
-                        1.00f to cs.background.copy(alpha = 0.38f),
+                        0.00f to cs.background.copy(alpha = 0.34f),
+                        0.16f to Color.Transparent,
+                        0.84f to Color.Transparent,
+                        1.00f to cs.background.copy(alpha = 0.34f),
                     ),
                     topLeft = Offset.Zero,
                     size = size,
@@ -150,366 +169,583 @@ fun WavingFlagBackground(
     }
 }
 
-private sealed class FlagPattern {
-    data class HorizontalStripes(val stripes: List<Pair<Color, Float>>) : FlagPattern()
-    data class VerticalStripes(val stripes: List<Pair<Color, Float>>) : FlagPattern()
-    data class NordicCross(
-        val field: Color,
-        val cross: Color,
-        val fimbriation: Color? = null,
-    ) : FlagPattern()
-    data class CenterDisc(
-        val field: Color,
-        val disc: Color,
-        val discRadiusRatio: Float = 0.27f,
-        val centerOffsetX: Float = 0.50f,
-    ) : FlagPattern()
-    data class CenterCross(
-        val field: Color,
-        val cross: Color,
-    ) : FlagPattern()
-    data class CantonStripes(
-        val stripeA: Color,
-        val stripeB: Color,
-        val stripeCount: Int,
-        val cantonColor: Color,
-        val cantonWidth: Float = 0.40f,
-        val cantonHeight: Float = 0.54f,
-    ) : FlagPattern()
-    data class UnionJack(val isBlueEnsign: Boolean = false) : FlagPattern()
-    data class CanadaLeaf(val sideRed: Color, val centerWhite: Color) : FlagPattern()
-    data class TurkeyCrescent(val fieldRed: Color) : FlagPattern()
-    data class UaeBars(val hoistRed: Color, val topGreen: Color, val midWhite: Color, val botBlack: Color) : FlagPattern()
-    data class CzechTriangle(val topWhite: Color, val botRed: Color, val triangleBlue: Color) : FlagPattern()
-    data class BrazilDiamond(val fieldGreen: Color, val diamondYellow: Color, val globeBlue: Color) : FlagPattern()
-    data class GreeceStripes(val blue: Color, val white: Color) : FlagPattern()
-    data class SouthKorea(val white: Color, val red: Color, val blue: Color) : FlagPattern()
-}
+private object HighResFlagRenderer {
+    private const val WIDTH = 960
+    private const val HEIGHT = 640
 
-private fun DrawScope.drawFlagStrip(
-    pattern: FlagPattern,
-    u: Float,
-    x: Float,
-    top: Float,
-    width: Float,
-    height: Float,
-    alpha: Float,
-) {
-    when (pattern) {
-        is FlagPattern.HorizontalStripes -> {
-            var yCursor = top
-            for ((color, weight) in pattern.stripes) {
-                val segH = height * weight
-                drawRect(
-                    color = color.copy(alpha = alpha),
-                    topLeft = Offset(x, yCursor),
-                    size = Size(width, segH + 1f),
-                )
-                yCursor += segH
-            }
+    private val cache = LruCache<String, ImageBitmap>(8)
+
+    fun getOrRender(code: String): ImageBitmap {
+        cache.get(code)?.let { return it }
+        val bmp = Bitmap.createBitmap(WIDTH, HEIGHT, Bitmap.Config.ARGB_8888)
+        val c = AndroidCanvas(bmp)
+        drawCountryFlag(c, code, WIDTH.toFloat(), HEIGHT.toFloat())
+        return bmp.asImageBitmap().also { cache.put(code, it) }
+    }
+
+    private fun paint(colorInt: Int, style: Paint.Style = Paint.Style.FILL, strokeW: Float = 0f): Paint =
+        Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG).apply {
+            color = colorInt
+            this.style = style
+            strokeWidth = strokeW
         }
-        is FlagPattern.VerticalStripes -> {
-            var uAcc = 0f
-            var chosen = pattern.stripes.last().first
-            for ((color, weight) in pattern.stripes) {
-                uAcc += weight
-                if (u <= uAcc + 0.0001f) {
-                    chosen = color
-                    break
-                }
-            }
-            drawRect(
-                color = chosen.copy(alpha = alpha),
-                topLeft = Offset(x, top),
-                size = Size(width, height),
-            )
-        }
-        is FlagPattern.NordicCross -> {
-            drawRect(pattern.field.copy(alpha = alpha), Offset(x, top), Size(width, height))
-            val inVertOuter = u in 0.27f..0.41f
-            val inVertInner = u in 0.30f..0.38f
-            val fimb = pattern.fimbriation
-            if (fimb != null) {
-                if (inVertOuter) {
-                    drawRect(fimb.copy(alpha = alpha), Offset(x, top), Size(width, height))
-                } else {
-                    drawRect(fimb.copy(alpha = alpha), Offset(x, top + height * 0.38f), Size(width, height * 0.24f))
-                }
-            }
-            if (inVertInner) {
-                drawRect(pattern.cross.copy(alpha = alpha), Offset(x, top), Size(width, height))
-            } else {
-                drawRect(pattern.cross.copy(alpha = alpha), Offset(x, top + height * 0.42f), Size(width, height * 0.16f))
-            }
-        }
-        is FlagPattern.CenterDisc -> {
-            drawRect(pattern.field.copy(alpha = alpha), Offset(x, top), Size(width, height))
-            val aspect = 1.6f
-            val dx = (u - pattern.centerOffsetX) * aspect
-            val r = pattern.discRadiusRatio
-            if (abs(dx) < r) {
-                val halfChord = kotlin.math.sqrt((r * r - dx * dx).coerceAtLeast(0f))
-                val yStart = top + height * (0.5f - halfChord)
-                val segH = height * (halfChord * 2f)
-                drawRect(pattern.disc.copy(alpha = alpha), Offset(x, yStart), Size(width, segH))
-            }
-        }
-        is FlagPattern.CenterCross -> {
-            drawRect(pattern.field.copy(alpha = alpha), Offset(x, top), Size(width, height))
-            if (u in 0.43f..0.57f) {
-                drawRect(pattern.cross.copy(alpha = alpha), Offset(x, top + height * 0.20f), Size(width, height * 0.60f))
-            } else if (u in 0.30f..0.70f) {
-                drawRect(pattern.cross.copy(alpha = alpha), Offset(x, top + height * 0.40f), Size(width, height * 0.20f))
-            }
-        }
-        is FlagPattern.CantonStripes -> {
-            val stripeH = height / pattern.stripeCount
-            for (s in 0 until pattern.stripeCount) {
-                val col = if (s % 2 == 0) pattern.stripeA else pattern.stripeB
-                drawRect(col.copy(alpha = alpha), Offset(x, top + s * stripeH), Size(width, stripeH + 1f))
-            }
-            if (u <= pattern.cantonWidth) {
-                val cH = height * pattern.cantonHeight
-                drawRect(pattern.cantonColor.copy(alpha = alpha), Offset(x, top), Size(width, cH))
-                // Subtle star shimmer dots inside canton
-                if (((u * 40f).toInt() % 2) == 0) {
-                    val dotColor = Color.White.copy(alpha = alpha * 0.85f)
-                    for (row in 0 until 5) {
-                        val cy = top + cH * (0.14f + row * 0.18f)
-                        drawCircle(dotColor, radius = width * 0.32f, center = Offset(x + width * 0.5f, cy))
-                    }
-                }
-            }
-        }
-        is FlagPattern.UnionJack -> {
-            val navy = Color(0xFF012169)
-            val red = Color(0xFFC8102E)
-            val white = Color(0xFFFFFFFF)
-            drawRect(navy.copy(alpha = alpha), Offset(x, top), Size(width, height))
-            if (!pattern.isBlueEnsign) {
-                // Diagonals
-                val yDiag1 = top + height * u
-                val yDiag2 = top + height * (1f - u)
-                val bandWhite = height * 0.14f
-                val bandRed = height * 0.06f
-                drawRect(white.copy(alpha = alpha), Offset(x, (yDiag1 - bandWhite / 2f).coerceAtLeast(top)), Size(width, bandWhite))
-                drawRect(white.copy(alpha = alpha), Offset(x, (yDiag2 - bandWhite / 2f).coerceAtLeast(top)), Size(width, bandWhite))
-                drawRect(red.copy(alpha = alpha), Offset(x, (yDiag1 - bandRed / 2f).coerceAtLeast(top)), Size(width, bandRed))
-                drawRect(red.copy(alpha = alpha), Offset(x, (yDiag2 - bandRed / 2f).coerceAtLeast(top)), Size(width, bandRed))
-                // Central St George cross
-                if (u in 0.42f..0.58f) {
-                    drawRect(white.copy(alpha = alpha), Offset(x, top), Size(width, height))
-                } else {
-                    drawRect(white.copy(alpha = alpha), Offset(x, top + height * 0.38f), Size(width, height * 0.24f))
-                }
-                if (u in 0.45f..0.55f) {
-                    drawRect(red.copy(alpha = alpha), Offset(x, top), Size(width, height))
-                } else {
-                    drawRect(red.copy(alpha = alpha), Offset(x, top + height * 0.43f), Size(width, height * 0.14f))
-                }
-            } else {
-                // Blue ensign (AU/NZ): Union canton top-left + Southern Cross accent stars
-                if (u <= 0.46f) {
-                    val ch = height * 0.50f
-                    if (u in 0.19f..0.27f) {
-                        drawRect(white.copy(alpha = alpha), Offset(x, top), Size(width, ch))
-                        drawRect(red.copy(alpha = alpha), Offset(x, top), Size(width, ch))
-                    } else {
-                        drawRect(white.copy(alpha = alpha), Offset(x, top + ch * 0.36f), Size(width, ch * 0.28f))
-                        drawRect(red.copy(alpha = alpha), Offset(x, top + ch * 0.42f), Size(width, ch * 0.16f))
-                    }
-                } else if (u in 0.68f..0.74f || u in 0.80f..0.85f) {
-                    drawCircle(
-                        color = white.copy(alpha = alpha * 0.9f),
-                        radius = width * 0.7f,
-                        center = Offset(x + width * 0.5f, top + height * if (u < 0.76f) 0.38f else 0.66f),
-                    )
-                }
-            }
-        }
-        is FlagPattern.CanadaLeaf -> {
-            val col = if (u < 0.25f || u > 0.75f) pattern.sideRed else pattern.centerWhite
-            drawRect(col.copy(alpha = alpha), Offset(x, top), Size(width, height))
-            // Stylized maple leaf emblem silhouette in center
-            if (u in 0.38f..0.62f) {
-                val dist = abs(u - 0.50f) / 0.12f
-                val leafSpan = (1f - dist * 0.72f) * height * 0.44f
-                val leafTop = top + height * 0.48f - leafSpan * 0.52f
-                drawRect(pattern.sideRed.copy(alpha = alpha), Offset(x, leafTop), Size(width, leafSpan))
-            }
-        }
-        is FlagPattern.TurkeyCrescent -> {
-            val white = Color.White
-            drawRect(pattern.fieldRed.copy(alpha = alpha), Offset(x, top), Size(width, height))
-            val aspect = 1.6f
-            // Outer white disc at u = 0.37, carved by inner red disc at u = 0.415
-            val dxOuter = (u - 0.37f) * aspect
-            val rOuter = 0.25f
-            if (abs(dxOuter) < rOuter) {
-                val half = kotlin.math.sqrt((rOuter * rOuter - dxOuter * dxOuter).coerceAtLeast(0f))
-                drawRect(white.copy(alpha = alpha), Offset(x, top + height * (0.5f - half)), Size(width, height * half * 2f))
-            }
-            val dxInner = (u - 0.415f) * aspect
-            val rInner = 0.20f
-            if (abs(dxInner) < rInner) {
-                val half = kotlin.math.sqrt((rInner * rInner - dxInner * dxInner).coerceAtLeast(0f))
-                drawRect(pattern.fieldRed.copy(alpha = alpha), Offset(x, top + height * (0.5f - half)), Size(width, height * half * 2f))
-            }
-            // Star accent at u ~ 0.54
-            if (u in 0.51f..0.58f) {
-                val d = abs(u - 0.545f) / 0.035f
-                val starH = (1f - d * 0.6f) * height * 0.16f
-                drawRect(white.copy(alpha = alpha), Offset(x, top + height * 0.50f - starH / 2f), Size(width, starH))
-            }
-        }
-        is FlagPattern.UaeBars -> {
-            if (u <= 0.26f) {
-                drawRect(pattern.hoistRed.copy(alpha = alpha), Offset(x, top), Size(width, height))
-            } else {
-                val third = height / 3f
-                drawRect(pattern.topGreen.copy(alpha = alpha), Offset(x, top), Size(width, third + 1f))
-                drawRect(pattern.midWhite.copy(alpha = alpha), Offset(x, top + third), Size(width, third + 1f))
-                drawRect(pattern.botBlack.copy(alpha = alpha), Offset(x, top + 2f * third), Size(width, third + 1f))
-            }
-        }
-        is FlagPattern.CzechTriangle -> {
-            val half = height / 2f
-            drawRect(pattern.topWhite.copy(alpha = alpha), Offset(x, top), Size(width, half + 1f))
-            drawRect(pattern.botRed.copy(alpha = alpha), Offset(x, top + half), Size(width, half + 1f))
-            if (u <= 0.50f) {
-                val frac = 1f - (u / 0.50f)
-                val triTop = top + half * (1f - frac)
-                val triH = height * frac
-                drawRect(pattern.triangleBlue.copy(alpha = alpha), Offset(x, triTop), Size(width, triH))
-            }
-        }
-        is FlagPattern.BrazilDiamond -> {
-            drawRect(pattern.fieldGreen.copy(alpha = alpha), Offset(x, top), Size(width, height))
-            val dU = abs(u - 0.50f) / 0.36f
-            if (dU < 1f) {
-                val span = (1f - dU) * height * 0.72f
-                drawRect(pattern.diamondYellow.copy(alpha = alpha), Offset(x, top + (height - span) / 2f), Size(width, span))
-            }
-            val dx = (u - 0.50f) * 1.6f
-            val r = 0.22f
-            if (abs(dx) < r) {
-                val half = kotlin.math.sqrt((r * r - dx * dx).coerceAtLeast(0f))
-                drawRect(pattern.globeBlue.copy(alpha = alpha), Offset(x, top + height * (0.5f - half)), Size(width, height * half * 2f))
-                drawRect(Color.White.copy(alpha = alpha * 0.85f), Offset(x, top + height * (0.48f + dx * 0.14f)), Size(width, height * 0.045f))
-            }
-        }
-        is FlagPattern.GreeceStripes -> {
-            val stripeH = height / 9f
-            for (s in 0 until 9) {
-                val col = if (s % 2 == 0) pattern.blue else pattern.white
-                drawRect(col.copy(alpha = alpha), Offset(x, top + s * stripeH), Size(width, stripeH + 1f))
-            }
-            if (u <= 0.38f) {
-                val ch = stripeH * 5f
-                drawRect(pattern.blue.copy(alpha = alpha), Offset(x, top), Size(width, ch))
-                if (u in 0.15f..0.23f) {
-                    drawRect(pattern.white.copy(alpha = alpha), Offset(x, top), Size(width, ch))
-                } else {
-                    drawRect(pattern.white.copy(alpha = alpha), Offset(x, top + ch * 0.40f), Size(width, ch * 0.20f))
-                }
-            }
-        }
-        is FlagPattern.SouthKorea -> {
-            drawRect(pattern.white.copy(alpha = alpha), Offset(x, top), Size(width, height))
-            val dx = (u - 0.50f) * 1.6f
-            val r = 0.24f
-            if (abs(dx) < r) {
-                val half = kotlin.math.sqrt((r * r - dx * dx).coerceAtLeast(0f))
-                drawRect(pattern.red.copy(alpha = alpha), Offset(x, top + height * (0.5f - half)), Size(width, height * half))
-                drawRect(pattern.blue.copy(alpha = alpha), Offset(x, top + height * 0.5f), Size(width, height * half))
-            }
+
+    private fun fillRect(c: AndroidCanvas, l: Float, t: Float, r: Float, b: Float, colorInt: Int) {
+        c.drawRect(l, t, r, b, paint(colorInt))
+    }
+
+    private fun drawHStripes(c: AndroidCanvas, w: Float, h: Float, stripes: List<Pair<Int, Float>>) {
+        var y = 0f
+        for ((col, frac) in stripes) {
+            val sh = h * frac
+            fillRect(c, 0f, y, w, (y + sh + 1f).coerceAtMost(h), col)
+            y += sh
         }
     }
-}
 
-private object FlagPaletteRegistry {
-    private val RED = Color(0xFFD92626)
-    private val CRIMSON = Color(0xFFDC143C)
-    private val DARK_RED = Color(0xFFAE1C28)
-    private val WHITE = Color(0xFFF8FAFC)
-    private val BLACK = Color(0xFF14181F)
-    private val GOLD = Color(0xFFFFCE00)
-    private val YELLOW = Color(0xFFFFD500)
-    private val BLUE = Color(0xFF0057B7)
-    private val ROYAL_BLUE = Color(0xFF0033A0)
-    private val NAVY = Color(0xFF0A2463)
-    private val SKY_BLUE = Color(0xFF74ACDF)
-    private val GREEN = Color(0xFF009246)
-    private val DARK_GREEN = Color(0xFF006847)
-    private val SAFFRON = Color(0xFFFF9933)
+    private fun drawVStripes(c: AndroidCanvas, w: Float, h: Float, stripes: List<Pair<Int, Float>>) {
+        var x = 0f
+        for ((col, frac) in stripes) {
+            val sw = w * frac
+            fillRect(c, x, 0f, (x + sw + 1f).coerceAtMost(w), h, col)
+            x += sw
+        }
+    }
 
-    fun resolve(code: String): FlagPattern = when (code) {
-        "DE" -> FlagPattern.HorizontalStripes(listOf(BLACK to 1f / 3f, RED to 1f / 3f, GOLD to 1f / 3f))
-        "NL" -> FlagPattern.HorizontalStripes(listOf(DARK_RED to 1f / 3f, WHITE to 1f / 3f, Color(0xFF21468B) to 1f / 3f))
-        "LU" -> FlagPattern.HorizontalStripes(listOf(RED to 1f / 3f, WHITE to 1f / 3f, Color(0xFF00A1DE) to 1f / 3f))
-        "FR" -> FlagPattern.VerticalStripes(listOf(Color(0xFF002395) to 1f / 3f, WHITE to 1f / 3f, Color(0xFFED2939) to 1f / 3f))
-        "IT" -> FlagPattern.VerticalStripes(listOf(GREEN to 1f / 3f, WHITE to 1f / 3f, Color(0xFFCE2B37) to 1f / 3f))
-        "IE" -> FlagPattern.VerticalStripes(listOf(Color(0xFF169B62) to 1f / 3f, WHITE to 1f / 3f, Color(0xFFFF883E) to 1f / 3f))
-        "BE" -> FlagPattern.VerticalStripes(listOf(BLACK to 1f / 3f, GOLD to 1f / 3f, RED to 1f / 3f))
-        "RO", "MD" -> FlagPattern.VerticalStripes(listOf(Color(0xFF002B7F) to 1f / 3f, YELLOW to 1f / 3f, Color(0xFFCE1126) to 1f / 3f))
-        "MX" -> FlagPattern.VerticalStripes(listOf(DARK_GREEN to 1f / 3f, WHITE to 1f / 3f, Color(0xFFCE1126) to 1f / 3f))
-        "PT" -> FlagPattern.VerticalStripes(listOf(Color(0xFF006600) to 0.40f, RED to 0.60f))
-        "US" -> FlagPattern.CantonStripes(Color(0xFFB22234), WHITE, 13, Color(0xFF3C3B6E))
-        "GB" -> FlagPattern.UnionJack(isBlueEnsign = false)
-        "AU", "NZ" -> FlagPattern.UnionJack(isBlueEnsign = true)
-        "CA" -> FlagPattern.CanadaLeaf(Color(0xFFFF0000), WHITE)
-        "CH" -> FlagPattern.CenterCross(Color(0xFFFF0000), WHITE)
-        "SE" -> FlagPattern.NordicCross(Color(0xFF006AA7), Color(0xFFFECC00))
-        "FI" -> FlagPattern.NordicCross(WHITE, Color(0xFF003580))
-        "DK" -> FlagPattern.NordicCross(Color(0xFFC8102E), WHITE)
-        "NO" -> FlagPattern.NordicCross(Color(0xFFBA0C2F), Color(0xFF00205B), WHITE)
-        "IS" -> FlagPattern.NordicCross(Color(0xFF02529C), Color(0xFFDC1E35), WHITE)
-        "JP" -> FlagPattern.CenterDisc(WHITE, Color(0xFFBC002D), 0.28f)
-        "BD" -> FlagPattern.CenterDisc(Color(0xFF006A4E), Color(0xFFF42A41), 0.27f, 0.45f)
-        "TR" -> FlagPattern.TurkeyCrescent(Color(0xFFE30A17))
-        "AE" -> FlagPattern.UaeBars(RED, GREEN, WHITE, BLACK)
-        "AT" -> FlagPattern.HorizontalStripes(listOf(Color(0xFFED2939) to 1f / 3f, WHITE to 1f / 3f, Color(0xFFED2939) to 1f / 3f))
-        "PL" -> FlagPattern.HorizontalStripes(listOf(WHITE to 0.5f, CRIMSON to 0.5f))
-        "ID", "SG" -> FlagPattern.HorizontalStripes(listOf(Color(0xFFEF3340) to 0.5f, WHITE to 0.5f))
-        "UA" -> FlagPattern.HorizontalStripes(listOf(BLUE to 0.5f, YELLOW to 0.5f))
-        "ES" -> FlagPattern.HorizontalStripes(listOf(Color(0xFFAA151B) to 0.25f, Color(0xFFF1BF00) to 0.50f, Color(0xFFAA151B) to 0.25f))
-        "CZ" -> FlagPattern.CzechTriangle(WHITE, Color(0xFFD7141A), Color(0xFF11457E))
-        "BG" -> FlagPattern.HorizontalStripes(listOf(WHITE to 1f / 3f, Color(0xFF00966E) to 1f / 3f, Color(0xFFD62612) to 1f / 3f))
-        "HU" -> FlagPattern.HorizontalStripes(listOf(Color(0xFFCD2A3E) to 1f / 3f, WHITE to 1f / 3f, Color(0xFF436F4D) to 1f / 3f))
-        "EE" -> FlagPattern.HorizontalStripes(listOf(Color(0xFF0072CE) to 1f / 3f, BLACK to 1f / 3f, WHITE to 1f / 3f))
-        "LV" -> FlagPattern.HorizontalStripes(listOf(Color(0xFF9E3039) to 0.4f, WHITE to 0.2f, Color(0xFF9E3039) to 0.4f))
-        "LT" -> FlagPattern.HorizontalStripes(listOf(Color(0xFFFDB913) to 1f / 3f, Color(0xFF006A44) to 1f / 3f, Color(0xFFC1272D) to 1f / 3f))
-        "IN" -> FlagPattern.HorizontalStripes(listOf(SAFFRON to 1f / 3f, WHITE to 1f / 3f, Color(0xFF138808) to 1f / 3f))
-        "IR" -> FlagPattern.HorizontalStripes(listOf(Color(0xFF239F40) to 1f / 3f, WHITE to 1f / 3f, Color(0xFFDA0000) to 1f / 3f))
-        "RU", "SK", "SI" -> FlagPattern.HorizontalStripes(listOf(WHITE to 1f / 3f, ROYAL_BLUE to 1f / 3f, RED to 1f / 3f))
-        "RS" -> FlagPattern.HorizontalStripes(listOf(Color(0xFFC6363C) to 1f / 3f, Color(0xFF0C4076) to 1f / 3f, WHITE to 1f / 3f))
-        "HR" -> FlagPattern.HorizontalStripes(listOf(RED to 1f / 3f, WHITE to 1f / 3f, Color(0xFF171796) to 1f / 3f))
-        "KR" -> FlagPattern.SouthKorea(WHITE, Color(0xFFCD2E3A), Color(0xFF0047A0))
-        "BR" -> FlagPattern.BrazilDiamond(Color(0xFF009C3B), Color(0xFFFFDF00), Color(0xFF002776))
-        "GR" -> FlagPattern.GreeceStripes(Color(0xFF0D5EAF), WHITE)
-        "AR" -> FlagPattern.HorizontalStripes(listOf(SKY_BLUE to 1f / 3f, WHITE to 1f / 3f, SKY_BLUE to 1f / 3f))
-        "CO" -> FlagPattern.HorizontalStripes(listOf(YELLOW to 0.5f, ROYAL_BLUE to 0.25f, RED to 0.25f))
-        "TH" -> FlagPattern.HorizontalStripes(
-            listOf(RED to 1f / 6f, WHITE to 1f / 6f, NAVY to 2f / 6f, WHITE to 1f / 6f, RED to 1f / 6f),
-        )
-        "MY" -> FlagPattern.CantonStripes(Color(0xFFCC0001), WHITE, 14, Color(0xFF010066))
-        "AM" -> FlagPattern.HorizontalStripes(listOf(RED to 1f / 3f, ROYAL_BLUE to 1f / 3f, SAFFRON to 1f / 3f))
-        "AZ" -> FlagPattern.HorizontalStripes(listOf(Color(0xFF00B5E2) to 1f / 3f, Color(0xFFEF3340) to 1f / 3f, Color(0xFF509E2F) to 1f / 3f))
-        "GE" -> FlagPattern.CenterCross(WHITE, Color(0xFFFF0000))
-        "HK", "TW", "VN" -> FlagPattern.CenterDisc(Color(0xFFDE2910), YELLOW, 0.20f)
-        "IL" -> FlagPattern.HorizontalStripes(listOf(WHITE to 0.16f, BLUE to 0.14f, WHITE to 0.40f, BLUE to 0.14f, WHITE to 0.16f))
-        "EG" -> FlagPattern.HorizontalStripes(listOf(Color(0xFFCE1126) to 1f / 3f, WHITE to 1f / 3f, BLACK to 1f / 3f))
-        "SA", "PK" -> FlagPattern.VerticalStripes(listOf(WHITE to 0.22f, Color(0xFF006C35) to 0.78f))
-        "QA" -> FlagPattern.VerticalStripes(listOf(WHITE to 0.30f, Color(0xFF8A1538) to 0.70f))
-        "ZA" -> FlagPattern.HorizontalStripes(listOf(RED to 0.34f, Color(0xFF007749) to 0.32f, ROYAL_BLUE to 0.34f))
-        "CL" -> FlagPattern.CantonStripes(WHITE, RED, 2, ROYAL_BLUE, 0.36f, 0.50f)
-        "KZ" -> FlagPattern.CenterDisc(Color(0xFF00AFCA), Color(0xFFFEC50C), 0.22f)
-        else -> {
-            // Deterministic dignified tricolor palette for any other ISO code
-            val h1 = ((code[0].code * 31 + code[1].code * 17) % 360).toFloat()
-            val c1 = Color.hsv(h1, 0.65f, 0.72f)
-            val c2 = Color.hsv((h1 + 140f) % 360f, 0.55f, 0.68f)
-            FlagPattern.HorizontalStripes(listOf(c1 to 1f / 3f, WHITE to 1f / 3f, c2 to 1f / 3f))
+    private fun drawNordicCross(c: AndroidCanvas, w: Float, h: Float, field: Int, cross: Int, fimb: Int? = null) {
+        fillRect(c, 0f, 0f, w, h, field)
+        if (fimb != null) {
+            fillRect(c, w * 0.25f, 0f, w * 0.43f, h, fimb)
+            fillRect(c, 0f, h * 0.36f, w, h * 0.64f, fimb)
+        }
+        fillRect(c, w * 0.285f, 0f, w * 0.395f, h, cross)
+        fillRect(c, 0f, h * 0.41f, w, h * 0.59f, cross)
+    }
+
+    private fun drawStar(
+        c: AndroidCanvas,
+        cx: Float,
+        cy: Float,
+        outerR: Float,
+        innerR: Float,
+        points: Int,
+        colorInt: Int,
+        rotationDeg: Float = -90f,
+    ) {
+        val path = Path()
+        val step = PI / points
+        val startRad = Math.toRadians(rotationDeg.toDouble())
+        for (i in 0 until points * 2) {
+            val r = if (i % 2 == 0) outerR else innerR
+            val a = startRad + i * step
+            val px = cx + (r * cos(a)).toFloat()
+            val py = cy + (r * sin(a)).toFloat()
+            if (i == 0) path.moveTo(px, py) else path.lineTo(px, py)
+        }
+        path.close()
+        c.drawPath(path, paint(colorInt))
+    }
+
+    private fun drawUnionJack(c: AndroidCanvas, x0: Float, y0: Float, w: Float, h: Float) {
+        c.save()
+        c.clipRect(x0, y0, x0 + w, y0 + h)
+        c.translate(x0, y0)
+        val navy = 0xFF012169.toInt()
+        val white = 0xFFFFFFFF.toInt()
+        val red = 0xFFC8102E.toInt()
+
+        fillRect(c, 0f, 0f, w, h, navy)
+        val whiteDiag = paint(white, Paint.Style.STROKE, h * 0.20f)
+        val redDiag = paint(red, Paint.Style.STROKE, h * 0.08f)
+        c.drawLine(0f, 0f, w, h, whiteDiag)
+        c.drawLine(w, 0f, 0f, h, whiteDiag)
+        c.drawLine(0f, 0f, w, h, redDiag)
+        c.drawLine(w, 0f, 0f, h, redDiag)
+
+        // Central St George white fimbriation + red cross
+        fillRect(c, w * 0.40f, 0f, w * 0.60f, h, white)
+        fillRect(c, 0f, h * 0.34f, w, h * 0.66f, white)
+        fillRect(c, w * 0.44f, 0f, w * 0.56f, h, red)
+        fillRect(c, 0f, h * 0.40f, w, h * 0.60f, red)
+        c.restore()
+    }
+
+    private fun drawCountryFlag(c: AndroidCanvas, code: String, w: Float, h: Float) {
+        val white = 0xFFF8FAFC.toInt()
+        val black = 0xFF12161E.toInt()
+        val red = 0xFFD92323.toInt()
+        val darkRed = 0xFFAE1C28.toInt()
+        val crimson = 0xFFDC143C.toInt()
+        val gold = 0xFFFFCE00.toInt()
+        val yellow = 0xFFFFD500.toInt()
+        val blue = 0xFF0057B7.toInt()
+        val royalBlue = 0xFF0033A0.toInt()
+        val navy = 0xFF012169.toInt()
+        val skyBlue = 0xFF74ACDF.toInt()
+        val green = 0xFF009246.toInt()
+        val darkGreen = 0xFF006847.toInt()
+        val saffron = 0xFFFF9933.toInt()
+
+        when (code) {
+            "US" -> {
+                val usRed = 0xFFB22234.toInt()
+                val usBlue = 0xFF3C3B6E.toInt()
+                val sh = h / 13f
+                for (i in 0 until 13) {
+                    fillRect(c, 0f, i * sh, w, (i + 1) * sh + 1f, if (i % 2 == 0) usRed else white)
+                }
+                val cw = w * 0.40f
+                val ch = sh * 7f
+                fillRect(c, 0f, 0f, cw, ch, usBlue)
+                // 50 stars (9 alternating rows: 6 and 5 stars)
+                val starR = sh * 0.34f
+                for (row in 0 until 9) {
+                    val cols = if (row % 2 == 0) 6 else 5
+                    val y = ch * (row + 1) / 10f
+                    for (col in 0 until cols) {
+                        val x = if (cols == 6) {
+                            cw * (col * 2 + 1) / 12f
+                        } else {
+                            cw * (col * 2 + 2) / 12f
+                        }
+                        drawStar(c, x, y, starR, starR * 0.4f, 5, white)
+                    }
+                }
+            }
+            "GB" -> drawUnionJack(c, 0f, 0f, w, h)
+            "AU", "NZ" -> {
+                fillRect(c, 0f, 0f, w, h, navy)
+                drawUnionJack(c, 0f, 0f, w * 0.50f, h * 0.50f)
+                val starCol = if (code == "NZ") 0xFFCC142B.toInt() else white
+                val borderCol = white
+                if (code == "AU") {
+                    drawStar(c, w * 0.25f, h * 0.75f, h * 0.13f, h * 0.055f, 7, white)
+                }
+                val southernCross = listOf(
+                    Triple(0.75f, 0.20f, 0.06f),
+                    Triple(0.64f, 0.44f, 0.055f),
+                    Triple(0.86f, 0.40f, 0.055f),
+                    Triple(0.75f, 0.80f, 0.065f),
+                )
+                for ((rx, ry, rr) in southernCross) {
+                    val pts = if (code == "AU") 7 else 5
+                    if (code == "NZ") {
+                        drawStar(c, w * rx, h * ry, h * rr * 1.25f, h * rr * 0.52f, pts, borderCol)
+                    }
+                    drawStar(c, w * rx, h * ry, h * rr, h * rr * 0.42f, pts, starCol)
+                }
+            }
+            "BR" -> {
+                fillRect(c, 0f, 0f, w, h, 0xFF009C3B.toInt())
+                val diamond = Path().apply {
+                    moveTo(w * 0.50f, h * 0.10f)
+                    lineTo(w * 0.88f, h * 0.50f)
+                    lineTo(w * 0.50f, h * 0.90f)
+                    lineTo(w * 0.12f, h * 0.50f)
+                    close()
+                }
+                c.drawPath(diamond, paint(0xFFFFDF00.toInt()))
+                val globeR = h * 0.265f
+                val cx = w * 0.50f
+                val cy = h * 0.50f
+                c.drawCircle(cx, cy, globeR, paint(0xFF002776.toInt()))
+                // Curved white equatorial banner clipped inside globe
+                c.save()
+                val clipPath = Path().apply { addCircle(cx, cy, globeR, Path.Direction.CW) }
+                c.clipPath(clipPath)
+                val bandPaint = paint(white, Paint.Style.STROKE, globeR * 0.20f)
+                val arcRect = RectF(cx - globeR * 1.45f, cy - globeR * 0.12f, cx + globeR * 1.15f, cy + globeR * 2.20f)
+                c.drawArc(arcRect, 200f, 120f, false, bandPaint)
+                // Southern sky stars
+                val starOffsets = listOf(
+                    -0.45f to 0.22f, -0.25f to 0.36f, 0.0f to 0.28f,
+                    0.22f to 0.42f, 0.42f to 0.24f, 0.12f to -0.35f,
+                    -0.14f to 0.52f, 0.08f to 0.62f,
+                )
+                for ((ox, oy) in starOffsets) {
+                    drawStar(c, cx + globeR * ox, cy + globeR * oy, globeR * 0.075f, globeR * 0.032f, 5, white)
+                }
+                c.restore()
+            }
+            "CA" -> {
+                val caRed = 0xFFD80621.toInt()
+                drawVStripes(c, w, h, listOf(caRed to 0.25f, white to 0.50f, caRed to 0.25f))
+                // Crisp 11-point Canadian Maple Leaf vector silhouette
+                val cx = w * 0.50f
+                val cy = h * 0.52f
+                val s = h * 0.34f
+                val leaf = Path().apply {
+                    moveTo(cx, cy - s * 0.95f)
+                    lineTo(cx + s * 0.16f, cy - s * 0.62f)
+                    lineTo(cx + s * 0.36f, cy - s * 0.72f)
+                    lineTo(cx + s * 0.28f, cy - s * 0.25f)
+                    lineTo(cx + s * 0.62f, cy - s * 0.48f)
+                    lineTo(cx + s * 0.56f, cy - s * 0.26f)
+                    lineTo(cx + s * 0.88f, cy - s * 0.20f)
+                    lineTo(cx + s * 0.66f, cy + s * 0.04f)
+                    lineTo(cx + s * 0.76f, cy + s * 0.18f)
+                    lineTo(cx + s * 0.42f, cy + s * 0.28f)
+                    lineTo(cx + s * 0.46f, cy + s * 0.42f)
+                    lineTo(cx + s * 0.06f, cy + s * 0.36f)
+                    lineTo(cx + s * 0.05f, cy + s * 0.88f)
+                    lineTo(cx - s * 0.05f, cy + s * 0.88f)
+                    lineTo(cx - s * 0.06f, cy + s * 0.36f)
+                    lineTo(cx - s * 0.46f, cy + s * 0.42f)
+                    lineTo(cx - s * 0.42f, cy + s * 0.28f)
+                    lineTo(cx - s * 0.76f, cy + s * 0.18f)
+                    lineTo(cx - s * 0.66f, cy + s * 0.04f)
+                    lineTo(cx - s * 0.88f, cy - s * 0.20f)
+                    lineTo(cx - s * 0.56f, cy - s * 0.26f)
+                    lineTo(cx - s * 0.62f, cy - s * 0.48f)
+                    lineTo(cx - s * 0.28f, cy - s * 0.25f)
+                    lineTo(cx - s * 0.36f, cy - s * 0.72f)
+                    lineTo(cx - s * 0.16f, cy - s * 0.62f)
+                    close()
+                }
+                c.drawPath(leaf, paint(caRed))
+            }
+            "KR" -> {
+                fillRect(c, 0f, 0f, w, h, white)
+                val cx = w * 0.50f
+                val cy = h * 0.50f
+                val r = h * 0.24f
+                val krRed = 0xFFCD2E3A.toInt()
+                val krBlue = 0xFF0047A0.toInt()
+                val oval = RectF(cx - r, cy - r, cx + r, cy + r)
+                c.drawArc(oval, 180f, 180f, true, paint(krRed))
+                c.drawArc(oval, 0f, 180f, true, paint(krBlue))
+                c.drawCircle(cx - r / 2f, cy, r / 2f, paint(krRed))
+                c.drawCircle(cx + r / 2f, cy, r / 2f, paint(krBlue))
+
+                // 4 Corner Trigrams (Geon, Gon, Gam, Ri)
+                val barW = r * 0.92f
+                val barH = r * 0.13f
+                val barGap = r * 0.20f
+                fun drawTrigram(angleDeg: Float, broken: BooleanArray) {
+                    c.save()
+                    c.translate(cx, cy)
+                    c.rotate(angleDeg)
+                    val dist = r * 1.48f
+                    for (idx in 0 until 3) {
+                        val y = -(dist + idx * barGap)
+                        if (!broken[idx]) {
+                            fillRect(c, -barW / 2f, y - barH / 2f, barW / 2f, y + barH / 2f, black)
+                        } else {
+                            val gap = barW * 0.08f
+                            fillRect(c, -barW / 2f, y - barH / 2f, -gap / 2f, y + barH / 2f, black)
+                            fillRect(c, gap / 2f, y - barH / 2f, barW / 2f, y + barH / 2f, black)
+                        }
+                    }
+                    c.restore()
+                }
+                drawTrigram(-56f, booleanArrayOf(false, false, false))
+                drawTrigram(56f, booleanArrayOf(true, false, true))
+                drawTrigram(124f, booleanArrayOf(true, true, true))
+                drawTrigram(-124f, booleanArrayOf(false, true, false))
+            }
+            "TR" -> {
+                val trRed = 0xFFE30A17.toInt()
+                fillRect(c, 0f, 0f, w, h, trRed)
+                c.drawCircle(w * 0.36f, h * 0.50f, h * 0.25f, paint(white))
+                c.drawCircle(w * 0.405f, h * 0.50f, h * 0.20f, paint(trRed))
+                drawStar(c, w * 0.57f, h * 0.50f, h * 0.12f, h * 0.048f, 5, white, rotationDeg = -18f)
+            }
+            "IR" -> {
+                val irGreen = 0xFF239F40.toInt()
+                val irRed = 0xFFDA0000.toInt()
+                drawHStripes(c, w, h, listOf(irGreen to 1f / 3f, white to 1f / 3f, irRed to 1f / 3f))
+                // Subtle Kufic trim lines along green/white and white/red borders
+                val trimPaint = paint(white, Paint.Style.STROKE, h * 0.012f)
+                c.drawLine(0f, h * 0.315f, w, h * 0.315f, trimPaint)
+                c.drawLine(0f, h * 0.685f, w, h * 0.685f, trimPaint)
+                // Stylized central red emblem
+                val cx = w * 0.50f
+                val cy = h * 0.50f
+                val r = h * 0.115f
+                val stroke = paint(irRed, Paint.Style.STROKE, r * 0.17f)
+                c.drawArc(RectF(cx - r, cy - r * 0.9f, cx + r, cy + r * 0.9f), -65f, 130f, false, stroke)
+                c.drawArc(RectF(cx - r, cy - r * 0.9f, cx + r, cy + r * 0.9f), 115f, 130f, false, stroke)
+                c.drawArc(RectF(cx - r * 0.58f, cy - r * 0.85f, cx + r * 0.58f, cy + r * 0.85f), -55f, 110f, false, stroke)
+                c.drawArc(RectF(cx - r * 0.58f, cy - r * 0.85f, cx + r * 0.58f, cy + r * 0.85f), 125f, 110f, false, stroke)
+                c.drawLine(cx, cy - r * 0.95f, cx, cy + r * 0.95f, stroke)
+            }
+            "IN" -> {
+                drawHStripes(c, w, h, listOf(saffron to 1f / 3f, white to 1f / 3f, 0xFF138808.toInt() to 1f / 3f))
+                val cx = w * 0.50f
+                val cy = h * 0.50f
+                val r = h * 0.135f
+                val chakraBlue = 0xFF000080.toInt()
+                c.drawCircle(cx, cy, r, paint(chakraBlue, Paint.Style.STROKE, h * 0.014f))
+                c.drawCircle(cx, cy, r * 0.16f, paint(chakraBlue))
+                val spokePaint = paint(chakraBlue, Paint.Style.STROKE, h * 0.006f)
+                for (i in 0 until 24) {
+                    val a = i * (2.0 * PI / 24.0)
+                    c.drawLine(cx, cy, cx + (r * cos(a)).toFloat(), cy + (r * sin(a)).toFloat(), spokePaint)
+                }
+            }
+            "DE" -> drawHStripes(c, w, h, listOf(black to 1f / 3f, red to 1f / 3f, gold to 1f / 3f))
+            "NL" -> drawHStripes(c, w, h, listOf(darkRed to 1f / 3f, white to 1f / 3f, 0xFF21468B.toInt() to 1f / 3f))
+            "LU" -> drawHStripes(c, w, h, listOf(red to 1f / 3f, white to 1f / 3f, 0xFF00A1DE.toInt() to 1f / 3f))
+            "FR" -> drawVStripes(c, w, h, listOf(0xFF002395.toInt() to 1f / 3f, white to 1f / 3f, 0xFFED2939.toInt() to 1f / 3f))
+            "IT" -> drawVStripes(c, w, h, listOf(green to 1f / 3f, white to 1f / 3f, 0xFFCE2B37.toInt() to 1f / 3f))
+            "IE" -> drawVStripes(c, w, h, listOf(0xFF169B62.toInt() to 1f / 3f, white to 1f / 3f, 0xFFFF883E.toInt() to 1f / 3f))
+            "BE" -> drawVStripes(c, w, h, listOf(black to 1f / 3f, gold to 1f / 3f, red to 1f / 3f))
+            "RO", "MD" -> drawVStripes(c, w, h, listOf(0xFF002B7F.toInt() to 1f / 3f, yellow to 1f / 3f, 0xFFCE1126.toInt() to 1f / 3f))
+            "MX" -> {
+                drawVStripes(c, w, h, listOf(darkGreen to 1f / 3f, white to 1f / 3f, 0xFFCE1126.toInt() to 1f / 3f))
+                c.drawCircle(w * 0.50f, h * 0.50f, h * 0.11f, paint(0xFF8B5A2B.toInt()))
+                c.drawCircle(w * 0.50f, h * 0.50f, h * 0.06f, paint(darkGreen))
+            }
+            "PT" -> {
+                drawVStripes(c, w, h, listOf(0xFF006600.toInt() to 0.40f, red to 0.60f))
+                c.drawCircle(w * 0.40f, h * 0.50f, h * 0.17f, paint(yellow))
+                c.drawCircle(w * 0.40f, h * 0.50f, h * 0.11f, paint(red))
+                c.drawCircle(w * 0.40f, h * 0.50f, h * 0.065f, paint(white))
+            }
+            "CH" -> {
+                fillRect(c, 0f, 0f, w, h, 0xFFFF0000.toInt())
+                fillRect(c, w * 0.43f, h * 0.18f, w * 0.57f, h * 0.82f, white)
+                fillRect(c, w * 0.29f, h * 0.39f, w * 0.71f, h * 0.61f, white)
+            }
+            "SE" -> drawNordicCross(c, w, h, 0xFF006AA7.toInt(), 0xFFFECC00.toInt())
+            "FI" -> drawNordicCross(c, w, h, white, 0xFF003580.toInt())
+            "DK" -> drawNordicCross(c, w, h, 0xFFC8102E.toInt(), white)
+            "NO" -> drawNordicCross(c, w, h, 0xFFBA0C2F.toInt(), 0xFF00205B.toInt(), white)
+            "IS" -> drawNordicCross(c, w, h, 0xFF02529C.toInt(), 0xFFDC1E35.toInt(), white)
+            "JP" -> {
+                fillRect(c, 0f, 0f, w, h, white)
+                c.drawCircle(w * 0.50f, h * 0.50f, h * 0.29f, paint(0xFFBC002D.toInt()))
+            }
+            "BD" -> {
+                fillRect(c, 0f, 0f, w, h, 0xFF006A4E.toInt())
+                c.drawCircle(w * 0.45f, h * 0.50f, h * 0.28f, paint(0xFFF42A41.toInt()))
+            }
+            "SG" -> {
+                val sgRed = 0xFFEF3340.toInt()
+                drawHStripes(c, w, h, listOf(sgRed to 0.5f, white to 0.5f))
+                c.drawCircle(w * 0.22f, h * 0.25f, h * 0.16f, paint(white))
+                c.drawCircle(w * 0.255f, h * 0.25f, h * 0.14f, paint(sgRed))
+                val cx = w * 0.31f
+                val cy = h * 0.25f
+                val ringR = h * 0.085f
+                for (i in 0 until 5) {
+                    val a = Math.toRadians(-90.0 + i * 72.0)
+                    drawStar(c, cx + (ringR * cos(a)).toFloat(), cy + (ringR * sin(a)).toFloat(), h * 0.032f, h * 0.013f, 5, white)
+                }
+            }
+            "ID" -> drawHStripes(c, w, h, listOf(0xFFCE1126.toInt() to 0.5f, white to 0.5f))
+            "PL" -> drawHStripes(c, w, h, listOf(white to 0.5f, crimson to 0.5f))
+            "UA" -> drawHStripes(c, w, h, listOf(blue to 0.5f, yellow to 0.5f))
+            "AT" -> drawHStripes(c, w, h, listOf(0xFFED2939.toInt() to 1f / 3f, white to 1f / 3f, 0xFFED2939.toInt() to 1f / 3f))
+            "ES" -> {
+                drawHStripes(c, w, h, listOf(0xFFAA151B.toInt() to 0.25f, 0xFFF1BF00.toInt() to 0.50f, 0xFFAA151B.toInt() to 0.25f))
+                fillRect(c, w * 0.22f, h * 0.36f, w * 0.34f, h * 0.64f, 0xFFAA151B.toInt())
+                c.drawCircle(w * 0.28f, h * 0.50f, h * 0.06f, paint(0xFFF1BF00.toInt()))
+            }
+            "CZ" -> {
+                drawHStripes(c, w, h, listOf(white to 0.5f, 0xFFD7141A.toInt() to 0.5f))
+                val tri = Path().apply {
+                    moveTo(0f, 0f)
+                    lineTo(w * 0.50f, h * 0.50f)
+                    lineTo(0f, h)
+                    close()
+                }
+                c.drawPath(tri, paint(0xFF11457E.toInt()))
+            }
+            "AE" -> {
+                fillRect(c, 0f, 0f, w * 0.26f, h, 0xFFFF0000.toInt())
+                fillRect(c, w * 0.26f, 0f, w, h / 3f, green)
+                fillRect(c, w * 0.26f, h / 3f, w, 2f * h / 3f, white)
+                fillRect(c, w * 0.26f, 2f * h / 3f, w, h, black)
+            }
+            "GR" -> {
+                val grBlue = 0xFF0D5EAF.toInt()
+                val sh = h / 9f
+                for (i in 0 until 9) {
+                    fillRect(c, 0f, i * sh, w, (i + 1) * sh + 1f, if (i % 2 == 0) grBlue else white)
+                }
+                val cs = sh * 5f
+                fillRect(c, 0f, 0f, cs, cs, grBlue)
+                fillRect(c, cs * 0.40f, 0f, cs * 0.60f, cs, white)
+                fillRect(c, 0f, cs * 0.40f, cs, cs * 0.60f, white)
+            }
+            "IL" -> {
+                val ilBlue = 0xFF0038B8.toInt()
+                drawHStripes(c, w, h, listOf(white to 0.12f, ilBlue to 0.14f, white to 0.48f, ilBlue to 0.14f, white to 0.12f))
+                val cx = w * 0.50f
+                val cy = h * 0.50f
+                val r = h * 0.155f
+                val stroke = paint(ilBlue, Paint.Style.STROKE, h * 0.022f)
+                val t1 = Path().apply {
+                    for (i in 0 until 3) {
+                        val a = Math.toRadians(-90.0 + i * 120.0)
+                        val px = cx + (r * cos(a)).toFloat()
+                        val py = cy + (r * sin(a)).toFloat()
+                        if (i == 0) moveTo(px, py) else lineTo(px, py)
+                    }
+                    close()
+                }
+                val t2 = Path().apply {
+                    for (i in 0 until 3) {
+                        val a = Math.toRadians(90.0 + i * 120.0)
+                        val px = cx + (r * cos(a)).toFloat()
+                        val py = cy + (r * sin(a)).toFloat()
+                        if (i == 0) moveTo(px, py) else lineTo(px, py)
+                    }
+                    close()
+                }
+                c.drawPath(t1, stroke)
+                c.drawPath(t2, stroke)
+            }
+            "VN" -> {
+                fillRect(c, 0f, 0f, w, h, 0xFFDA251D.toInt())
+                drawStar(c, w * 0.50f, h * 0.50f, h * 0.28f, h * 0.11f, 5, yellow)
+            }
+            "CN" -> {
+                fillRect(c, 0f, 0f, w, h, 0xFFDE2910.toInt())
+                drawStar(c, w * 0.17f, h * 0.25f, h * 0.14f, h * 0.055f, 5, yellow)
+                val small = listOf(0.32f to 0.11f, 0.37f to 0.20f, 0.37f to 0.32f, 0.32f to 0.42f)
+                for ((sx, sy) in small) {
+                    drawStar(c, w * sx, h * sy, h * 0.045f, h * 0.018f, 5, yellow)
+                }
+            }
+            "HK" -> {
+                fillRect(c, 0f, 0f, w, h, 0xFFDE2910.toInt())
+                val cx = w * 0.50f
+                val cy = h * 0.50f
+                for (i in 0 until 5) {
+                    val a = Math.toRadians(-90.0 + i * 72.0)
+                    c.drawCircle(cx + (h * 0.13f * cos(a)).toFloat(), cy + (h * 0.13f * sin(a)).toFloat(), h * 0.085f, paint(white))
+                }
+            }
+            "TW" -> {
+                fillRect(c, 0f, 0f, w, h, 0xFFFE0000.toInt())
+                fillRect(c, 0f, 0f, w * 0.50f, h * 0.50f, 0xFF000095.toInt())
+                drawStar(c, w * 0.25f, h * 0.25f, h * 0.15f, h * 0.08f, 12, white)
+                c.drawCircle(w * 0.25f, h * 0.25f, h * 0.072f, paint(0xFF000095.toInt()))
+                c.drawCircle(w * 0.25f, h * 0.25f, h * 0.062f, paint(white))
+            }
+            "CL" -> {
+                drawHStripes(c, w, h, listOf(white to 0.5f, 0xFFD52B1E.toInt() to 0.5f))
+                fillRect(c, 0f, 0f, w * 0.34f, h * 0.50f, 0xFF0039A6.toInt())
+                drawStar(c, w * 0.17f, h * 0.25f, h * 0.14f, h * 0.056f, 5, white)
+            }
+            "AR" -> {
+                drawHStripes(c, w, h, listOf(skyBlue to 1f / 3f, white to 1f / 3f, skyBlue to 1f / 3f))
+                drawStar(c, w * 0.50f, h * 0.50f, h * 0.115f, h * 0.07f, 16, 0xFFF6B40E.toInt())
+                c.drawCircle(w * 0.50f, h * 0.50f, h * 0.06f, paint(0xFFF6B40E.toInt()))
+            }
+            "ZA" -> {
+                fillRect(c, 0f, 0f, w, h * 0.34f, 0xFFE03C31.toInt())
+                fillRect(c, 0f, h * 0.66f, w, h, 0xFF001489.toInt())
+                fillRect(c, 0f, h * 0.34f, w, h * 0.66f, white)
+                val yPath = Path().apply {
+                    moveTo(0f, 0f)
+                    lineTo(w * 0.44f, h * 0.50f)
+                    lineTo(0f, h)
+                    lineTo(0f, h * 0.80f)
+                    lineTo(w * 0.28f, h * 0.50f)
+                    lineTo(0f, h * 0.20f)
+                    close()
+                }
+                c.drawPath(yPath, paint(0xFF007749.toInt()))
+                fillRect(c, w * 0.36f, h * 0.40f, w, h * 0.60f, 0xFF007749.toInt())
+                val blackTri = Path().apply {
+                    moveTo(0f, h * 0.16f)
+                    lineTo(w * 0.28f, h * 0.50f)
+                    lineTo(0f, h * 0.84f)
+                    close()
+                }
+                c.drawPath(blackTri, paint(black))
+            }
+            "BG" -> drawHStripes(c, w, h, listOf(white to 1f / 3f, 0xFF00966E.toInt() to 1f / 3f, 0xFFD62612.toInt() to 1f / 3f))
+            "HU" -> drawHStripes(c, w, h, listOf(0xFFCD2A3E.toInt() to 1f / 3f, white to 1f / 3f, 0xFF436F4D.toInt() to 1f / 3f))
+            "EE" -> drawHStripes(c, w, h, listOf(0xFF0072CE.toInt() to 1f / 3f, black to 1f / 3f, white to 1f / 3f))
+            "LV" -> drawHStripes(c, w, h, listOf(0xFF9E3039.toInt() to 0.4f, white to 0.2f, 0xFF9E3039.toInt() to 0.4f))
+            "LT" -> drawHStripes(c, w, h, listOf(0xFFFDB913.toInt() to 1f / 3f, 0xFF006A44.toInt() to 1f / 3f, 0xFFC1272D.toInt() to 1f / 3f))
+            "RU", "SK", "SI" -> drawHStripes(c, w, h, listOf(white to 1f / 3f, royalBlue to 1f / 3f, red to 1f / 3f))
+            "RS" -> drawHStripes(c, w, h, listOf(0xFFC6363C.toInt() to 1f / 3f, 0xFF0C4076.toInt() to 1f / 3f, white to 1f / 3f))
+            "HR" -> drawHStripes(c, w, h, listOf(red to 1f / 3f, white to 1f / 3f, 0xFF171796.toInt() to 1f / 3f))
+            "CO" -> drawHStripes(c, w, h, listOf(yellow to 0.5f, royalBlue to 0.25f, red to 0.25f))
+            "TH" -> drawHStripes(c, w, h, listOf(red to 1f / 6f, white to 1f / 6f, navy to 2f / 6f, white to 1f / 6f, red to 1f / 6f))
+            "MY" -> {
+                val sh = h / 14f
+                for (i in 0 until 14) {
+                    fillRect(c, 0f, i * sh, w, (i + 1) * sh + 1f, if (i % 2 == 0) 0xFFCC0001.toInt() else white)
+                }
+                fillRect(c, 0f, 0f, w * 0.48f, sh * 8f, 0xFF010066.toInt())
+                c.drawCircle(w * 0.19f, sh * 4f, sh * 2.5f, paint(yellow))
+                c.drawCircle(w * 0.22f, sh * 4f, sh * 2.2f, paint(0xFF010066.toInt()))
+                drawStar(c, w * 0.31f, sh * 4f, sh * 1.9f, sh * 0.85f, 14, yellow)
+            }
+            "AM" -> drawHStripes(c, w, h, listOf(red to 1f / 3f, royalBlue to 1f / 3f, saffron to 1f / 3f))
+            "AZ" -> {
+                drawHStripes(c, w, h, listOf(0xFF00B5E2.toInt() to 1f / 3f, 0xFFEF3340.toInt() to 1f / 3f, 0xFF509E2F.toInt() to 1f / 3f))
+                c.drawCircle(w * 0.48f, h * 0.50f, h * 0.12f, paint(white))
+                c.drawCircle(w * 0.505f, h * 0.50f, h * 0.098f, paint(0xFFEF3340.toInt()))
+                drawStar(c, w * 0.575f, h * 0.50f, h * 0.06f, h * 0.028f, 8, white)
+            }
+            "GE" -> {
+                fillRect(c, 0f, 0f, w, h, white)
+                fillRect(c, w * 0.43f, 0f, w * 0.57f, h, red)
+                fillRect(c, 0f, h * 0.40f, w, h * 0.60f, red)
+                val corners = listOf(0.21f to 0.20f, 0.79f to 0.20f, 0.21f to 0.80f, 0.79f to 0.80f)
+                for ((cx, cy) in corners) {
+                    fillRect(c, w * cx - h * 0.025f, h * cy - h * 0.08f, w * cx + h * 0.025f, h * cy + h * 0.08f, red)
+                    fillRect(c, w * cx - h * 0.08f, h * cy - h * 0.025f, w * cx + h * 0.08f, h * cy + h * 0.025f, red)
+                }
+            }
+            "EG" -> drawHStripes(c, w, h, listOf(0xFFCE1126.toInt() to 1f / 3f, white to 1f / 3f, black to 1f / 3f))
+            "SA" -> {
+                fillRect(c, 0f, 0f, w, h, 0xFF006C35.toInt())
+                fillRect(c, w * 0.26f, h * 0.66f, w * 0.74f, h * 0.70f, white)
+                fillRect(c, w * 0.24f, h * 0.36f, w * 0.76f, h * 0.56f, 0x44FFFFFF)
+            }
+            "PK" -> {
+                drawVStripes(c, w, h, listOf(white to 0.25f, 0xFF01411C.toInt() to 0.75f))
+                c.drawCircle(w * 0.60f, h * 0.50f, h * 0.24f, paint(white))
+                c.drawCircle(w * 0.65f, h * 0.45f, h * 0.21f, paint(0xFF01411C.toInt()))
+                drawStar(c, w * 0.69f, h * 0.37f, h * 0.085f, h * 0.036f, 5, white)
+            }
+            "QA" -> {
+                fillRect(c, 0f, 0f, w, h, 0xFF8A1538.toInt())
+                val saw = Path().apply {
+                    moveTo(0f, 0f)
+                    lineTo(w * 0.28f, 0f)
+                    val teeth = 9
+                    val step = h / teeth
+                    for (i in 0 until teeth) {
+                        lineTo(w * 0.36f, (i + 0.5f) * step)
+                        lineTo(w * 0.28f, (i + 1f) * step)
+                    }
+                    lineTo(0f, h)
+                    close()
+                }
+                c.drawPath(saw, paint(white))
+            }
+            "KZ" -> {
+                fillRect(c, 0f, 0f, w, h, 0xFF00AFCA.toInt())
+                drawStar(c, w * 0.50f, h * 0.48f, h * 0.22f, h * 0.14f, 32, 0xFFFEC50C.toInt())
+                c.drawCircle(w * 0.50f, h * 0.48f, h * 0.14f, paint(0xFFFEC50C.toInt()))
+            }
+            else -> {
+                // Render high-res regional indicator flag glyph onto a clean subtle canvas for any other ISO country
+                val h1 = ((code[0].code * 31 + code[1].code * 17) % 360).toFloat()
+                val c1 = android.graphics.Color.HSVToColor(floatArrayOf(h1, 0.55f, 0.55f))
+                val c2 = android.graphics.Color.HSVToColor(floatArrayOf((h1 + 140f) % 360f, 0.45f, 0.45f))
+                drawHStripes(c, w, h, listOf(c1 to 1f / 3f, white to 1f / 3f, c2 to 1f / 3f))
+                val emoji = buildString {
+                    appendCodePoint(0x1F1E6 + (code[0] - 'A'))
+                    appendCodePoint(0x1F1E6 + (code[1] - 'A'))
+                }
+                val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    textSize = h * 0.92f
+                    textAlign = Paint.Align.CENTER
+                }
+                val fm = textPaint.fontMetrics
+                val baseline = (h - fm.ascent - fm.descent) * 0.5f
+                c.drawText(emoji, w * 0.50f, baseline, textPaint)
+            }
         }
     }
 }

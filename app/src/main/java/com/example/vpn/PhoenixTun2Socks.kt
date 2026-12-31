@@ -58,7 +58,7 @@ class PhoenixTun2Socks(
         private const val LOCAL_WINDOW_SCALE = 4 // 65,535 << 4 = ~1 MB receive window
         private const val MAX_OUTBOUND_QUEUE_BYTES = 1_572_864 // 1.5 MB per flow before backpressure
         private const val SOCKS_CONNECT_TIMEOUT_MS = 9_000
-        private const val DNS_TIMEOUT_MS = 4_500
+        private const val DNS_TIMEOUT_MS = 3_000
         private const val SESSION_IDLE_TIMEOUT_MS = 120_000L
         private const val BASE_MAX_TCP_SESSIONS = 384
         private const val MUX_MAX_TCP_SESSIONS = 512
@@ -68,6 +68,7 @@ class PhoenixTun2Socks(
         private val DNS_UPSTREAMS = listOf(
             byteArrayOf(1, 1, 1, 1),
             byteArrayOf(8, 8, 8, 8),
+            byteArrayOf(9, 9, 9, 9),
         )
     }
 
