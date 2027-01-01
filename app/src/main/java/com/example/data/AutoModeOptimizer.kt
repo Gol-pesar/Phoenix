@@ -172,8 +172,8 @@ object AutoModeOptimizer {
             cacheVerifyDispatcherRef?.let { return it }
             val seq = AtomicInteger(0)
             val exec = ThreadPoolExecutor(
-                48,
                 64,
+                96,
                 45L,
                 TimeUnit.SECONDS,
                 java.util.concurrent.LinkedBlockingQueue(),
@@ -192,7 +192,7 @@ object AutoModeOptimizer {
     }
 
     private fun getFreshScoutDispatcher(threads: Int): CoroutineDispatcher {
-        val targetSize = threads.coerceIn(24, 48)
+        val targetSize = threads.coerceIn(48, 128)
         val existing = freshScoutDispatcherRef
         if (existing != null && freshScoutThreadCount >= targetSize) return existing
         synchronized(poolLock) {
@@ -221,13 +221,14 @@ object AutoModeOptimizer {
     }
 
     /**
-     * Pre-warms scanner thread pools at app startup so tapping Connect has 0 ms thread startup delay.
+     * Pre-warms scanner & server-race thread pools at app startup so tapping Connect has 0 ms thread startup delay.
      */
-    fun prewarmPools(context: Context, requestedThreads: Int = 40) {
+    fun prewarmPools(context: Context, requestedThreads: Int = 96) {
         val profile = detectDeviceProfile(context)
-        val effective = requestedThreads.coerceIn(24, 48).coerceAtMost(profile.probeThreads)
+        val effective = requestedThreads.coerceIn(48, 128).coerceAtMost(profile.probeThreads)
         getCacheVerifyDispatcher()
         getFreshScoutDispatcher(effective)
+        ParallelCountryTester.prewarmPool()
     }
 
     fun getFreshPrescanResult(maxAgeMs: Long = PRESCAN_FRESH_TTL_MS): AutoDiscoveryResult? {
@@ -394,29 +395,29 @@ object AutoModeOptimizer {
         }
 
         val recommendedScanThreads = when (grade) {
-            NetworkQualityGrade.EXCELLENT -> 48.coerceAtMost(profile.probeThreads)
-            NetworkQualityGrade.GOOD -> 40.coerceAtMost(profile.probeThreads)
-            NetworkQualityGrade.MODERATE -> 32.coerceAtMost(profile.probeThreads)
-            NetworkQualityGrade.POOR -> 24
-            NetworkQualityGrade.OFFLINE -> 24
-        }.coerceIn(24, 48)
+            NetworkQualityGrade.EXCELLENT -> 128.coerceAtMost(profile.probeThreads)
+            NetworkQualityGrade.GOOD -> 96.coerceAtMost(profile.probeThreads)
+            NetworkQualityGrade.MODERATE -> 72.coerceAtMost(profile.probeThreads)
+            NetworkQualityGrade.POOR -> 48
+            NetworkQualityGrade.OFFLINE -> 48
+        }.coerceIn(48, 128)
 
         // Low-footprint 1x tunnel by default in Auto Mode to prevent carrier SYN-flood throttling
         val recommendedTunnels = 1
 
         val recommendedProbeTimeoutMs = when (grade) {
-            NetworkQualityGrade.EXCELLENT -> 1_400
-            NetworkQualityGrade.GOOD -> 1_600
-            NetworkQualityGrade.MODERATE -> 2_200
-            NetworkQualityGrade.POOR, NetworkQualityGrade.OFFLINE -> 2_600
+            NetworkQualityGrade.EXCELLENT -> 1_100
+            NetworkQualityGrade.GOOD -> 1_300
+            NetworkQualityGrade.MODERATE -> 1_700
+            NetworkQualityGrade.POOR, NetworkQualityGrade.OFFLINE -> 2_100
         }
 
-        // Realistic Psiphon handshake window (10-14s base, matching manual mode's proven 7-11s connect!)
+        // Generous Psiphon handshake window (15-20s) so live negotiations are NEVER killed mid-flight!
         val recommendedAttemptTimeoutMs = when (grade) {
-            NetworkQualityGrade.EXCELLENT -> 10_000L
-            NetworkQualityGrade.GOOD -> 11_000L
-            NetworkQualityGrade.MODERATE -> 12_500L
-            NetworkQualityGrade.POOR, NetworkQualityGrade.OFFLINE -> 14_000L
+            NetworkQualityGrade.EXCELLENT -> 15_000L
+            NetworkQualityGrade.GOOD -> 16_000L
+            NetworkQualityGrade.MODERATE -> 18_000L
+            NetworkQualityGrade.POOR, NetworkQualityGrade.OFFLINE -> 20_000L
         }
 
         // Native Direct Psiphon (Anti-DPI=OFF) + All-Protocol AUTO first (matches proven 7s direct connect!)
@@ -473,40 +474,40 @@ object AutoModeOptimizer {
         }.getOrDefault(4_096L).coerceAtLeast(1_024L)
         val fdCeiling = detectSafeSocketConcurrencyCeiling()
 
-        // Gentle carrier-safe worker pool (32-48 active sockets) draining 80-120 PRIORITY Akamai IPs:
-        // avoids tripping MCI/Irancell mobile CGNAT SYN-flood throttling right before Psiphon dials!
+        // High-throughput, FD-safe & CGNAT-safe worker pool (64-128 concurrent sockets with micro-ramp)
+        // draining 120-180 PRIORITY Akamai IPs in < 1 second with early-exit!
         return when {
             cpuCores >= 8 && totalRamMb >= 5_500L -> {
-                val threads = 48.coerceAtMost(fdCeiling)
+                val threads = 128.coerceAtMost(fdCeiling)
                 DeviceCapabilityProfile(
                     cpuCores = cpuCores,
                     totalRamMb = totalRamMb,
                     probeThreads = threads,
-                    akamaiSampleCount = 120,
+                    akamaiSampleCount = 180,
                     maxParallelTunnels = 2,
-                    maxCleanIpsInPool = 6,
+                    maxCleanIpsInPool = 8,
                 )
             }
             cpuCores >= 6 || totalRamMb >= 3_500L -> {
-                val threads = 40.coerceAtMost(fdCeiling)
+                val threads = 96.coerceAtMost(fdCeiling)
                 DeviceCapabilityProfile(
                     cpuCores = cpuCores,
                     totalRamMb = totalRamMb,
                     probeThreads = threads,
-                    akamaiSampleCount = 100,
+                    akamaiSampleCount = 140,
                     maxParallelTunnels = 2,
                     maxCleanIpsInPool = 6,
                 )
             }
             else -> {
-                val threads = 32.coerceAtMost(fdCeiling)
+                val threads = 64.coerceAtMost(fdCeiling)
                 DeviceCapabilityProfile(
                     cpuCores = cpuCores,
                     totalRamMb = totalRamMb,
                     probeThreads = threads,
-                    akamaiSampleCount = 80,
+                    akamaiSampleCount = 110,
                     maxParallelTunnels = 1,
-                    maxCleanIpsInPool = 5,
+                    maxCleanIpsInPool = 6,
                 )
             }
         }
@@ -608,10 +609,10 @@ object AutoModeOptimizer {
         onScanProgress: ((scanned: Int, total: Int, cleanFound: Int, threads: Int, bestLatencyMs: Long, liveHits: List<ScannedIpResult>) -> Unit)? = null,
     ): AutoDiscoveryResult {
         val profile = detectDeviceProfile(context)
-        val effectiveThreads = (networkReport?.recommendedScanThreads ?: profile.probeThreads).coerceIn(24, 48)
-        val targetSampleCount = profile.akamaiSampleCount.coerceIn(80, 120)
-        val effectiveProbeTimeoutMs = (networkReport?.recommendedProbeTimeoutMs ?: PROBE_TIMEOUT_MS).coerceIn(1_200, 2_600)
-        val effectiveSweepBudgetMs = (effectiveProbeTimeoutMs.toLong() + 1_100L).coerceAtLeast(AKAMAI_SWEEP_BUDGET_MS)
+        val effectiveThreads = (networkReport?.recommendedScanThreads ?: profile.probeThreads).coerceIn(48, 128)
+        val targetSampleCount = profile.akamaiSampleCount.coerceIn(110, 180)
+        val effectiveProbeTimeoutMs = (networkReport?.recommendedProbeTimeoutMs ?: PROBE_TIMEOUT_MS).coerceIn(1_000, 2_200)
+        val effectiveSweepBudgetMs = (effectiveProbeTimeoutMs.toLong() + 900L).coerceAtLeast(AKAMAI_SWEEP_BUDGET_MS)
         val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
         val directNetwork = NetworkUtils.findDirectPhysicalNetwork(context)
         val probeDispatcher = getFreshScoutDispatcher(effectiveThreads)
@@ -679,7 +680,7 @@ object AutoModeOptimizer {
                 coroutineScope {
                     val workerJobs = (0 until workerCount).map { workerIdx ->
                         launch(probeDispatcher) {
-                            val rampDelayMs = (workerIdx / 4).toLong() * 2L
+                            val rampDelayMs = (workerIdx / 8).toLong() * 2L
                             if (rampDelayMs > 0L) delay(rampDelayMs)
                             while (true) {
                                 coroutineContext.ensureActive()

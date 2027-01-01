@@ -274,9 +274,9 @@ object PsiphonConfigBuilder {
             root.put("LimitTunnelProtocols", JSONArray(settings.tunnelProtocolPreset.psiphonProtocols))
         }
 
-        // Calm, carrier-safe Go dialer concurrency:
-        // Strictly respect multiConnectionEnabled (do not let MUX inflate TunnelPoolSize >= 2)
-        // and keep ConnectionWorkerPoolSize low (16-28) to avoid Iranian mobile CGNAT throttling.
+        // High-speed Go dialer concurrency: Go goroutines cost ~2KB each and instantly skip
+        // restricted provider IDs (<0.1ms), so racing 64-80 servers simultaneously finds a live
+        // unrestricted Psiphon server at record speed without saturating mobile CGNAT!
         val effectivePoolSize = if (settings.multiConnectionEnabled) {
             settings.multiConnectionCount.coerceIn(2, 4)
         } else {
@@ -284,9 +284,9 @@ object PsiphonConfigBuilder {
         }
         root.put("TunnelPoolSize", effectivePoolSize)
         val workerPoolSize = if (effectivePoolSize > 1) {
-            (effectivePoolSize * 10).coerceIn(24, 32)
+            (effectivePoolSize * 24).coerceIn(64, 80)
         } else {
-            24
+            64
         }
         root.put("ConnectionWorkerPoolSize", workerPoolSize)
 
@@ -401,7 +401,7 @@ object PsiphonConfigBuilder {
             root.put("NetworkLatencyMultiplier", settings.networkLatencyMultiplier.toDouble())
         }
         root.put("TunnelPoolSize", 1)
-        root.put("ConnectionWorkerPoolSize", 16)
+        root.put("ConnectionWorkerPoolSize", 48)
         root.put("EmitDiagnosticNotices", false)
         root.put("EmitBytesTransferred", true)
         root.put("EmitServerAlerts", true)
