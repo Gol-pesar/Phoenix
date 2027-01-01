@@ -40,6 +40,7 @@ import androidx.compose.material3.SuggestionChip
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -94,6 +95,8 @@ fun FrontingSectionCard(
     onTestAllIpUploads: () -> Unit,
     onImportCleanIpsFile: (uri: Uri) -> Unit,
     onSaveIpScanConcurrency: (Int) -> Unit,
+    onSaveIpScanTimeoutMs: (Int) -> Unit,
+    onResetIpScanDefaults: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val strings = LocalAppStrings.current
@@ -122,7 +125,10 @@ fun FrontingSectionCard(
     var cleanIp by remember(settings.frontingCleanIp) { mutableStateOf(settings.frontingCleanIp) }
     var customCidr by remember(settings.frontingCustomCidr) { mutableStateOf(settings.frontingCustomCidr) }
     var ipScanConcurrency by remember(settings.ipScanConcurrency) {
-        mutableIntStateOf(settings.ipScanConcurrency.coerceIn(20, 500))
+        mutableIntStateOf(settings.ipScanConcurrency.coerceIn(20, 1000))
+    }
+    var ipScanTimeoutMs by remember(settings.ipScanTimeoutMs) {
+        mutableIntStateOf(settings.ipScanTimeoutMs.coerceIn(0, 10_000))
     }
 
     fun persist(
@@ -604,7 +610,7 @@ fun FrontingSectionCard(
                                 }
                             }
 
-                            // Configurable Concurrent IP Scan (20..500, default 200) + strict 1s timeout
+                            // Configurable IP Scan Count (20..1000, default 200) & Timeout (0ms..10s, default 1000ms)
                             Surface(
                                 shape = MaterialTheme.shapes.medium,
                                 color = cs.surfaceContainerHigh,
@@ -613,8 +619,9 @@ fun FrontingSectionCard(
                             ) {
                                 Column(
                                     modifier = Modifier.padding(12.dp),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp),
                                 ) {
+                                    // 1) IP Scan Count control (20..1000, default 200 across diverse ranges)
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
                                         verticalAlignment = Alignment.CenterVertically,
@@ -628,14 +635,14 @@ fun FrontingSectionCard(
                                         )
                                         Surface(
                                             shape = RoundedCornerShape(6.dp),
-                                            color = cs.tertiaryContainer,
+                                            color = cs.primaryContainer,
                                         ) {
                                             Text(
-                                                text = "1.6s",
+                                                text = "$ipScanConcurrency IP",
                                                 fontFamily = MonoFontFamily,
                                                 fontWeight = FontWeight.Bold,
                                                 fontSize = 11.sp,
-                                                color = cs.onTertiaryContainer,
+                                                color = cs.onPrimaryContainer,
                                                 modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
                                             )
                                         }
@@ -644,13 +651,13 @@ fun FrontingSectionCard(
                                     Slider(
                                         value = ipScanConcurrency.toFloat(),
                                         onValueChange = { raw ->
-                                            val snapped = ((raw / 20f).roundToInt() * 20).coerceIn(20, 500)
+                                            val snapped = ((raw / 20f).roundToInt() * 20).coerceIn(20, 1000)
                                             ipScanConcurrency = snapped
                                         },
                                         onValueChangeFinished = {
                                             onSaveIpScanConcurrency(ipScanConcurrency)
                                         },
-                                        valueRange = 20f..500f,
+                                        valueRange = 20f..1000f,
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .testTag("ip_scan_concurrency_slider"),
@@ -660,7 +667,7 @@ fun FrontingSectionCard(
                                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                                         verticalArrangement = Arrangement.spacedBy(4.dp),
                                     ) {
-                                        listOf(80, 140, 200, 300, 400, 500).forEach { preset ->
+                                        listOf(50, 100, 200, 300, 500, 1000).forEach { preset ->
                                             FilterChip(
                                                 selected = ipScanConcurrency == preset,
                                                 onClick = {
@@ -676,6 +683,114 @@ fun FrontingSectionCard(
                                                 },
                                                 modifier = Modifier.testTag("scan_concurrency_chip_$preset"),
                                             )
+                                        }
+                                    }
+
+                                    HorizontalDivider(color = cs.outline.copy(alpha = 0.2f))
+
+                                    // 2) IP Scan Timeout control (0ms..10,000ms, default 1000ms = 1s)
+                                    val formattedTimeout = when {
+                                        ipScanTimeoutMs == 0 -> strings.ipScanTimeoutUnlimited
+                                        ipScanTimeoutMs < 1000 -> "${ipScanTimeoutMs}ms"
+                                        ipScanTimeoutMs % 1000 == 0 -> "${ipScanTimeoutMs / 1000}s (${ipScanTimeoutMs}ms)"
+                                        else -> String.format("%.1fs (%dms)", ipScanTimeoutMs / 1000f, ipScanTimeoutMs)
+                                    }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        Text(
+                                            text = strings.ipScanTimeoutLabel,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = cs.primary,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        Surface(
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = cs.tertiaryContainer,
+                                        ) {
+                                            Text(
+                                                text = formattedTimeout,
+                                                fontFamily = MonoFontFamily,
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = 11.sp,
+                                                color = cs.onTertiaryContainer,
+                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                            )
+                                        }
+                                    }
+
+                                    Slider(
+                                        value = ipScanTimeoutMs.toFloat(),
+                                        onValueChange = { raw ->
+                                            val snapped = ((raw / 100f).roundToInt() * 100).coerceIn(0, 10_000)
+                                            ipScanTimeoutMs = snapped
+                                        },
+                                        onValueChangeFinished = {
+                                            onSaveIpScanTimeoutMs(ipScanTimeoutMs)
+                                        },
+                                        valueRange = 0f..10_000f,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("ip_scan_timeout_slider"),
+                                    )
+
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        listOf(
+                                            0 to "0ms",
+                                            500 to "500ms",
+                                            1_000 to "1s",
+                                            2_000 to "2s",
+                                            5_000 to "5s",
+                                            10_000 to "10s",
+                                        ).forEach { (presetMs, chipLabel) ->
+                                            FilterChip(
+                                                selected = ipScanTimeoutMs == presetMs,
+                                                onClick = {
+                                                    ipScanTimeoutMs = presetMs
+                                                    onSaveIpScanTimeoutMs(presetMs)
+                                                },
+                                                label = {
+                                                    Text(
+                                                        text = chipLabel,
+                                                        fontFamily = MonoFontFamily,
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                    )
+                                                },
+                                                modifier = Modifier.testTag("scan_timeout_chip_$presetMs"),
+                                            )
+                                        }
+                                    }
+
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        Text(
+                                            text = strings.ipScanAutoDefaultHint,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = cs.onSurfaceVariant,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        if (settings.ipScanCustomized || ipScanConcurrency != 200 || ipScanTimeoutMs != 1000) {
+                                            TextButton(
+                                                onClick = {
+                                                    ipScanConcurrency = 200
+                                                    ipScanTimeoutMs = 1000
+                                                    onResetIpScanDefaults()
+                                                },
+                                                modifier = Modifier.testTag("reset_ip_scan_defaults_button"),
+                                            ) {
+                                                Text(
+                                                    text = strings.ipScanResetDefaultsBtn,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                )
+                                            }
                                         }
                                     }
                                 }

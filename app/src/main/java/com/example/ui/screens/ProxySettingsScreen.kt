@@ -175,6 +175,8 @@ fun ProxySettingsScreen(
     onTestAllIpUploads: () -> Unit,
     onImportCleanIpsFile: (uri: Uri) -> Unit,
     onSaveIpScanConcurrency: (Int) -> Unit,
+    onSaveIpScanTimeoutMs: (Int) -> Unit,
+    onResetIpScanDefaults: () -> Unit,
     onSaveTunnelTuning: (
         protocolPreset: TunnelProtocolPreset,
         tlsProfile: TlsProfilePreset,
@@ -424,6 +426,8 @@ fun ProxySettingsScreen(
                             onTestAllIpUploads = onTestAllIpUploads,
                             onImportCleanIpsFile = onImportCleanIpsFile,
                             onSaveIpScanConcurrency = onSaveIpScanConcurrency,
+                            onSaveIpScanTimeoutMs = onSaveIpScanTimeoutMs,
+                            onResetIpScanDefaults = onResetIpScanDefaults,
                         )
                     }
 

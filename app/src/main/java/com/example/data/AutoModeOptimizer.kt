@@ -258,7 +258,7 @@ object AutoModeOptimizer {
         val profile = detectDeviceProfile(context)
         val dispatcher = getCacheVerifyDispatcher()
         val directNetwork = NetworkUtils.findDirectPhysicalNetwork(context)
-        val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
+        val sslFactory = FrontingIpScanner.createPermissiveSslSocketFactory()
 
         val transportLabelRef = AtomicReference("Unknown")
         val isMeteredRef = AtomicBoolean(false)
@@ -535,7 +535,7 @@ object AutoModeOptimizer {
         if (distinctIps.isEmpty()) return emptyList()
 
         val dispatcher = getCacheVerifyDispatcher()
-        val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
+        val sslFactory = FrontingIpScanner.createPermissiveSslSocketFactory()
         val directNetwork = context?.let { NetworkUtils.findDirectPhysicalNetwork(it) }
         val effectiveSni = sniDomain.ifBlank { provider.defaultSni }
         val config = FrontingScanConfig(
@@ -616,23 +616,42 @@ object AutoModeOptimizer {
         onScanProgress: ((scanned: Int, total: Int, cleanFound: Int, threads: Int, bestLatencyMs: Long, liveHits: List<ScannedIpResult>) -> Unit)? = null,
     ): AutoDiscoveryResult {
         val profile = detectDeviceProfile(context)
-        val effectiveThreads = (networkReport?.recommendedScanThreads ?: profile.probeThreads).coerceIn(24, 48)
-        val targetSampleCount = profile.akamaiSampleCount.coerceIn(80, 120)
-        val effectiveProbeTimeoutMs = (networkReport?.recommendedProbeTimeoutMs ?: PROBE_TIMEOUT_MS).coerceIn(1_200, 2_600)
-        val effectiveSweepBudgetMs = (effectiveProbeTimeoutMs.toLong() + 1_100L).coerceAtLeast(AKAMAI_SWEEP_BUDGET_MS)
-        val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
+        // Auto Mode rule: when scan settings are untouched, default to 200 IPs & 1000ms (1s) timeout
+        // across diverse Akamai ranges; when customized by user, honor their exact count & timeout.
+        val targetSampleCount = if (baseSettings.ipScanCustomized) {
+            baseSettings.ipScanConcurrency.coerceIn(20, 1000)
+        } else {
+            200
+        }
+        val effectiveProbeTimeoutMs = if (baseSettings.ipScanCustomized) {
+            baseSettings.ipScanTimeoutMs.coerceIn(0, 10_000)
+        } else {
+            1_000
+        }
+        val effectiveThreads = (networkReport?.recommendedScanThreads ?: profile.probeThreads)
+            .coerceIn(48, 96)
+            .coerceAtMost(targetSampleCount)
+        val probeCapMs = if (effectiveProbeTimeoutMs == 0) {
+            FrontingIpScanner.UNLIMITED_TIMEOUT_SAFETY_CAP_MS.toLong()
+        } else {
+            effectiveProbeTimeoutMs.toLong()
+        }
+        val estimatedWaves = ((targetSampleCount + effectiveThreads - 1) / effectiveThreads).coerceIn(1, 5)
+        val effectiveSweepBudgetMs = (probeCapMs * estimatedWaves.toLong() + 1_200L)
+            .coerceIn(AKAMAI_SWEEP_BUDGET_MS, 20_000L)
+        val sslFactory = FrontingIpScanner.createPermissiveSslSocketFactory()
         val directNetwork = NetworkUtils.findDirectPhysicalNetwork(context)
         val probeDispatcher = getFreshScoutDispatcher(effectiveThreads)
 
         var finalScanned = 0
         var totalTargets = targetSampleCount
 
-        // CRITICAL FIX: Scan the 12 golden PRIORITY_CIDRS (2.16.0.0/13, 23.x, etc.) directly — NEVER dilute
-        // 160-200 targets across 266 dead/non-priority CIDRs (which previously left only ~5 priority probes!).
+        // Scan diverse Akamai edge ranges across 12+ prefix families (2.x, 23.x, 72.x, 88.x, 92.x,
+        // 95.x, 96.x, 104.64-127.x, 172.224.x, 173.222.x, 184.x) via stratified random sampling.
         val akamaiCidrsToScan = if (preferAlternateCdns) {
-            (AkamaiIpRanges.PRIORITY_CIDRS.shuffled() + AkamaiIpRanges.ALL_CIDRS.shuffled().take(16)).distinct()
+            (AkamaiIpRanges.DIVERSE_CIDRS.shuffled() + AkamaiIpRanges.ALL_CIDRS.shuffled().take(24)).distinct()
         } else {
-            AkamaiIpRanges.PRIORITY_CIDRS.shuffled()
+            AkamaiIpRanges.DIVERSE_CIDRS.shuffled()
         }
         val akamaiSamples = FrontingIpScanner.sampleIpsPer24(
             cidrs = akamaiCidrsToScan,
@@ -1166,7 +1185,7 @@ object AutoModeOptimizer {
         sniDomain: String,
         emptySni: Boolean,
         directNetwork: Network?,
-        sslFactory: SSLSocketFactory = SSLSocketFactory.getDefault() as SSLSocketFactory,
+        sslFactory: SSLSocketFactory = FrontingIpScanner.createPermissiveSslSocketFactory(),
     ): OptimalDpiProfile {
         val candidates = listOf(
             Triple(DpiEvasionMode.STEALTH, 4, 2),

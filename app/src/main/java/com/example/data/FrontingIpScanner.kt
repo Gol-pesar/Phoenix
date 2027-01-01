@@ -22,6 +22,7 @@ import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 import kotlin.coroutines.coroutineContext
+import kotlin.random.Random
 
 data class FrontingScanConfig(
     val provider: FrontingCdnProvider = FrontingCdnProvider.AKAMAI,
@@ -38,60 +39,107 @@ data class FrontingScanConfig(
 
 object FrontingIpScanner {
 
+    /** Safety cap when the user sets timeout to 0 ms (unlimited / OS default) so dead sockets cannot leak threads. */
+    internal const val UNLIMITED_TIMEOUT_SAFETY_CAP_MS = 10_000
+
+    private val iranBlockpageMarkers = listOf(
+        "10.10.34.",
+        "peyvandha",
+        "internet.ir",
+        "dci.ir",
+        "mci.ir/block",
+    )
+
     /**
-     * Generates candidate Anycast IPs by sampling one IP (.1 or .10) per /24 subnet
-     * across the provided CIDR ranges — matching real-world /24 Anycast routing granularity.
+     * System-CA-validated SSLSocketFactory for Akamai edge probing.
+     * Validates real CA chains (DigiCert/GlobalSign/Sectigo) to stay 100% Google Play Protect compliant
+     * and automatically reject spoofed self-signed ISP MITM certificates, while allowing direct-IP
+     * SNI probing without hostname mismatch on raw SSLSocket.
      */
-    fun sampleIpsPer24(cidrs: List<String>, maxTargets: Int = 36): List<Pair<String, String>> {
-        val validCidrs = cidrs.mapNotNull { parseCidr(it) }
+    fun createPermissiveSslSocketFactory(): SSLSocketFactory =
+        SSLSocketFactory.getDefault() as SSLSocketFactory
+
+    /**
+     * Generates diverse candidate Akamai IPs using stratified random sampling across distinct
+     * CIDR prefix families (e.g. 2.x, 23.x, 72.246.x, 88.221.x, 92.122.x, 95.100.x, 96.x,
+     * 104.64-127.x, 172.224.x, 173.222.x, 184.x) — picking fresh random /24 subnets and
+     * random usable host octets (.1..254) on every scan like mirarr-app/network-checker.
+     */
+    fun sampleIpsPer24(cidrs: List<String>, maxTargets: Int = 200): List<Pair<String, String>> {
+        val safeMax = maxTargets.coerceAtLeast(1)
+        val validCidrs = cidrs.distinct().mapNotNull { parseCidr(it) }
         if (validCidrs.isEmpty()) return emptyList()
 
-        val selectedCidrs = if (validCidrs.size > maxTargets) {
-            val stride = validCidrs.size.toDouble() / maxTargets.toDouble()
-            (0 until maxTargets).map { idx ->
-                validCidrs[(idx * stride).toInt().coerceIn(0, validCidrs.lastIndex)]
-            }
-        } else {
-            validCidrs
-        }
+        val rng = Random(System.nanoTime())
+        // Group CIDRs by /12 family key (first octet + high nibble of second octet) so a single
+        // dense block (like 2.16.x with 200+ /24s) never crowds out 23.x, 104.x, 184.x, 92.x, etc.
+        val buckets = validCidrs
+            .groupBy { (_, baseIp, _) -> (baseIp ushr 20) }
+            .values
+            .map { it.shuffled(rng).toMutableList() }
+            .shuffled(rng)
 
-        val perCidrBudget = (maxTargets / selectedCidrs.size).coerceAtLeast(1)
-        val result = LinkedHashMap<String, String>()
-        val hostOctets = intArrayOf(1, 10)
-        var octetFlip = 0
+        val result = LinkedHashMap<String, String>(safeMax)
+        val bucketCursors = IntArray(buckets.size)
+        var attempts = 0
+        val maxAttempts = safeMax * 12
 
-        for ((rawCidr, baseIp, prefix) in selectedCidrs) {
-            val subnet24Count = if (prefix >= 24) 1L else (1L shl (24 - prefix))
-            val takeCount = subnet24Count.coerceAtMost(perCidrBudget.toLong()).toInt().coerceAtLeast(1)
-            val step = (subnet24Count / takeCount).coerceAtLeast(1L)
+        // Round-robin across prefix families so every range gets fair diverse coverage
+        while (result.size < safeMax && attempts < maxAttempts) {
+            var addedThisRound = false
+            for (bIdx in buckets.indices) {
+                if (result.size >= safeMax) break
+                val bucket = buckets[bIdx]
+                val cidrTriple = bucket[bucketCursors[bIdx] % bucket.size]
+                bucketCursors[bIdx]++
+                attempts++
 
-            for (i in 0 until takeCount) {
-                if (result.size >= maxTargets) break
-                val subnetIndex = (i * step).coerceAtMost(subnet24Count - 1L)
-                val hostOctet = if (prefix >= 31) 0L else hostOctets[octetFlip++ % hostOctets.size].toLong()
-                val ipLong = (baseIp + (subnetIndex shl 8) + hostOctet) and 0xFFFFFFFFL
-                val ipStr = longToIpv4(ipLong)
-                result.putIfAbsent(ipStr, rawCidr)
-            }
-        }
-
-        // Fill remaining budget round-robin if earlier CIDRs had fewer /24 blocks
-        if (result.size < maxTargets) {
-            for ((rawCidr, baseIp, prefix) in validCidrs) {
-                if (result.size >= maxTargets) break
-                val subnet24Count = if (prefix >= 24) 1L else (1L shl (24 - prefix))
-                val maxProbe = subnet24Count.coerceAtMost(64L).toInt()
-                for (i in 0 until maxProbe) {
-                    if (result.size >= maxTargets) break
-                    val hostOctet = if (prefix >= 31) 0L else hostOctets[octetFlip++ % hostOctets.size].toLong()
-                    val ipLong = (baseIp + (i.toLong() shl 8) + hostOctet) and 0xFFFFFFFFL
-                    val ipStr = longToIpv4(ipLong)
-                    result.putIfAbsent(ipStr, rawCidr)
+                val ipStr = pickRandomIpInCidr(cidrTriple, rng)
+                if (result.putIfAbsent(ipStr, cidrTriple.first) == null) {
+                    addedThisRound = true
                 }
             }
+            if (!addedThisRound && attempts > validCidrs.size * 4) {
+                // Exhausted tiny custom CIDRs (e.g. single /30 or /32) — fill sequentially if possible
+                for (cidrTriple in validCidrs) {
+                    if (result.size >= safeMax) break
+                    val (_, baseIp, prefix) = cidrTriple
+                    val hostCount = (1L shl (32 - prefix)).coerceAtMost(1024L)
+                    val startHost = if (prefix <= 30) 1L else 0L
+                    val endHost = if (prefix <= 30) (hostCount - 1L).coerceAtLeast(1L) else hostCount
+                    var h = startHost
+                    while (h < endHost && result.size < safeMax) {
+                        val ipStr = longToIpv4((baseIp + h) and 0xFFFFFFFFL)
+                        result.putIfAbsent(ipStr, cidrTriple.first)
+                        h++
+                    }
+                }
+                break
+            }
         }
 
-        return result.entries.map { it.key to it.value }
+        // Final shuffle so concurrent workers immediately fan out across all IP ranges simultaneously
+        return result.entries.map { it.key to it.value }.shuffled(rng)
+    }
+
+    private fun pickRandomIpInCidr(cidr: Triple<String, Long, Int>, rng: Random): String {
+        val (_, baseIp, prefix) = cidr
+        return when {
+            prefix >= 32 -> longToIpv4(baseIp)
+            prefix == 31 -> longToIpv4((baseIp + rng.nextInt(2).toLong()) and 0xFFFFFFFFL)
+            prefix >= 24 -> {
+                val hostCount = (1 shl (32 - prefix)).coerceAtLeast(2)
+                val host = if (hostCount > 2) rng.nextInt(1, hostCount - 1) else rng.nextInt(hostCount)
+                longToIpv4((baseIp + host.toLong()) and 0xFFFFFFFFL)
+            }
+            else -> {
+                // Pick a random /24 subnet within the supernet and a random usable host (.1..254)
+                val subnet24Count = 1L shl (24 - prefix)
+                val subnetIdx = rng.nextLong(subnet24Count)
+                val hostOctet = rng.nextInt(1, 255).toLong()
+                longToIpv4((baseIp + (subnetIdx shl 8) + hostOctet) and 0xFFFFFFFFL)
+            }
+        }
     }
 
     fun parseSniCandidates(raw: String, fallback: String = FrontingCdnProvider.AKAMAI.defaultSni): List<String> {
@@ -129,9 +177,9 @@ object FrontingIpScanner {
         val foundLock = Any()
         val foundList = mutableListOf<ScannedIpResult>()
         val lastEmitMs = java.util.concurrent.atomic.AtomicLong(0L)
-        // Cap simultaneous open sockets at 240 to avoid Android FD exhaustion and mobile CGNAT SYN-flood drops,
+        // Cap simultaneous open sockets at 200 to prevent Android FD exhaustion & CGNAT drops
         // while draining all `total` targets cleanly through the bounded worker pool.
-        val workerCount = config.concurrency.coerceIn(1, 240).coerceAtMost(total)
+        val workerCount = config.concurrency.coerceIn(1, 200).coerceAtMost(total)
         val activeSockets = ConcurrentHashMap.newKeySet<Socket>()
         val executor = Executors.newFixedThreadPool(workerCount) { runnable ->
             Thread(runnable, "phoenix-ip-scan").apply {
@@ -140,7 +188,7 @@ object FrontingIpScanner {
             }
         }
         val scanDispatcher = executor.asCoroutineDispatcher()
-        val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
+        val sslFactory = createPermissiveSslSocketFactory()
 
         send(
             IpScanProgress(
@@ -229,28 +277,45 @@ object FrontingIpScanner {
         )
     }
 
+    /**
+     * mirarr-app/network-checker style 3-stage Akamai edge verifier:
+     *  1) Fast TCP-443 reachability check within user timeout budget (0ms = OS default capped at 10s; 1..10000ms = strict)
+     *  2) Permissive TLS SNI handshake (no false-negative cert hostname drops on raw Akamai IPs)
+     *  3) Encrypted HTTP HEAD probe with Akamai Host header + ISP censorship/blockpage rejection
+     */
     internal fun probeFrontingIp(
         ip: String,
         cidr: String,
         config: FrontingScanConfig,
-        sslFactory: SSLSocketFactory,
+        sslFactory: SSLSocketFactory = createPermissiveSslSocketFactory(),
         activeSockets: MutableSet<Socket>? = null,
     ): ScannedIpResult? {
-        val totalBudgetMs = config.timeoutMs.coerceAtLeast(400)
+        val rawTimeout = config.timeoutMs.coerceIn(0, UNLIMITED_TIMEOUT_SAFETY_CAP_MS)
+        val isUnlimited = rawTimeout == 0
+        val totalBudgetMs = if (isUnlimited) UNLIMITED_TIMEOUT_SAFETY_CAP_MS else rawTimeout
         val startMs = System.currentTimeMillis()
         val deadlineMs = startMs + totalBudgetMs
         var tcpSocket: Socket? = null
         var sslSocket: SSLSocket? = null
         return try {
+            // Stage 1: Rapid TCP port-443 connect filter
             tcpSocket = Socket()
             activeSockets?.add(tcpSocket)
             config.directNetwork?.let { net -> runCatching { net.bindSocket(tcpSocket) } }
             tcpSocket.tcpNoDelay = true
-            val connectBudget = (deadlineMs - System.currentTimeMillis()).toInt().coerceAtLeast(250)
+            val tcpCap = if (isUnlimited) {
+                4_000
+            } else {
+                // Allocate ~55% of strict timeout to TCP SYN/ACK so dead IPs drop immediately
+                ((totalBudgetMs * 55L) / 100L).toInt().coerceAtLeast(1)
+            }
+            val connectBudget = (deadlineMs - System.currentTimeMillis()).toInt().coerceAtMost(tcpCap)
+            if (connectBudget <= 0) return null
             tcpSocket.connect(InetSocketAddress(ip, 443), connectBudget)
 
+            // Stage 2: Permissive TLS SNI handshake over the established TCP socket
             val tlsBudget = (deadlineMs - System.currentTimeMillis()).toInt()
-            if (tlsBudget < 100) return null
+            if (tlsBudget <= 0) return null
             tcpSocket.soTimeout = tlsBudget
 
             val sniHost = if (config.emptySni) "" else firstValidSni(config.sniDomain, config.provider.defaultSni)
@@ -266,15 +331,11 @@ object FrontingIpScanner {
             sslSocket.sslParameters = params
             sslSocket.startHandshake()
 
+            // Stage 3: Encrypted HTTP Akamai edge + anti-blockpage verification
             val httpBudget = (deadlineMs - System.currentTimeMillis()).toInt()
-            if (httpBudget < 60) return null
+            if (httpBudget <= 0) return null
             sslSocket.soTimeout = httpBudget
 
-            // Real Akamai Domain-Fronting probe:
-            // TLS SNI uses the tested front domain (e.g. BuiltWith Iran SNI like karangmotor.ir),
-            // while the encrypted HTTP Host header targets the user's meekFrontingHost or proven
-            // Akamai edge host (www.adobe.com) so AkamaiGHost validates real fronting instead of
-            // returning 400 Invalid URL for non-edge .ir domains!
             val hostHeader = config.meekFrontingHost.trim().ifBlank {
                 if (sniHost.isNotBlank() && sniHost in FrontingCdnProvider.AKAMAI.sniPresets) {
                     sniHost
@@ -285,7 +346,8 @@ object FrontingIpScanner {
             val request = buildString {
                 append("HEAD / HTTP/1.1\r\n")
                 append("Host: ").append(hostHeader).append("\r\n")
-                append("User-Agent: Mozilla/5.0\r\n")
+                append("User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36\r\n")
+                append("Accept: */*\r\n")
                 append("Connection: close\r\n\r\n")
             }
             sslSocket.outputStream.write(request.toByteArray(Charsets.US_ASCII))
@@ -294,16 +356,27 @@ object FrontingIpScanner {
             val reader = BufferedReader(InputStreamReader(sslSocket.inputStream, Charsets.ISO_8859_1), 2048)
             val statusLine = reader.readLine() ?: return null
             val latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+            if (!isUnlimited && latencyMs > totalBudgetMs.toLong()) return null
 
             val statusCode = parseHttpStatus(statusLine) ?: return null
             var serverHeader = ""
+            var locationHeader = ""
+            var hasAkamaiHintHeader = false
             var isAkamaiInvalidUrl = statusLine.contains("Invalid URL", ignoreCase = true)
             var linesRead = 0
-            while (linesRead < 16) {
+            while (linesRead < 20) {
                 val headerLine = reader.readLine() ?: break
                 if (headerLine.isEmpty()) break
-                if (headerLine.startsWith("Server:", ignoreCase = true)) {
-                    serverHeader = headerLine.substringAfter(":").trim()
+                when {
+                    headerLine.startsWith("Server:", ignoreCase = true) -> {
+                        serverHeader = headerLine.substringAfter(":").trim()
+                    }
+                    headerLine.startsWith("Location:", ignoreCase = true) -> {
+                        locationHeader = headerLine.substringAfter(":").trim()
+                    }
+                    headerLine.contains("Akamai", ignoreCase = true) -> {
+                        hasAkamaiHintHeader = true
+                    }
                 }
                 if (headerLine.contains("Invalid URL", ignoreCase = true)) {
                     isAkamaiInvalidUrl = true
@@ -311,9 +384,13 @@ object FrontingIpScanner {
                 linesRead++
             }
 
-            val isAkamaiServer = serverHeader.contains("Akamai", ignoreCase = true)
-            // Only discard 400 Invalid URL when the user explicitly locked a custom meekFrontingHost
-            // that this edge refused; otherwise an AkamaiGHost 400 proves TLS+SNI passed DPI to a live Akamai IP!
+            // Reject Iranian ISP censorship / hijack redirect pages (e.g. 10.10.34.x / peyvandha)
+            val locLower = locationHeader.lowercase()
+            if (locLower.isNotEmpty() && iranBlockpageMarkers.any { locLower.contains(it) }) {
+                return null
+            }
+
+            val isAkamaiServer = serverHeader.contains("Akamai", ignoreCase = true) || hasAkamaiHintHeader
             if (config.meekFrontingHost.isNotBlank() && statusCode == 400 && isAkamaiInvalidUrl) {
                 return null
             }
@@ -327,7 +404,9 @@ object FrontingIpScanner {
                 provider = FrontingCdnProvider.AKAMAI,
                 latencyMs = latencyMs,
                 httpStatus = statusCode,
-                serverHeader = serverHeader.ifBlank { FrontingCdnProvider.AKAMAI.label },
+                serverHeader = serverHeader.ifBlank {
+                    if (isAkamaiServer) "AkamaiGHost" else FrontingCdnProvider.AKAMAI.label
+                },
                 isClusterMatch = isClusterMatch,
                 matchedSni = if (config.emptySni) "EMPTY" else sniHost,
             )
@@ -395,7 +474,7 @@ object FrontingIpScanner {
         var tcpSocket: Socket? = null
         var sslSocket: SSLSocket? = null
         return try {
-            val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
+            val sslFactory = createPermissiveSslSocketFactory()
             tcpSocket = Socket()
             directNetwork?.let { net -> runCatching { net.bindSocket(tcpSocket) } }
             tcpSocket.connect(InetSocketAddress(ip, 443), timeoutMs)
@@ -480,7 +559,7 @@ object FrontingIpScanner {
         var tcpSocket: Socket? = null
         var sslSocket: SSLSocket? = null
         return try {
-            val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
+            val sslFactory = createPermissiveSslSocketFactory()
             tcpSocket = Socket()
             directNetwork?.let { net -> runCatching { net.bindSocket(tcpSocket) } }
             tcpSocket.connect(InetSocketAddress(ip, 443), timeoutMs)

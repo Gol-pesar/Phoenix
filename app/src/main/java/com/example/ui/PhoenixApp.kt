@@ -609,6 +609,12 @@ fun PhoenixApp(
                                         onSaveIpScanConcurrency = { count ->
                                             viewModel.setIpScanConcurrency(count)
                                         },
+                                        onSaveIpScanTimeoutMs = { timeoutMs ->
+                                            viewModel.setIpScanTimeoutMs(timeoutMs)
+                                        },
+                                        onResetIpScanDefaults = {
+                                            viewModel.resetIpScanDefaults()
+                                        },
                                         onSaveTunnelTuning = { proto, tls, latency, disableTimeouts ->
                                             viewModel.updateTunnelTuning(proto, tls, latency, disableTimeouts)
                                         },

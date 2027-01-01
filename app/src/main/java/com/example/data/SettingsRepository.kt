@@ -76,6 +76,8 @@ class SettingsRepository(private val context: Context) {
         val MUX_ENABLED = booleanPreferencesKey("mux_enabled")
         val MUX_CONCURRENCY = intPreferencesKey("mux_concurrency")
         val IP_SCAN_CONCURRENCY = intPreferencesKey("ip_scan_concurrency")
+        val IP_SCAN_TIMEOUT_MS = intPreferencesKey("ip_scan_timeout_ms")
+        val IP_SCAN_CUSTOMIZED = booleanPreferencesKey("ip_scan_customized")
         val FRONTING_CDN_PROVIDER = stringPreferencesKey("fronting_cdn_provider")
         val FRONTING_SNI_DOMAIN = stringPreferencesKey("fronting_sni_domain")
         val FRONTING_EMPTY_SNI = booleanPreferencesKey("fronting_empty_sni")
@@ -164,7 +166,9 @@ class SettingsRepository(private val context: Context) {
             multiConnectionCount = (prefs[Keys.MULTI_CONNECTION_COUNT] ?: cachedStrategy?.multiConnectionCount ?: 12).coerceIn(2, 24),
             muxEnabled = prefs[Keys.MUX_ENABLED] ?: true,
             muxConcurrency = (prefs[Keys.MUX_CONCURRENCY] ?: 8).coerceIn(2, 32),
-            ipScanConcurrency = (prefs[Keys.IP_SCAN_CONCURRENCY] ?: 200).coerceIn(20, 500),
+            ipScanConcurrency = (prefs[Keys.IP_SCAN_CONCURRENCY] ?: 200).coerceIn(20, 1000),
+            ipScanTimeoutMs = (prefs[Keys.IP_SCAN_TIMEOUT_MS] ?: 1000).coerceIn(0, 10_000),
+            ipScanCustomized = prefs[Keys.IP_SCAN_CUSTOMIZED] ?: false,
             frontingCdnProvider = cdn,
             frontingSniDomain = (prefs[Keys.FRONTING_SNI_DOMAIN] ?: cdn.defaultSni).let { savedSni ->
                 if (cdn == FrontingCdnProvider.AKAMAI && savedSni.equals("a248.e.akamai.net", ignoreCase = true)) {
@@ -485,7 +489,23 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setIpScanConcurrency(concurrency: Int) {
         context.phoenixDataStore.edit { prefs ->
-            prefs[Keys.IP_SCAN_CONCURRENCY] = concurrency.coerceIn(20, 500)
+            prefs[Keys.IP_SCAN_CONCURRENCY] = concurrency.coerceIn(20, 1000)
+            prefs[Keys.IP_SCAN_CUSTOMIZED] = true
+        }
+    }
+
+    suspend fun setIpScanTimeoutMs(timeoutMs: Int) {
+        context.phoenixDataStore.edit { prefs ->
+            prefs[Keys.IP_SCAN_TIMEOUT_MS] = timeoutMs.coerceIn(0, 10_000)
+            prefs[Keys.IP_SCAN_CUSTOMIZED] = true
+        }
+    }
+
+    suspend fun resetIpScanDefaults() {
+        context.phoenixDataStore.edit { prefs ->
+            prefs[Keys.IP_SCAN_CONCURRENCY] = 200
+            prefs[Keys.IP_SCAN_TIMEOUT_MS] = 1000
+            prefs[Keys.IP_SCAN_CUSTOMIZED] = false
         }
     }
 

@@ -38,11 +38,8 @@ import java.util.concurrent.atomic.AtomicLong
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 import javax.net.ssl.SNIHostName
-import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
-import javax.net.ssl.TrustManager
-import javax.net.ssl.X509TrustManager
 
 /**
  * Native Kotlin implementation of the "Psiphon + CloudFlare" client bridge
@@ -94,19 +91,6 @@ class CloudflareWorkerBridge(
         private const val IPTOS_LOWDELAY = 0x10
 
         private val secureRandom = SecureRandom()
-
-        private val trustAllSslFactory: SSLSocketFactory by lazy {
-            val tm = arrayOf<TrustManager>(
-                object : X509TrustManager {
-                    override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) = Unit
-                    override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) = Unit
-                    override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
-                },
-            )
-            SSLContext.getInstance("TLS").apply {
-                init(null, tm, secureRandom)
-            }.socketFactory
-        }
 
         private val defaultSslFactory: SSLSocketFactory by lazy {
             SSLSocketFactory.getDefault() as SSLSocketFactory
@@ -624,8 +608,7 @@ class CloudflareWorkerBridge(
                 inp.readUnsignedShort()
                 if (!isTls) return raw
 
-                val factory = if (allowUntrustedCert) trustAllSslFactory else defaultSslFactory
-                val ssl = factory.createSocket(raw, sniHost, targetPort, true) as SSLSocket
+                val ssl = defaultSslFactory.createSocket(raw, sniHost, targetPort, true) as SSLSocket
                 ssl.tcpNoDelay = true
                 ssl.soTimeout = timeoutMs
                 runCatching {
@@ -1148,8 +1131,7 @@ class CloudflareWorkerBridge(
                 return raw
             }
 
-            val sslFactory = if (cleanIpTrimmed.isNotEmpty()) trustAllSslFactory else defaultSslFactory
-            val sslSock = sslFactory.createSocket(raw, endpoint.host, connectPort, true) as SSLSocket
+            val sslSock = defaultSslFactory.createSocket(raw, endpoint.host, connectPort, true) as SSLSocket
             sslSock.tcpNoDelay = true
             sslSock.keepAlive = true
             sslSock.soTimeout = timeoutMs

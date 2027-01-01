@@ -6,22 +6,57 @@ package com.example.model
  */
 object AkamaiIpRanges {
 
-    val PRIORITY_CIDRS: List<String> = listOf(
+    /**
+     * Diverse Akamai global edge CIDR blocks spanning AS20940 / AS16625 / AS32787.
+     * Stratified across 12+ distinct IP prefix families so every scan probes varied routes.
+     */
+    val DIVERSE_CIDRS: List<String> = listOf(
+        // 2.x Akamai Europe / Middle East edge
         "2.16.0.0/13",
+        "2.17.48.0/21",
+        "2.17.64.0/20",
+        "2.17.80.0/20",
+        "2.17.176.0/20",
+        "2.18.0.0/15",
+        "2.20.0.0/14",
+        // 23.x Akamai global Anycast / edge
         "23.0.0.0/12",
         "23.32.0.0/11",
         "23.48.0.0/13",
         "23.64.0.0/14",
         "23.72.0.0/13",
         "23.192.0.0/11",
-        "2.17.64.0/20",
-        "2.17.80.0/20",
-        "2.17.176.0/20",
-        "2.17.48.0/21",
-        "2.17.56.0/21",
+        // 72.246.x Akamai core edge
+        "72.246.0.0/15",
+        // 88.221.x Akamai Europe edge
+        "88.221.0.0/16",
+        // 92.122.x Akamai Europe/EMEA edge
+        "92.122.0.0/15",
+        // 95.100.x Akamai EMEA edge
+        "95.100.0.0/15",
+        // 96.x Akamai edge blocks
+        "96.6.0.0/15",
+        "96.16.0.0/15",
+        // 104.64.0.0/10 split into 4 balanced /12 slices
+        "104.64.0.0/12",
+        "104.80.0.0/12",
+        "104.96.0.0/12",
+        "104.112.0.0/12",
+        // 172.224.x & 173.222.x Akamai edge
+        "172.224.0.0/13",
+        "173.222.0.0/15",
+        // 184.x Akamai edge ranges
+        "184.24.0.0/13",
+        "184.50.0.0/15",
+        "184.84.0.0/14",
+        // High-reliability EU edge slices
+        "193.108.95.0/24",
+        "213.155.151.0/24",
     )
 
-    val ALL_CIDRS: List<String> = listOf(
+    val PRIORITY_CIDRS: List<String> = DIVERSE_CIDRS
+
+    val ALL_CIDRS: List<String> = (DIVERSE_CIDRS + listOf(
         "2.16.0.0/13",
         "2.16.0.0/24",
         "2.16.1.0/24",
@@ -297,5 +332,5 @@ object AkamaiIpRanges {
         "23.64.0.0/14",
         "23.72.0.0/13",
         "23.192.0.0/11",
-    )
+    )).distinct()
 }

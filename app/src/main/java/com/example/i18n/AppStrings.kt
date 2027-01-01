@@ -89,6 +89,10 @@ interface PhoenixStrings {
     val muxBadge: String
     val muxConcurrencyLabel: String
     val ipScanConcurrencyLabel: String
+    val ipScanTimeoutLabel: String
+    val ipScanTimeoutUnlimited: String
+    val ipScanAutoDefaultHint: String
+    val ipScanResetDefaultsBtn: String
     val selfBypassBadge: String
     val ghostModeTitle: String
     val ghostModeSubtitle: String

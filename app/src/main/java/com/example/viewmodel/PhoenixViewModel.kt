@@ -1743,10 +1743,24 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun setIpScanConcurrency(concurrency: Int) {
-        val safe = concurrency.coerceIn(20, 500)
+        val safe = concurrency.coerceIn(20, 1000)
         viewModelScope.launch {
             settingsRepository.setIpScanConcurrency(safe)
-            AutoModeOptimizer.prewarmPools(getApplication(), safe)
+            AutoModeOptimizer.prewarmPools(getApplication(), safe.coerceAtMost(200))
+        }
+    }
+
+    fun setIpScanTimeoutMs(timeoutMs: Int) {
+        val safe = timeoutMs.coerceIn(0, 10_000)
+        viewModelScope.launch {
+            settingsRepository.setIpScanTimeoutMs(safe)
+        }
+    }
+
+    fun resetIpScanDefaults() {
+        viewModelScope.launch {
+            settingsRepository.resetIpScanDefaults()
+            AutoModeOptimizer.prewarmPools(getApplication(), 200)
         }
     }
 
@@ -1897,9 +1911,11 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                 addAll(akamai.priorityCidrs)
             }
         }
-        val targetBatch = settings.value.ipScanConcurrency.coerceIn(20, 500)
-        val activeWorkers = targetBatch.coerceAtMost(240)
-        val maxTargets = if (fullScan) maxOf(targetBatch * 2, 360) else targetBatch
+        val configuredCount = settings.value.ipScanConcurrency.coerceIn(20, 1000)
+        val configuredTimeoutMs = settings.value.ipScanTimeoutMs.coerceIn(0, 10_000)
+        val maxTargets = if (fullScan) maxOf(configuredCount * 2, 400).coerceAtMost(1000) else configuredCount
+        val activeWorkers = maxTargets.coerceIn(20, 200)
+        val timeoutLabel = if (configuredTimeoutMs == 0) "0ms (∞)" else "${configuredTimeoutMs}ms"
         val directNetwork = NetworkUtils.findDirectPhysicalNetwork(getApplication())
 
         // Always include BuiltWith Akamai Iran SNIs when scanning in multi-SNI / full-scan mode or blank/ALL input
@@ -1924,7 +1940,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
 
         TunnelStateHolder.appendLog(
             LogLevel.INFO,
-            "Starting ${akamai.label} /24 Anycast IP scan (${cidrs.size} CIDRs, $maxTargets IPs @ $activeWorkers workers, 1.6s timeout, SNI=$sniSummary)",
+            "Starting ${akamai.label} multi-range IP scan (${cidrs.size} CIDRs, $maxTargets IPs @ $activeWorkers workers, timeout=$timeoutLabel, SNI=$sniSummary)",
         )
 
         scanJob = viewModelScope.launch {
@@ -1937,7 +1953,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                         emptySni = emptySni,
                         meekFrontingHost = meekHost,
                         maxTargets = maxTargets,
-                        timeoutMs = 1_600,
+                        timeoutMs = configuredTimeoutMs,
                         concurrency = activeWorkers,
                         directNetwork = directNetwork,
                         sniCandidates = parsedSnis,
