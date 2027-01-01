@@ -444,7 +444,7 @@ data class PhoenixSettings(
     val ipScanTimeoutMs: Int = 1000,
     val ipScanCustomized: Boolean = false,
     val useIpv6Enabled: Boolean = true,
-    val prioritizeIpv6Enabled: Boolean = false,
+    val prioritizeIpv6Enabled: Boolean = true,
     val frontingCdnProvider: FrontingCdnProvider = FrontingCdnProvider.AKAMAI,
     val frontingSniDomain: String = "www.apple.com",
     val frontingEmptySni: Boolean = false,

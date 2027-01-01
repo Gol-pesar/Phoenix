@@ -176,7 +176,7 @@ class SettingsRepository(private val context: Context) {
             ipScanCustomized = prefs[Keys.IP_SCAN_CUSTOMIZED] ?: false,
             useIpv6Enabled = prefs[Keys.USE_IPV6_ENABLED] ?: true,
             prioritizeIpv6Enabled = (prefs[Keys.USE_IPV6_ENABLED] ?: true) &&
-                (prefs[Keys.PRIORITIZE_IPV6_ENABLED] ?: false),
+                (prefs[Keys.PRIORITIZE_IPV6_ENABLED] ?: true),
             frontingCdnProvider = cdn,
             frontingSniDomain = (prefs[Keys.FRONTING_SNI_DOMAIN] ?: cdn.defaultSni).let { savedSni ->
                 if (cdn == FrontingCdnProvider.AKAMAI && savedSni.equals("a248.e.akamai.net", ignoreCase = true)) {
