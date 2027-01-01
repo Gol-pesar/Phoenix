@@ -269,13 +269,30 @@ object PsiphonConfigBuilder {
             root.remove("UpstreamProxyURL")
         }
 
-        // Protocol selection:
+        // Protocol selection (Psiphon Protocol-Aware Optimization):
         // - Explicit preset (e.g. FRONTED_MEEK) restricts Psiphon to those exact protocols.
-        // - AUTO leaves LimitTunnelProtocols unset so Psiphon simultaneously races patched
-        //   FRONTED-MEEK entries alongside OSSH, TLS-OSSH, QUIC-OSSH, UNFRONTED-MEEK, and INPROXY
-        //   (critical for Irancell / strict carriers where fronted Akamai may be throttled).
+        // - AUTO + Anti-DPI local HTTP proxy active: restrict to TCP-compatible Psiphon protocols
+        //   (FRONTED-MEEK-OSSH, FRONTED-MEEK-HTTP-OSSH, TLS-OSSH, UNFRONTED-MEEK-HTTPS-OSSH, OSSH)
+        //   so Psiphon NEVER wastes workers trying UDP/QUIC or WebRTC INPROXY over an HTTP proxy!
+        // - AUTO + Anti-DPI OFF: leave LimitTunnelProtocols unset so Psiphon races ALL protocols
+        //   (FRONTED-MEEK-OSSH, FRONTED-MEEK-QUIC-OSSH, TLS-OSSH, QUIC-OSSH, OSSH, INPROXY) natively!
         if (settings.tunnelProtocolPreset.psiphonProtocols.isNotEmpty()) {
             root.put("LimitTunnelProtocols", JSONArray(settings.tunnelProtocolPreset.psiphonProtocols))
+        } else if (settings.dpiEvasionMode != DpiEvasionMode.OFF && upstreamUrl.isBlank()) {
+            root.put(
+                "LimitTunnelProtocols",
+                JSONArray(
+                    listOf(
+                        "FRONTED-MEEK-OSSH",
+                        "FRONTED-MEEK-HTTP-OSSH",
+                        "TLS-OSSH",
+                        "UNFRONTED-MEEK-HTTPS-OSSH",
+                        "UNFRONTED-MEEK-OSSH",
+                        "OSSH",
+                        "SSH",
+                    ),
+                ),
+            )
         }
 
         // Carrier-safe high-speed Go dialer concurrency: 24–32 simultaneous dials (2.4–3.2x official
@@ -677,9 +694,12 @@ object PsiphonConfigBuilder {
                 }
                 continue
             }
+            // Activate 100% of ALL scanned clean IPs (whether 1 IP or 100+ IPs!) in meekFrontingAddresses:
+            // Rotate the lead IP across the fastest top window so parallel fronted entries spread cleanly
+            // across top low-ping edges while every single discovered clean IP remains active in the list!
             val entryIps = if (cleanIps.size > 1) {
-                val fastWindow = cleanIps.size.coerceAtMost(6)
-                val shift = frontedEntryIndex % fastWindow
+                val leadWindow = cleanIps.size.coerceAtMost(12)
+                val shift = frontedEntryIndex % leadWindow
                 cleanIps.drop(shift) + cleanIps.take(shift)
             } else {
                 cleanIps

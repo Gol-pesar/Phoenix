@@ -45,6 +45,9 @@ class PhoenixDpiEvasionProxy(
     private val fragmentSize: Int,
     private val jitterMs: Int,
     private val multiProfileRace: Boolean = false,
+    private val suppressNoiseFlow: Boolean = false,
+    private val connectTimeoutMs: Int = CONNECT_TIMEOUT_MS,
+    private val directNetwork: android.net.Network? = null,
     private val protectSocket: (Socket) -> Boolean,
     private val onLog: (LogLevel, String) -> Unit,
 ) {
@@ -76,13 +79,13 @@ class PhoenixDpiEvasionProxy(
             repeat(20) { add(1400) }
         }.toIntArray()
 
-        // High-availability permitted web hosts for TSFI concurrent statistical cover traffic
+        // High-availability Iran-reachable web hosts for TSFI concurrent statistical cover traffic
         private val TSFI_NOISE_TARGETS = listOf(
             "www.aparat.com",
             "www.digikala.com",
             "www.varzesh3.com",
-            "www.google.com",
-            "www.wikipedia.org",
+            "www.adobe.com",
+            "www.apple.com",
         )
 
         private val TSFI_USER_AGENTS = listOf(
@@ -478,6 +481,7 @@ class PhoenixDpiEvasionProxy(
     private val connectionsHandled = AtomicLong(0L)
     private val startedAtMs = AtomicLong(0L)
     private val activeNoiseSockets = ConcurrentHashMap.newKeySet<Socket>()
+    private val activeRelaySockets = ConcurrentHashMap.newKeySet<Socket>()
 
     @Volatile
     private var serverSocket: ServerSocket? = null
@@ -513,9 +517,9 @@ class PhoenixDpiEvasionProxy(
         pool = exec
         exec.execute { acceptLoop(server) }
 
-        // Keep NoiseFlow OFF during Auto Mode to avoid extra background HTTPS connections that trigger
-        // carrier rate-limiters; run NoiseFlow only when the user explicitly selects TSFI or ANF_TSFI.
-        val enableNoiseFlow = !multiProfileRace && (mode == DpiEvasionMode.TSFI || mode == DpiEvasionMode.ANF_TSFI)
+        // Keep NoiseFlow OFF during Auto Mode / scanner relays to avoid extra background HTTPS connections
+        // that could compete with scanning; run NoiseFlow when TSFI or ANF_TSFI is active for live tunneling.
+        val enableNoiseFlow = !suppressNoiseFlow && !multiProfileRace && (mode == DpiEvasionMode.TSFI || mode == DpiEvasionMode.ANF_TSFI)
         if (enableNoiseFlow) {
             startTsfiNoiseFlows(exec)
         }
@@ -543,6 +547,8 @@ class PhoenixDpiEvasionProxy(
         serverSocket = null
         activeNoiseSockets.forEach { sock -> runCatching { sock.close() } }
         activeNoiseSockets.clear()
+        activeRelaySockets.forEach { sock -> runCatching { sock.close() } }
+        activeRelaySockets.clear()
         runCatching { pool?.shutdownNow() }
         pool = null
     }
@@ -683,7 +689,10 @@ class PhoenixDpiEvasionProxy(
             val connSeq = connectionsHandled.getAndIncrement()
             val (effMode, effFrag, effJitter) = resolveEffectiveProfile(connSeq)
 
-            remote = Socket()
+            remote = directNetwork?.socketFactory?.createSocket() ?: Socket()
+            activeRelaySockets.add(client)
+            activeRelaySockets.add(remote)
+            if (!running.get()) return
             protectSocket(remote)
             remote.tcpNoDelay = true
             remote.keepAlive = true
@@ -698,7 +707,7 @@ class PhoenixDpiEvasionProxy(
             }
 
             val connectStartNs = System.nanoTime()
-            remote.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
+            remote.connect(InetSocketAddress(host, port), connectTimeoutMs.coerceIn(500, 8_000))
             val connectRttMs = ((System.nanoTime() - connectStartNs) / 1_000_000L).coerceAtLeast(1L)
 
             cout.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray(Charsets.US_ASCII))
@@ -723,6 +732,8 @@ class PhoenixDpiEvasionProxy(
                 runCatching { client.close() }
             }
         } finally {
+            remote?.let { activeRelaySockets.remove(it) }
+            activeRelaySockets.remove(client)
             runCatching { remote?.close() }
             runCatching { client.close() }
         }

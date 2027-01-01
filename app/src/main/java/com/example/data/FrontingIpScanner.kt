@@ -34,6 +34,7 @@ data class FrontingScanConfig(
     val concurrency: Int = 200,
     val directNetwork: Network? = null,
     val sniCandidates: List<String> = emptyList(),
+    val localHttpProxyPort: Int = 0,
 )
 
 object FrontingIpScanner {
@@ -244,10 +245,24 @@ object FrontingIpScanner {
         return try {
             tcpSocket = Socket()
             activeSockets?.add(tcpSocket)
-            config.directNetwork?.let { net -> runCatching { net.bindSocket(tcpSocket) } }
             tcpSocket.tcpNoDelay = true
             val connectBudget = (deadlineMs - System.currentTimeMillis()).toInt().coerceAtLeast(250)
-            tcpSocket.connect(InetSocketAddress(ip, 443), connectBudget)
+            if (config.localHttpProxyPort > 0) {
+                tcpSocket.connect(InetSocketAddress("127.0.0.1", config.localHttpProxyPort), connectBudget)
+                tcpSocket.soTimeout = connectBudget
+                val connectReq = "CONNECT $ip:443 HTTP/1.1\r\nHost: $ip:443\r\n\r\n"
+                tcpSocket.outputStream.write(connectReq.toByteArray(Charsets.US_ASCII))
+                tcpSocket.outputStream.flush()
+                val proxyStatus = readHttpLineRaw(tcpSocket.inputStream) ?: return null
+                if (!proxyStatus.contains("200")) return null
+                while (true) {
+                    val hdr = readHttpLineRaw(tcpSocket.inputStream) ?: return null
+                    if (hdr.isEmpty()) break
+                }
+            } else {
+                config.directNetwork?.let { net -> runCatching { net.bindSocket(tcpSocket) } }
+                tcpSocket.connect(InetSocketAddress(ip, 443), connectBudget)
+            }
 
             val tlsBudget = (deadlineMs - System.currentTimeMillis()).toInt()
             if (tlsBudget < 100) return null
@@ -337,6 +352,20 @@ object FrontingIpScanner {
             tcpSocket?.let { activeSockets?.remove(it) }
             runCatching { sslSocket?.close() }
             runCatching { tcpSocket?.close() }
+        }
+    }
+
+    private fun readHttpLineRaw(input: java.io.InputStream): String? {
+        val sb = StringBuilder(64)
+        while (true) {
+            val b = input.read()
+            if (b == -1) return if (sb.isEmpty()) null else sb.toString()
+            if (b == '\n'.code) {
+                val len = sb.length
+                if (len > 0 && sb[len - 1] == '\r') sb.setLength(len - 1)
+                return sb.toString()
+            }
+            if (sb.length < 512) sb.append(b.toChar())
         }
     }
 
