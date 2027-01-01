@@ -35,6 +35,7 @@ data class FrontingScanConfig(
     val directNetwork: Network? = null,
     val sniCandidates: List<String> = emptyList(),
     val localHttpProxyPort: Int = 0,
+    val preferredClusterHost: String = "",
 )
 
 object FrontingIpScanner {
@@ -291,10 +292,12 @@ object FrontingIpScanner {
             // Akamai edge host (www.adobe.com) so AkamaiGHost validates real fronting instead of
             // returning 400 Invalid URL for non-edge .ir domains!
             val hostHeader = config.meekFrontingHost.trim().ifBlank {
-                if (sniHost.isNotBlank() && sniHost in FrontingCdnProvider.AKAMAI.sniPresets) {
-                    sniHost
-                } else {
-                    FrontingCdnProvider.AKAMAI.defaultSni
+                config.preferredClusterHost.trim().ifBlank {
+                    if (sniHost.isNotBlank() && sniHost in FrontingCdnProvider.AKAMAI.sniPresets) {
+                        sniHost
+                    } else {
+                        FrontingCdnProvider.AKAMAI.defaultSni
+                    }
                 }
             }
             val request = buildString {

@@ -12,6 +12,7 @@ object PhoenixVpnIpc {
     const val ACTION_LOGS_CLEARED = "com.example.vpn.IPC_LOGS_CLEARED"
     const val ACTION_CF_PROXY_GROUPS_UPDATE = "com.example.vpn.IPC_CF_PROXY_GROUPS_UPDATE"
     const val ACTION_HOP2_EVENT = "com.example.vpn.IPC_HOP2_EVENT"
+    const val ACTION_RACER_EVENT = "com.example.vpn.IPC_RACER_EVENT"
 
     // Start intent extras (UI process -> :vpn process)
     const val EXTRA_CONFIG_FILE_PATH = "extra_config_file_path"
@@ -31,6 +32,11 @@ object PhoenixVpnIpc {
     const val EXTRA_HOP2_ENTRIES_FILE_PATH = "extra_hop2_entries_file_path"
     const val EXTRA_HOP1_HTTP_PORT = "extra_hop1_http_port"
     const val EXTRA_HOP2_EVENT_TYPE = "extra_hop2_event_type"
+    const val EXTRA_RACER_CONFIG_FILE_PATH = "extra_racer_config_file_path"
+    const val EXTRA_RACER_ENTRIES_FILE_PATH = "extra_racer_entries_file_path"
+    const val EXTRA_RACER_EVENT_TYPE = "extra_racer_event_type"
+    const val EXTRA_RACE_SESSION_ID = "extra_race_session_id"
+    const val EXTRA_KEEP_DIRECT_RACER_ALIVE = "extra_keep_direct_racer_alive"
     const val EXTRA_PSIPHON_CLOUDFLARE = "extra_psiphon_cloudflare"
     const val EXTRA_CF_WORKER_URL = "extra_cf_worker_url"
     const val EXTRA_CF_WORKER_SECRET = "extra_cf_worker_secret"

@@ -1027,6 +1027,7 @@ object AutoModeOptimizer {
             }
         }
 
+        val psiphonClusterHost = com.example.vpn.PsiphonConfigBuilder.extractPrimaryAkamaiMeekHost(context)
         val baseAkamaiConfig = FrontingScanConfig(
             provider = FrontingCdnProvider.AKAMAI,
             cidrs = akamaiCidrsToScan,
@@ -1037,6 +1038,7 @@ object AutoModeOptimizer {
             timeoutMs = effectiveProbeTimeoutMs,
             concurrency = effectiveThreads,
             directNetwork = directNetwork,
+            preferredClusterHost = psiphonClusterHost,
         )
         val emptySniAkamaiConfig = baseAkamaiConfig.copy(sniDomain = "", emptySni = true)
 

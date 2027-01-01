@@ -34,6 +34,7 @@ object PsiphonConfigBuilder {
     private const val PSIPHON_DATA_DIR_NAME = "psiphon_core"
     private const val PSIPHON_FRONTED_DATA_DIR_NAME = "psiphon_fronted_cache"
     private const val PSIPHON_HOP2_DATA_DIR_NAME = "psiphon_hop2_core"
+    private const val PSIPHON_RACER_DATA_DIR_NAME = "psiphon_direct_racer"
     private const val FRONTING_FINGERPRINT_FILE = ".fronting_fingerprint"
     private const val IPC_DIR_NAME = "phoenix_ipc"
 
@@ -77,7 +78,34 @@ object PsiphonConfigBuilder {
         val ipAddress: String = "",
         val providerId: String = "",
         val frontingProviderId: String = "",
+        val meekFrontingHost: String = "",
     )
+
+    @Volatile
+    private var cachedPrimaryAkamaiMeekHost: String? = null
+
+    /**
+     * Extracts the primary real Psiphon `meekFrontingHost` (e.g. `*.psiphon3.com`) from bundled
+     * Akamai server entries so `FrontingIpScanner` can rank IPs on Psiphon's exact Akamai tenant
+     * cluster (`isClusterMatch = true`) at the very top of the clean IP pool.
+     */
+    fun extractPrimaryAkamaiMeekHost(context: Context): String {
+        cachedPrimaryAkamaiMeekHost?.let { return it }
+        val raw = loadBundledServerEntries(context).trim()
+        if (raw.isBlank()) return ""
+        val parsed = getOrParseEntries(raw)
+        val counts = LinkedHashMap<String, Int>()
+        for (entry in parsed) {
+            if (!entry.isAkamaiFronted) continue
+            val host = entry.meekFrontingHost.trim()
+            if (host.isNotEmpty() && host.contains('.')) {
+                counts[host] = (counts[host] ?: 0) + 1
+            }
+        }
+        val best = counts.entries.maxByOrNull { it.value }?.key.orEmpty()
+        cachedPrimaryAkamaiMeekHost = best
+        return best
+    }
 
     fun loadBundledConfigJson(context: Context): String {
         cachedBundledConfig?.let { return it }
@@ -159,6 +187,18 @@ object PsiphonConfigBuilder {
         if (socks == userSocksPort || socks == userHttpPort || http == userSocksPort || http == userHttpPort) {
             socks = 25080
             http = 25081
+        }
+        return socks to http
+    }
+
+    fun resolveRacerPorts(userSocksPort: Int, userHttpPort: Int): Pair<Int, Int> {
+        val (hop1Socks, hop1Http) = resolveHop1InternalPorts(userSocksPort, userHttpPort)
+        val occupied = setOf(userSocksPort, userHttpPort, hop1Socks, hop1Http)
+        var socks = 26080
+        var http = 26081
+        while (socks in occupied || http in occupied) {
+            socks += 2
+            http = socks + 1
         }
         return socks to http
     }
@@ -431,6 +471,31 @@ object PsiphonConfigBuilder {
         return root.toString()
     }
 
+    /**
+     * Builds the dedicated Psiphon configuration for the isolated Non-Auto / Direct Racer (`:vpn_racer`).
+     * Runs with the user's exact Manual/Direct settings (ALL Psiphon protocols natively including
+     * QUIC/UDP, Inproxy WebRTC, OSSH, TLS, MEEK) in its own isolated BoltDB datastore and ports
+     * so it can race live side-by-side against Auto Mode with zero lock or port collisions!
+     */
+    fun buildDirectRacerConfigJson(context: Context, settings: PhoenixSettings): String {
+        val base = buildConfigJson(context, settings)
+        val root = runCatching { JSONObject(base) }.getOrElse { JSONObject() }
+        val racerDir = File(context.filesDir, PSIPHON_RACER_DATA_DIR_NAME).apply { mkdirs() }
+        root.put("DataRootDirectory", racerDir.absolutePath)
+
+        val userSocksPort = settings.localSocksPort.takeIf { it in 1024..65535 } ?: 23080
+        val userHttpPort = settings.localHttpPort.takeIf { it in 1024..65535 && it != userSocksPort } ?: (userSocksPort + 1)
+        val (racerSocks, racerHttp) = resolveRacerPorts(userSocksPort, userHttpPort)
+        root.put("LocalSocksProxyPort", racerSocks)
+        root.put("LocalHttpProxyPort", racerHttp)
+        root.put("EstablishTunnelPausePeriodSeconds", 1)
+        root.put("TunnelPoolSize", 1)
+        root.put("ConnectionWorkerPoolSize", 24)
+        root.put("NetworkLatencyMultiplier", 3.0)
+        root.put("UseIndistinguishableTLS", true)
+        return root.toString()
+    }
+
     private fun prepareHop2DataDirectory(context: Context, targetRegion: String): File {
         val dir = File(context.filesDir, PSIPHON_HOP2_DATA_DIR_NAME)
         val marker = File(dir, ".hop2_region")
@@ -539,7 +604,12 @@ object PsiphonConfigBuilder {
     fun resetPsiphonDataStore(context: Context): Boolean {
         RestrictedProviderRegistry.clear(context)
         return runCatching {
-            listOf(PSIPHON_DATA_DIR_NAME, PSIPHON_FRONTED_DATA_DIR_NAME, PSIPHON_HOP2_DATA_DIR_NAME).forEach { dirName ->
+            listOf(
+                PSIPHON_DATA_DIR_NAME,
+                PSIPHON_FRONTED_DATA_DIR_NAME,
+                PSIPHON_HOP2_DATA_DIR_NAME,
+                PSIPHON_RACER_DATA_DIR_NAME,
+            ).forEach { dirName ->
                 val dir = File(context.filesDir, dirName)
                 if (dir.exists()) {
                     dir.deleteRecursively()
@@ -574,6 +644,22 @@ object PsiphonConfigBuilder {
         val dir = File(context.filesDir, IPC_DIR_NAME).apply { mkdirs() }
         val configFile = File(dir, "hop2_config.json")
         val entriesFile = File(dir, "hop2_server_entries.txt")
+        configFile.writeText(configJson, Charsets.UTF_8)
+        entriesFile.writeText(serverEntries, Charsets.UTF_8)
+        return IpcPayloadPaths(
+            configFilePath = configFile.absolutePath,
+            serverEntriesFilePath = entriesFile.absolutePath,
+        )
+    }
+
+    fun writeRacerIpcPayloadFiles(
+        context: Context,
+        configJson: String,
+        serverEntries: String,
+    ): IpcPayloadPaths {
+        val dir = File(context.filesDir, IPC_DIR_NAME).apply { mkdirs() }
+        val configFile = File(dir, "racer_config.json")
+        val entriesFile = File(dir, "racer_server_entries.txt")
         configFile.writeText(configJson, Charsets.UTF_8)
         entriesFile.writeText(serverEntries, Charsets.UTF_8)
         return IpcPayloadPaths(
@@ -803,6 +889,7 @@ object PsiphonConfigBuilder {
                 domLower.contains("cloudfront") || domLower.contains("fastly")
             val isAkamaiFronted = isFrontedCapable && !isOtherCdn &&
                 (domLower.contains("akamai") || hostLower.endsWith(".psiphon3.com") || domLower.isEmpty())
+            val rawMeekHost = decoded.json.optString("meekFrontingHost").trim()
             val region = decoded.json.optString("region").trim().uppercase(Locale.US)
             val ipAddress = decoded.json.optString("ipAddress").trim()
             val providerId = decoded.json.optString("providerID").trim().uppercase(Locale.US)
@@ -818,6 +905,7 @@ object PsiphonConfigBuilder {
                     ipAddress = ipAddress,
                     providerId = providerId,
                     frontingProviderId = frontingProviderId,
+                    meekFrontingHost = rawMeekHost,
                 ),
             )
         }

@@ -643,16 +643,74 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
             return
         }
 
-        // Auto Mode — Dual-Track Parallel Race (Full Concurrency, ALL 1..100+ Clean IPs Active):
-        //   • Track A (Anti-DPI → IPs): Benchmarks all 6 Anti-DPI modes first, then scans Akamai IPs
-        //     THROUGH the winning Anti-DPI profile.
-        //   • Track B (IPs → Anti-DPI): Simultaneously scans Akamai IPs directly first (collecting ALL
-        //     1..100+ clean IPs), then benchmarks all 6 Anti-DPI modes ONLY on the top 1–2 lowest-ping IPs.
-        //   • Automatically activates 100% of ALL clean IPs from both tracks, sets the winning track
-        //     as Strategy #1 (runner-up as #2, Unfronted Direct as #3), and retries automatically until connected.
+        // Auto Mode + Simultaneous Non-Auto / Direct Parallel Live Race:
+        //   • Engine 1 (`:vpn_racer` — Non-Auto / Direct): Starts IMMEDIATELY at t = 0ms with the user's
+        //     exact Manual/Direct settings (ALL Psiphon protocols natively: QUIC/UDP + Inproxy WebRTC +
+        //     OSSH + TLS + MEEK) in its own isolated OS process and datastore.
+        //   • Engine 2 (`:vpn` — Restored Classic Auto Mode): Runs in parallel from t = 0ms (Pool A cached
+        //     clean IPs + Pool B Akamai scan with BuiltWith Iran SNIs, real Psiphon meekFrontingHost
+        //     cluster verification, NetCheck, Anti-DPI matching, and ALL 1..100+ clean IPs active).
+        //   • FIRST ENGINE TO CONNECT WINS INSTANTLY: the losing engine is shut down immediately and the
+        //     Android VPN binds directly onto the winning tunnel with zero reconnect delay!
         autoConnectJob = viewModelScope.launch(Dispatchers.IO) {
+            val raceSessionId = System.currentTimeMillis().coerceAtLeast(1L)
             var round = 1
+
+            // Launch Engine 1 (Pure Non-Auto / Direct) IMMEDIATELY at t = 0ms before any Auto Mode scan!
+            // Explicitly uses Anti-DPI=OFF + Fronting=OFF + ALL native Psiphon protocols (QUIC/UDP +
+            // Inproxy WebRTC + OSSH + TLS + MEEK) so it never duplicates Engine 2's Akamai+Anti-DPI path!
+            val initialSettings = overrideSettings ?: settingsRepository.settingsFlow.first()
+            val directManualSettings = initialSettings.copy(
+                autoModeEnabled = false,
+                domainFrontingEnabled = false,
+                ipFrontingEnabled = false,
+                dpiEvasionMode = DpiEvasionMode.OFF,
+                tunnelProtocolPreset = TunnelProtocolPreset.AUTO,
+                multiConnectionEnabled = false,
+                multiConnectionCount = 1,
+                networkLatencyMultiplier = AutoModeOptimizer.MAX_LATENCY_MULTIPLIER,
+                disableTimeouts = false,
+            )
+            TunnelStateHolder.appendLog(
+                LogLevel.INFO,
+                "Auto Mode [Live Race]: starting Non-Auto/Direct engine (:vpn_racer) || Auto Mode engine (:vpn) simultaneously — fastest wins!",
+            )
+            launchDirectRacerOnly(
+                ctx = ctx,
+                directSettings = directManualSettings,
+                raceSessionId = raceSessionId,
+            )
+
+            // Helper: checks if Engine 1 (Non-Auto / Direct) ALREADY won while Auto Mode was scanning/preparing!
+            fun finishIfDirectRacerWon(): Boolean {
+                if (telemetry.value.status == TunnelStatus.CONNECTED && !userCancelledConnect) {
+                    val liveRegion = telemetry.value.connectedRegion.trim().uppercase()
+                    if (liveRegion.isNotBlank()) {
+                        viewModelScope.launch(Dispatchers.IO) {
+                            settingsRepository.saveLastConnectedRegion(liveRegion)
+                        }
+                    }
+                    _connectionStage.value = ConnectionStage.Connected(
+                        regionCode = liveRegion,
+                        tunnels = 1,
+                        fromCache = false,
+                        hop1Region = telemetry.value.hop1Region.trim().uppercase(),
+                    )
+                    TunnelStateHolder.appendLog(
+                        LogLevel.TUNNEL,
+                        "Auto Mode: Non-Auto / Direct engine won the live race (Country=${liveRegion.ifBlank { "AUTO" }})!",
+                    )
+                    return true
+                }
+                return false
+            }
+
             while (isActive && !userCancelledConnect) {
+                if (finishIfDirectRacerWon()) return@launch
+                var netAssessDeferred: kotlinx.coroutines.Deferred<com.example.data.NetworkQualityReport>? = null
+                var liveCachedHitsDeferred: kotlinx.coroutines.Deferred<List<com.example.model.ScannedIpResult>>? = null
+                var freshScoutDeferred: kotlinx.coroutines.Deferred<com.example.data.AutoDiscoveryResult>? = null
+                var directWinWatcher: Job? = null
                 try {
                     val currentSettings = if (round == 1 && overrideSettings != null) {
                         overrideSettings
@@ -676,52 +734,259 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                                 .orEmpty()
                         ).distinct()
 
-                    val totalThreads = profile.probeThreads.coerceIn(80, 128)
+                    val initialScanThreads = profile.probeThreads.coerceIn(64, 128)
+                    val bgScoutScanned = AtomicInteger(0)
+                    val bgScoutTotal = AtomicInteger(profile.akamaiSampleCount.coerceIn(130, 180))
+                    val bgScoutFound = AtomicInteger(0)
+                    val bgScoutBestMs = java.util.concurrent.atomic.AtomicLong(0L)
+                    val useCacheThisRound = round == 1 && !bypassAutoCache && cachedIps.isNotEmpty()
+                    val showingFreshScan = java.util.concurrent.atomic.AtomicBoolean(false)
                     val explicitUserRegion = currentSettings.egressRegion.trim().uppercase()
                     val isDoubleHop = currentSettings.isDoubleHopActive
-                    lastConnectedFromCache = false
 
+                    // Instant cancellation watcher: if Engine 1 (Non-Auto / Direct) connects during
+                    // Pool A/B scanning or NetCheck, abort all scanning immediately!
+                    directWinWatcher = launch(Dispatchers.IO) {
+                        telemetry.collect { state ->
+                            if (state.status == TunnelStatus.CONNECTED && !userCancelledConnect) {
+                                netAssessDeferred?.cancel()
+                                liveCachedHitsDeferred?.cancel()
+                                freshScoutDeferred?.cancel()
+                            }
+                        }
+                    }
+
+                    _connectionStage.value = if (useCacheThisRound) {
+                        ConnectionStage.CheckingCacheIps(
+                            ipCount = cachedIps.size,
+                            bgScoutThreads = initialScanThreads,
+                        )
+                    } else {
+                        ConnectionStage.AssessingNetwork()
+                    }
+
+                    val upgradedSni = (
+                        FrontingCdnProvider.AKAMAI.iranSniPresets.take(4) +
+                            listOf("EMPTY", "www.adobe.com", "www.apple.com", "www.microsoft.com")
+                        ).distinct().joinToString(",")
+                    val probeSniForCache = FrontingIpScanner.firstValidSni(
+                        cached?.frontingSniDomain.orEmpty(),
+                        FrontingCdnProvider.AKAMAI.defaultSni,
+                    )
+
+                    // Pool A: fast-verify cached/saved clean Akamai IPs on Round 1
+                    if (useCacheThisRound) {
+                        liveCachedHitsDeferred = async(Dispatchers.IO) {
+                            kotlinx.coroutines.withTimeoutOrNull(750L) {
+                                AutoModeOptimizer.probeCachedIpsFast(
+                                    ips = cachedIps,
+                                    provider = FrontingCdnProvider.AKAMAI,
+                                    sniDomain = probeSniForCache,
+                                    emptySni = cached?.frontingEmptySni ?: false,
+                                    context = ctx,
+                                )
+                            }.orEmpty()
+                        }
+                    }
+
+                    if (round == 1 && useCacheThisRound && isActive && !userCancelledConnect) {
+                        val liveCachedHits = runCatching { liveCachedHitsDeferred?.await() }.getOrNull().orEmpty()
+                        if (finishIfDirectRacerWon()) return@launch
+                        if (!isActive || userCancelledConnect) return@launch
+
+                        val liveIpList = liveCachedHits.map { it.ip }
+                        val bestCachedMs = liveCachedHits.firstOrNull()?.latencyMs ?: 0L
+                        if (liveIpList.isNotEmpty()) {
+                            if (scanJob?.isActive != true) {
+                                _scanProgress.value = IpScanProgress(
+                                    isScanning = false,
+                                    scannedCount = cachedIps.size,
+                                    totalCount = cachedIps.size,
+                                    cleanCount = liveCachedHits.size,
+                                    currentIp = "",
+                                    results = liveCachedHits,
+                                )
+                            }
+                            val baseCached = cached ?: CachedAutoStrategy.fromSettings(
+                                name = "Cached Akamai Clean IPs",
+                                s = currentSettings,
+                                connectedRegion = preferredRegion,
+                            )
+                            val refinedCached = baseCached.copy(
+                                domainFrontingEnabled = true,
+                                ipFrontingEnabled = true,
+                                multiConnectionEnabled = false,
+                                multiConnectionCount = 1,
+                                frontingSniDomain = upgradedSni,
+                                frontingCleanIp = liveIpList.joinToString("\n"),
+                                tunnelProtocolPreset = TunnelProtocolPreset.AUTO,
+                                networkLatencyMultiplier = AutoModeOptimizer.MAX_LATENCY_MULTIPLIER,
+                                disableTimeouts = false,
+                            )
+                            val phaseSettings = refinedCached.applyTo(
+                                baseSettings = currentSettings,
+                                regionOverride = explicitUserRegion,
+                            ).copy(
+                                multiConnectionEnabled = false,
+                                multiConnectionCount = 1,
+                                muxConcurrency = 8,
+                            )
+
+                            val uiRegionCode = if (isDoubleHop) "" else explicitUserRegion
+                            _connectionStage.value = ConnectionStage.ConnectingCached(
+                                regionCode = uiRegionCode,
+                                ipCount = liveIpList.size,
+                                tunnels = 1,
+                                timeoutSec = 14,
+                                bgScoutFound = liveIpList.size,
+                                bgScoutThreads = initialScanThreads,
+                            )
+                            TunnelStateHolder.appendLog(
+                                LogLevel.INFO,
+                                "Auto Mode [Pool A R1]: launching cached Akamai (${liveIpList.size} live IPs • ${bestCachedMs}ms) in parallel with Direct Racer…",
+                            )
+                            TunnelStateHolder.updateStatus(TunnelStatus.CONNECTING)
+                            launchVpnWithSettings(
+                                ctx = ctx,
+                                effectiveSettings = phaseSettings,
+                                autoStrategyTag = "PoolA[${if (isDoubleHop) "Hop1:AUTO" else explicitUserRegion.ifBlank { "ANY" }}]",
+                                raceSessionId = raceSessionId,
+                                keepDirectRacerAlive = true,
+                            )
+
+                            when (awaitAutoAttemptOutcome(timeoutMs = 14_000L)) {
+                                AutoAttemptOutcome.CONNECTED -> {
+                                    lastConnectedFromCache = true
+                                    val liveRegion = telemetry.value.connectedRegion.trim().uppercase()
+                                        .ifBlank { explicitUserRegion }
+                                    val winCache = CachedAutoStrategy.fromSettings(
+                                        name = "Akamai Cached",
+                                        s = phaseSettings,
+                                        connectedRegion = liveRegion,
+                                    )
+                                    viewModelScope.launch(Dispatchers.IO) {
+                                        settingsRepository.saveLastSuccessfulAutoStrategy(winCache)
+                                        if (liveRegion.isNotBlank()) {
+                                            settingsRepository.saveLastConnectedRegion(liveRegion)
+                                        }
+                                    }
+                                    _connectionStage.value = ConnectionStage.Connected(
+                                        regionCode = liveRegion,
+                                        tunnels = 1,
+                                        fromCache = true,
+                                        hop1Region = telemetry.value.hop1Region.trim().uppercase(),
+                                    )
+                                    TunnelStateHolder.appendLog(
+                                        LogLevel.TUNNEL,
+                                        "Auto Mode: connected on Pool A (Country=${liveRegion.ifBlank { "AUTO" }}).",
+                                    )
+                                    return@launch
+                                }
+                                AutoAttemptOutcome.CANCELLED -> return@launch
+                                AutoAttemptOutcome.FAILED_OR_TIMEOUT -> {
+                                    TunnelStateHolder.appendLog(
+                                        LogLevel.INFO,
+                                        "Auto Mode: Pool A did not establish; escalating to live Akamai scan while Direct Racer continues…",
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (finishIfDirectRacerWon()) return@launch
+                    if (!isActive || userCancelledConnect) return@launch
+                    lastConnectedFromCache = false
+                    showingFreshScan.set(true)
+
+                    // Assess network quality & run Pool B Akamai scan + real Psiphon cluster check + Anti-DPI benchmark
+                    _connectionStage.value = ConnectionStage.AssessingNetwork()
+                    netAssessDeferred = async(Dispatchers.IO) {
+                        AutoModeOptimizer.assessNetworkQuality(ctx, currentSettings)
+                    }
+                    val netReport = runCatching { netAssessDeferred?.await() }.getOrNull()
+                    if (finishIfDirectRacerWon()) return@launch
+                    if (!isActive || userCancelledConnect) return@launch
+
+                    val effectiveScanThreads = (netReport?.recommendedScanThreads ?: profile.probeThreads).coerceIn(64, 128)
+                    if (netReport != null) {
+                        TunnelStateHolder.appendLog(
+                            LogLevel.INFO,
+                            "Auto Mode [NetCheck R$round]: ${netReport.summaryLine()}",
+                        )
+                        if (netReport.grade == NetworkQualityGrade.OFFLINE) {
+                            _connectionStage.value = ConnectionStage.Retrying(
+                                round = round,
+                                reason = "Offline",
+                            )
+                            TunnelStateHolder.appendLog(
+                                LogLevel.WARN,
+                                "Auto Mode [R$round]: network appears offline; waiting 4s and re-checking…",
+                            )
+                            delay(4_000L)
+                            round++
+                            continue
+                        }
+                    }
+
+                    val useIranSniFocusThisRound = round >= 2 && round % 2 == 0
                     _connectionStage.value = ConnectionStage.ScanningAkamai(
                         scanned = 0,
-                        total = profile.akamaiSampleCount.coerceIn(130, 180),
+                        total = bgScoutTotal.get(),
                         cleanFound = 0,
-                        threads = totalThreads,
+                        threads = effectiveScanThreads,
                         bestLatencyMs = 0L,
                     )
                     TunnelStateHolder.appendLog(
                         LogLevel.INFO,
-                        "Auto Mode [Dual-Track R$round]: racing Track A (Anti-DPI → IPs) || Track B (IPs → Anti-DPI on top best-ping IPs) on ${totalThreads}T…",
+                        "Auto Mode [Pool B R$round]: scanning Akamai IPs, Psiphon cluster Host, BuiltWith Iran SNIs & Anti-DPI on ${effectiveScanThreads}T (Direct Racer live in parallel)…",
                     )
 
-                    val discovery = AutoModeOptimizer.discoverDualTrackStrategies(
-                        context = ctx,
-                        baseSettings = currentSettings,
-                        cachedSeedIps = cachedIps,
-                        preferAlternateCdns = round >= 2 && round % 2 == 0,
-                        onScanProgress = { scanned, total, cleanFound, threads, bestMs, liveHits ->
-                            if (scanJob?.isActive != true) {
-                                _scanProgress.value = IpScanProgress(
-                                    isScanning = scanned < total,
-                                    scannedCount = scanned,
-                                    totalCount = total,
-                                    cleanCount = cleanFound,
-                                    currentIp = liveHits.firstOrNull()?.ip.orEmpty(),
-                                    results = liveHits,
-                                )
-                            }
-                            _connectionStage.value = ConnectionStage.ScanningAkamai(
-                                scanned = scanned,
-                                total = total,
-                                cleanFound = cleanFound,
-                                threads = threads,
-                                bestLatencyMs = bestMs,
-                            )
-                        },
-                    )
+                    freshScoutDeferred = async(Dispatchers.IO) {
+                        AutoModeOptimizer.discoverRankedStrategies(
+                            context = ctx,
+                            baseSettings = currentSettings,
+                            networkReport = netReport,
+                            preferAlternateCdns = useIranSniFocusThisRound,
+                            onScanProgress = { scanned, total, cleanFound, threads, bestMs, liveHits ->
+                                bgScoutScanned.set(scanned)
+                                bgScoutTotal.set(total)
+                                bgScoutFound.set(cleanFound)
+                                bgScoutBestMs.set(bestMs)
+                                if (scanJob?.isActive != true) {
+                                    _scanProgress.value = IpScanProgress(
+                                        isScanning = scanned < total,
+                                        scannedCount = scanned,
+                                        totalCount = total,
+                                        cleanCount = cleanFound,
+                                        currentIp = liveHits.firstOrNull()?.ip.orEmpty(),
+                                        results = liveHits,
+                                    )
+                                }
+                                if (showingFreshScan.get() && telemetry.value.status != TunnelStatus.CONNECTED) {
+                                    _connectionStage.value = ConnectionStage.ScanningAkamai(
+                                        scanned = scanned,
+                                        total = total,
+                                        cleanFound = cleanFound,
+                                        threads = threads,
+                                        bestLatencyMs = bestMs,
+                                    )
+                                }
+                            },
+                        )
+                    }
+
+                    val discovery = runCatching { freshScoutDeferred?.await() }.getOrNull()
+                    if (finishIfDirectRacerWon()) return@launch
                     if (!isActive || userCancelledConnect) return@launch
+                    if (discovery == null) {
+                        round++
+                        delay(500L)
+                        continue
+                    }
 
-                    // Brief socket-flush pause after Dual-Track discovery so Psiphon starts on a clean NAT table
+                    // Brief settle pause after scan sockets close
                     delay(220L)
+                    if (finishIfDirectRacerWon()) return@launch
                     if (!isActive || userCancelledConnect) return@launch
 
                     val strategies = discovery.strategies.map { st ->
@@ -760,20 +1025,19 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                         viewModelScope.launch(Dispatchers.IO) {
                             settingsRepository.syncWinningAutoStrategyToSettings(topCached)
                         }
-                        val trackInfo = discovery.winningTrackSummary.ifBlank {
-                            val dpiInfo = discovery.optimalDpiProfile?.let {
-                                "DPI=${it.shortLabel()} (${it.latencyMs}ms)"
-                            }.orEmpty()
-                            "${top.name} | ActiveIPs=${top.discoveredCleanIps} | BestPing=${top.scoreMs}ms $dpiInfo"
-                        }
+                        val dpiInfo = discovery.optimalDpiProfile?.let {
+                            " | DPI=${it.shortLabel()} (${it.latencyMs}ms)"
+                        }.orEmpty()
+                        val clusterCount = discovery.discoveredHits.count { it.isClusterMatch }
                         TunnelStateHolder.appendLog(
                             LogLevel.TUNNEL,
-                            "Auto Mode [Dual-Track R$round] winner: $trackInfo",
+                            "Auto Mode [Pool B R$round] ready: ${top.name} | ActiveIPs=${top.discoveredCleanIps} (Cluster=$clusterCount) | BestPing=${top.scoreMs}ms$dpiInfo",
                         )
                     }
 
-                    val baseAttemptTimeoutMs = 16_000L
+                    val baseAttemptTimeoutMs = maxOf(netReport?.recommendedAttemptTimeoutMs ?: 15_000L, 15_000L)
                     for ((index, strategy) in strategies.withIndex()) {
+                        if (finishIfDirectRacerWon()) return@launch
                         if (!isActive || userCancelledConnect) return@launch
                         val isLastStrategy = index == strategies.lastIndex
 
@@ -784,6 +1048,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                         }
 
                         for ((regIdx, targetRegion) in regionAttempts.withIndex()) {
+                            if (finishIfDirectRacerWon()) return@launch
                             if (!isActive || userCancelledConnect) return@launch
                             val isFinalInRound = isLastStrategy && regIdx == regionAttempts.lastIndex
                             val attemptSettings = strategy.settings.copy(
@@ -808,18 +1073,20 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
 
                             TunnelStateHolder.appendLog(
                                 LogLevel.INFO,
-                                "Auto Mode [R$round • ${index + 1}/${strategies.size}]: ${strategy.name} | ActiveIPs=${attemptSettings.parsedCleanFrontingIps().size} | DPI=${attemptSettings.dpiEvasionMode.name} | $regionLogLabel (${strategy.scoreMs}ms)",
+                                "Auto Mode [R$round • ${index + 1}/${strategies.size}]: ${strategy.name} | ActiveIPs=${attemptSettings.parsedCleanFrontingIps().size} | DPI=${attemptSettings.dpiEvasionMode.name} | $regionLogLabel (racing || Direct Racer)",
                             )
                             TunnelStateHolder.updateStatus(TunnelStatus.CONNECTING)
                             launchVpnWithSettings(
                                 ctx = ctx,
                                 effectiveSettings = attemptSettings,
                                 autoStrategyTag = "R$round:${strategy.name} [$regionTag]",
+                                raceSessionId = raceSessionId,
+                                keepDirectRacerAlive = true,
                             )
 
                             val attemptTimeoutMs = when {
-                                isFinalInRound -> baseAttemptTimeoutMs + 2_000L
-                                targetRegion.isNotBlank() && !isDoubleHop -> 14_000L
+                                isFinalInRound -> baseAttemptTimeoutMs + 3_000L
+                                targetRegion.isNotBlank() && !isDoubleHop -> (baseAttemptTimeoutMs - 1_000L).coerceAtLeast(12_000L)
                                 else -> baseAttemptTimeoutMs
                             }
 
@@ -848,13 +1115,11 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                                     )
                                     TunnelStateHolder.appendLog(
                                         LogLevel.TUNNEL,
-                                        "Auto Mode: connected on Round $round (${strategy.name} | ActiveIPs=${attemptSettings.parsedCleanFrontingIps().size} | Country=${actualRegion.ifBlank { "AUTO" }}).",
+                                        "Auto Mode: connected on Round $round (${strategy.name} | Country=${actualRegion.ifBlank { "AUTO" }}).",
                                     )
                                     return@launch
                                 }
-                                AutoAttemptOutcome.CANCELLED -> {
-                                    return@launch
-                                }
+                                AutoAttemptOutcome.CANCELLED -> return@launch
                                 AutoAttemptOutcome.FAILED_OR_TIMEOUT -> {
                                     if (targetRegion.isNotBlank() && !isDoubleHop) {
                                         TunnelStateHolder.appendLog(
@@ -867,22 +1132,28 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                         }
                     }
 
-                    // All strategies in this round failed — refresh Dual-Track scan on next round automatically.
+                    // All Auto strategies in this round failed — refresh Akamai scan while Direct Racer keeps racing!
                     AutoModeOptimizer.clearPrescanCache()
                     round++
-                    val cooldownMs = if (discovery.discoveredHits.isNotEmpty()) 3_000L else 6_000L
+                    val isThrottled = netReport != null && (netReport.grade == NetworkQualityGrade.POOR || netReport.packetLossPercent >= 60)
+                    val cooldownMs = when {
+                        isThrottled -> 6_000L
+                        discovery.discoveredHits.isNotEmpty() -> 2_500L
+                        else -> 4_000L
+                    }
                     _connectionStage.value = ConnectionStage.Retrying(
                         round = round,
-                        reason = if (discovery.discoveredHits.isEmpty()) "Refreshing Akamai IPs & Anti-DPI" else "Retrying Round $round",
+                        reason = if (isThrottled) "Carrier cooldown (${cooldownMs / 1000}s)" else "Retrying Round $round",
                     )
                     TunnelStateHolder.appendLog(
                         LogLevel.WARN,
-                        "Auto Mode: Round ${round - 1} missed — waiting ${cooldownMs / 1000}s before Dual-Track Round $round…",
+                        "Auto Mode: Round ${round - 1} missed — waiting ${cooldownMs / 1000}s before Round $round (Direct Racer stays active)…",
                     )
                     delay(cooldownMs)
                 } catch (_: CancellationException) {
                     return@launch
                 } catch (e: Exception) {
+                    if (finishIfDirectRacerWon()) return@launch
                     AutoModeOptimizer.clearPrescanCache()
                     round++
                     _connectionStage.value = ConnectionStage.Retrying(
@@ -894,6 +1165,11 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                         "Auto Mode encountered error (${e.message}); retrying automatically (Round $round)…",
                     )
                     delay(600L)
+                } finally {
+                    directWinWatcher?.cancel()
+                    netAssessDeferred?.cancel()
+                    liveCachedHitsDeferred?.cancel()
+                    freshScoutDeferred?.cancel()
                 }
             }
         }
@@ -955,12 +1231,101 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    private suspend fun launchDirectRacerOnly(
+        ctx: Application,
+        directSettings: PhoenixSettings,
+        raceSessionId: Long,
+    ) {
+        val (bootstrap, racerPaths, hop2IpcPaths) = kotlinx.coroutines.coroutineScope {
+            val bootstrapDef = async(Dispatchers.Default) {
+                PsiphonConfigBuilder.analyzeBootstrapReadiness(ctx, directSettings)
+            }
+            val configDef = async(Dispatchers.Default) {
+                PsiphonConfigBuilder.buildDirectRacerConfigJson(ctx, directSettings)
+            }
+            val entriesDef = async(Dispatchers.Default) {
+                PsiphonConfigBuilder.resolveEffectiveServerEntries(
+                    context = ctx,
+                    settings = directSettings,
+                )
+            }
+            val hop2Def = if (directSettings.psiphonInPsiphonEnabled) {
+                async(Dispatchers.Default) {
+                    val userSocks = directSettings.localSocksPort.takeIf { it in 1024..65535 } ?: 23080
+                    val userHttp = directSettings.localHttpPort.takeIf { it in 1024..65535 && it != userSocks } ?: (userSocks + 1)
+                    val (_, racerHttp) = PsiphonConfigBuilder.resolveRacerPorts(userSocks, userHttp)
+                    val h2Config = PsiphonConfigBuilder.buildHop2ConfigJson(ctx, directSettings, racerHttp)
+                    val h2Entries = PsiphonConfigBuilder.resolveRawUnfrontedServerEntries(ctx, directSettings)
+                    PsiphonConfigBuilder.writeHop2IpcPayloadFiles(ctx, h2Config, h2Entries)
+                }
+            } else {
+                null
+            }
+            val rPaths = PsiphonConfigBuilder.writeRacerIpcPayloadFiles(
+                context = ctx,
+                configJson = configDef.await(),
+                serverEntries = entriesDef.await(),
+            )
+            Triple(bootstrapDef.await(), rPaths, hop2Def?.await())
+        }
+        _bootstrapStatus.value = bootstrap
+
+        val attemptId = attemptIdCounter.incrementAndGet()
+        activeAttemptId = attemptId
+
+        val intent = Intent(ctx, PhoenixVpnService::class.java).apply {
+            action = PhoenixVpnService.ACTION_START_DIRECT_RACE
+            putExtra(PhoenixVpnIpc.EXTRA_HAS_BOOTSTRAP_SERVERS, bootstrap.isReady)
+            putExtra(PhoenixVpnIpc.EXTRA_PER_APP_MODE, directSettings.perAppMode.name)
+            putStringArrayListExtra(
+                PhoenixVpnIpc.EXTRA_SELECTED_PACKAGES,
+                ArrayList(directSettings.selectedPackages),
+            )
+            putExtra(PhoenixVpnIpc.EXTRA_LAN_PROXY_ENABLED, directSettings.lanProxyEnabled)
+            putExtra(PhoenixVpnIpc.EXTRA_SOCKS_PORT, directSettings.localSocksPort)
+            putExtra(PhoenixVpnIpc.EXTRA_HTTP_PORT, directSettings.localHttpPort)
+            putExtra(PhoenixVpnIpc.EXTRA_EGRESS_REGION, directSettings.egressRegion)
+            putExtra(PhoenixVpnIpc.EXTRA_UPSTREAM_ENABLED, directSettings.upstreamProxyEnabled)
+            putExtra(PhoenixVpnIpc.EXTRA_PSIPHON_IN_PSIPHON, directSettings.psiphonInPsiphonEnabled)
+            if (hop2IpcPaths != null) {
+                putExtra(PhoenixVpnIpc.EXTRA_HOP2_CONFIG_FILE_PATH, hop2IpcPaths.configFilePath)
+                putExtra(PhoenixVpnIpc.EXTRA_HOP2_ENTRIES_FILE_PATH, hop2IpcPaths.serverEntriesFilePath)
+            }
+            putExtra(PhoenixVpnIpc.EXTRA_PSIPHON_CLOUDFLARE, directSettings.psiphonCloudflareEnabled)
+            putExtra(PhoenixVpnIpc.EXTRA_CF_WORKER_URL, directSettings.cfWorkerUrl)
+            putExtra(PhoenixVpnIpc.EXTRA_CF_WORKER_SECRET, directSettings.cfWorkerSecret)
+            putExtra(PhoenixVpnIpc.EXTRA_CF_CLEAN_IP, directSettings.cfCleanIp)
+            putExtra(PhoenixVpnIpc.EXTRA_CF_PROXYIP_DOMAIN, directSettings.cfProxyIpDomain)
+            putExtra(PhoenixVpnIpc.EXTRA_CF_SELECTED_COUNTRY, directSettings.cfSelectedCountry)
+            putExtra(PhoenixVpnIpc.EXTRA_CF_SELECTED_PROXY_IP, directSettings.cfSelectedProxyIp)
+            putExtra(PhoenixVpnIpc.EXTRA_CF_NAT64_PRESET, directSettings.cfNat64Preset.key)
+            putExtra(PhoenixVpnIpc.EXTRA_MUX_ENABLED, directSettings.muxEnabled)
+            putExtra(PhoenixVpnIpc.EXTRA_MUX_CONCURRENCY, directSettings.muxConcurrency)
+            putExtra(PhoenixVpnIpc.EXTRA_DPI_EVASION_MODE, directSettings.dpiEvasionMode.key)
+            putExtra(PhoenixVpnIpc.EXTRA_DPI_FRAGMENT_SIZE, directSettings.dpiFragmentSize)
+            putExtra(PhoenixVpnIpc.EXTRA_DPI_JITTER_MS, directSettings.dpiFragmentJitterMs)
+            putExtra(PhoenixVpnIpc.EXTRA_DPI_MULTI_RACE, false)
+            putExtra(PhoenixVpnIpc.EXTRA_NOTIFICATION_FLAG_ICON, directSettings.notificationFlagIconEnabled)
+            putExtra(PhoenixVpnIpc.EXTRA_FRONTING_SUMMARY, "DirectRacer(Non-Auto)")
+            putExtra(PhoenixVpnIpc.EXTRA_ATTEMPT_ID, attemptId)
+            putExtra(PhoenixVpnIpc.EXTRA_RACER_CONFIG_FILE_PATH, racerPaths.configFilePath)
+            putExtra(PhoenixVpnIpc.EXTRA_RACER_ENTRIES_FILE_PATH, racerPaths.serverEntriesFilePath)
+            putExtra(PhoenixVpnIpc.EXTRA_RACE_SESSION_ID, raceSessionId)
+            putExtra(PhoenixVpnIpc.EXTRA_KEEP_DIRECT_RACER_ALIVE, true)
+        }
+        withContext(Dispatchers.Main) {
+            ContextCompat.startForegroundService(ctx, intent)
+        }
+    }
+
     private suspend fun launchVpnWithSettings(
         ctx: Application,
         effectiveSettings: PhoenixSettings,
         autoStrategyTag: String?,
         prioritizedRegions: List<String> = emptyList(),
         prioritizedServerIps: List<String> = emptyList(),
+        raceSessionId: Long = 0L,
+        keepDirectRacerAlive: Boolean = false,
     ) {
         // Build Hop 1 (and optional Hop 2 for Psiphon-in-Psiphon) config JSON & entries concurrently
         val (bootstrap, ipcPaths, hop2IpcPaths) = kotlinx.coroutines.coroutineScope {
@@ -1069,18 +1434,15 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
             putExtra(PhoenixVpnIpc.EXTRA_DPI_EVASION_MODE, effectiveSettings.dpiEvasionMode.key)
             putExtra(PhoenixVpnIpc.EXTRA_DPI_FRAGMENT_SIZE, effectiveSettings.dpiFragmentSize)
             putExtra(PhoenixVpnIpc.EXTRA_DPI_JITTER_MS, effectiveSettings.dpiFragmentJitterMs)
-            // Strictly enforce the exact winning Anti-DPI mode benchmarked by the Dual-Track engine
-            // (do NOT dilute ANF/TSFI/STEALTH 8B by rotating 1/3 of sockets back to OFF).
-            putExtra(
-                PhoenixVpnIpc.EXTRA_DPI_MULTI_RACE,
-                false,
-            )
+            putExtra(PhoenixVpnIpc.EXTRA_DPI_MULTI_RACE, false)
             putExtra(
                 PhoenixVpnIpc.EXTRA_NOTIFICATION_FLAG_ICON,
                 effectiveSettings.notificationFlagIconEnabled,
             )
             putExtra(PhoenixVpnIpc.EXTRA_FRONTING_SUMMARY, frontingSummary)
             putExtra(PhoenixVpnIpc.EXTRA_ATTEMPT_ID, attemptId)
+            putExtra(PhoenixVpnIpc.EXTRA_RACE_SESSION_ID, raceSessionId)
+            putExtra(PhoenixVpnIpc.EXTRA_KEEP_DIRECT_RACER_ALIVE, keepDirectRacerAlive)
         }
         withContext(Dispatchers.Main) {
             ContextCompat.startForegroundService(ctx, intent)
