@@ -54,6 +54,7 @@ class SettingsRepository(private val context: Context) {
         val LAST_SUCCESSFUL_AUTO_STRATEGY_JSON = stringPreferencesKey("last_successful_auto_strategy_json")
         val LAST_CONNECTED_REGION = stringPreferencesKey("last_connected_region")
         val LAST_CONNECT_DURATION_MS = longPreferencesKey("last_connect_duration_ms")
+        val SAVED_SUCCESSFUL_IPS = stringPreferencesKey("saved_successful_ips")
         val LANGUAGE_PREF = stringPreferencesKey("language_preference")
         val THEME_MODE = stringPreferencesKey("theme_mode")
         val COLOR_PALETTE = stringPreferencesKey("color_palette")
@@ -376,10 +377,62 @@ class SettingsRepository(private val context: Context) {
         }
     }
 
+    suspend fun getSavedSuccessfulIps(): List<String> {
+        return context.phoenixDataStore.data.map { prefs ->
+            val raw = prefs[Keys.SAVED_SUCCESSFUL_IPS].orEmpty()
+            raw.split(',', '\n', ';', ' ')
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+        }.first()
+    }
+
+    /**
+     * Persists scanned clean IPs from a successful connection into durable storage, promoting the
+     * newly proven IPs to the front of the list while retaining previously proven IPs up to [maxStored].
+     * Never overwrites existing saved IPs with an empty list.
+     */
+    suspend fun recordSuccessfulScannedIps(
+        winningIps: List<String>,
+        provider: FrontingCdnProvider = FrontingCdnProvider.AKAMAI,
+        syncFrontingEnabled: Boolean = true,
+        maxStored: Int = 80,
+    ): List<String> {
+        val fresh = winningIps.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (fresh.isEmpty()) return getSavedSuccessfulIps()
+        var mergedResult: List<String> = fresh
+        context.phoenixDataStore.edit { prefs ->
+            val existingBank = prefs[Keys.SAVED_SUCCESSFUL_IPS].orEmpty()
+                .split(',', '\n', ';', ' ')
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+            val existingFronting = prefs[Keys.FRONTING_CLEAN_IP].orEmpty()
+                .split(',', '\n', ';', ' ')
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+            val merged = (fresh + existingBank + existingFronting)
+                .distinct()
+                .take(maxStored.coerceIn(16, 128))
+            mergedResult = merged
+            val serialized = merged.joinToString("\n")
+            prefs[Keys.SAVED_SUCCESSFUL_IPS] = serialized
+            prefs[Keys.FRONTING_CLEAN_IP] = serialized
+            prefs[Keys.FRONTING_CDN_PROVIDER] = provider.name
+            if (syncFrontingEnabled) {
+                prefs[Keys.IP_FRONTING_ENABLED] = true
+                if (merged.size >= 2) {
+                    prefs[Keys.MULTI_CONNECTION_ENABLED] = true
+                }
+            }
+        }
+        return mergedResult
+    }
+
     suspend fun clearLastSuccessfulAutoStrategy() {
         context.phoenixDataStore.edit {
             it.remove(Keys.LAST_SUCCESSFUL_AUTO_STRATEGY_JSON)
             it.remove(Keys.LAST_CONNECTED_REGION)
+            it.remove(Keys.SAVED_SUCCESSFUL_IPS)
         }
     }
 

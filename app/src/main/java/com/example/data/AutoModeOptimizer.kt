@@ -172,8 +172,8 @@ object AutoModeOptimizer {
             cacheVerifyDispatcherRef?.let { return it }
             val seq = AtomicInteger(0)
             val exec = ThreadPoolExecutor(
-                16,
                 24,
+                48,
                 45L,
                 TimeUnit.SECONDS,
                 java.util.concurrent.LinkedBlockingQueue(),
@@ -530,7 +530,7 @@ object AutoModeOptimizer {
         emptySni: Boolean,
         context: Context? = null,
     ): List<ScannedIpResult> {
-        val distinctIps = ips.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(32)
+        val distinctIps = ips.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(64)
         if (distinctIps.isEmpty()) return emptyList()
 
         val dispatcher = getCacheVerifyDispatcher()
@@ -551,7 +551,7 @@ object AutoModeOptimizer {
         val liveHits = ConcurrentLinkedQueue<ScannedIpResult>()
         val completed = AtomicInteger(0)
         val startMs = System.currentTimeMillis()
-        val fastTarget = distinctIps.size.coerceAtMost(6)
+        val fastTarget = distinctIps.size.coerceAtMost(8)
 
         val activeSockets = ConcurrentHashMap.newKeySet<Socket>()
         try {
@@ -578,7 +578,7 @@ object AutoModeOptimizer {
                             delay(25L)
                             val found = liveHits.size
                             val elapsed = System.currentTimeMillis() - startMs
-                            if (found >= fastTarget || (elapsed >= 220L && found >= 2)) {
+                            if (found >= fastTarget || (elapsed >= 250L && found >= 3) || (elapsed >= 450L && found >= 1)) {
                                 jobs.forEach { it.cancel() }
                                 activeSockets.forEach { sock -> runCatching { sock.close() } }
                                 break
