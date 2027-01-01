@@ -156,7 +156,6 @@ interface PhoenixStrings {
     val useTopCleanIpsBtn: String
     val cdnProviderLabel: String
     val sniDomainLabel: String
-    val emptySniFastlyLabel: String
     val meekFrontingHostLabel: String
     val cleanFrontingIpLabel: String
     val customCidrOptionalLabel: String
@@ -173,10 +172,6 @@ interface PhoenixStrings {
     val uploadTestingLabel: String
     val uploadFailedLabel: String
     val scanTipAkamai: String
-    val scanTipFastly: String
-    val scanTipAzure: String
-    val scanTipCloudFront: String
-    val scanTipGoogleCdn: String
     val importCleanIpsBtn: String
     val cleanIpsImportedToast: String
     // Tunnel Protocol & TLS Tuning

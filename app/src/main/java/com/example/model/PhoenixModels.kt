@@ -184,112 +184,51 @@ enum class FrontingCdnProvider(
     val label: String,
     val defaultSni: String,
     val sniPresets: List<String>,
+    val iranSniPresets: List<String>,
     val priorityCidrs: List<String>,
     val allCidrs: List<String>,
 ) {
     AKAMAI(
         label = "Akamai",
         defaultSni = "www.adobe.com",
-        sniPresets = listOf("www.adobe.com", "www.apple.com", "www.microsoft.com", "www.nvidia.com"),
+        sniPresets = listOf(
+            "www.adobe.com",
+            "www.apple.com",
+            "www.microsoft.com",
+            "www.nvidia.com",
+        ),
+        // Live Akamai Iran domains from BuiltWith (trends.builtwith.com/websitelist/Akamai/Iran)
+        iranSniPresets = listOf(
+            "karangmotor.ir",
+            "adco.ir",
+            "niazstock.ir",
+            "niktik.com",
+            "iranarzdigital.com",
+            "beedigimahal.ir",
+            "iran-tecnoceramic.com",
+            "titrazh.net",
+            "academyapply.com",
+            "iran89.com",
+            "aligivshadi.ir",
+            "amitismedtour.com",
+            "dornatech.ir",
+            "nobody999.ir",
+            "goosfandnabashim.ir",
+            "rbmk2.ir",
+            "kianfood.com",
+            "kgchem.ir",
+            "navnegar.ir",
+            "gamsteel.co",
+        ),
         priorityCidrs = AkamaiIpRanges.PRIORITY_CIDRS,
         allCidrs = AkamaiIpRanges.ALL_CIDRS,
-    ),
-    FASTLY(
-        label = "Fastly",
-        defaultSni = "www.github.com",
-        sniPresets = listOf("www.github.com", "www.reddit.com", "cdn.jsdelivr.net"),
-        priorityCidrs = listOf(
-            "146.75.0.0/16",
-            "199.232.0.0/16",
-        ),
-        allCidrs = listOf(
-            "146.75.0.0/16",
-            "199.232.0.0/16",
-            "146.75.0.0/17",
-            "146.75.128.0/17",
-            "199.232.0.0/17",
-            "199.232.128.0/17",
-            "151.101.0.0/16",
-            "151.101.0.0/22",
-            "151.101.64.0/22",
-            "151.101.128.0/22",
-            "151.101.192.0/22",
-            "23.235.32.0/20",
-            "43.249.72.0/22",
-            "103.244.50.0/24",
-            "103.245.222.0/23",
-            "185.31.16.0/22",
-        ),
-    ),
-    AZURE(
-        label = "Azure CDN",
-        defaultSni = "ajax.aspnetcdn.com",
-        sniPresets = listOf("ajax.aspnetcdn.com", "www.microsoft.com", "cdn.office.net"),
-        priorityCidrs = listOf(
-            "13.107.246.0/24",
-            "13.107.213.0/24",
-            "152.199.19.0/24",
-            "152.199.21.0/24",
-        ),
-        allCidrs = listOf(
-            "13.107.246.0/24",
-            "13.107.213.0/24",
-            "13.107.42.0/24",
-            "204.79.197.0/24",
-            "152.199.19.0/24",
-            "152.199.21.0/24",
-            "152.199.0.0/16",
-            "117.18.232.0/21",
-            "117.18.237.0/24",
-            "72.21.81.0/24",
-            "93.184.215.0/24",
-            "93.184.216.0/24",
-        ),
-    ),
-    CLOUDFRONT(
-        label = "CloudFront",
-        defaultSni = "d111111abcdef8.cloudfront.net",
-        sniPresets = listOf("d111111abcdef8.cloudfront.net", "images-na.ssl-images-amazon.com", "a0.awsstatic.com"),
-        priorityCidrs = listOf(
-            "13.32.0.0/15",
-            "52.84.0.0/15",
-            "99.84.0.0/16",
-        ),
-        allCidrs = listOf(
-            "13.32.0.0/15",
-            "13.35.0.0/16",
-            "18.64.0.0/14",
-            "52.84.0.0/15",
-            "54.182.0.0/16",
-            "54.230.0.0/16",
-            "99.84.0.0/16",
-            "108.156.0.0/14",
-            "143.204.0.0/16",
-            "144.220.0.0/16",
-        ),
-    ),
-    GOOGLE_CDN(
-        label = "Google CDN",
-        defaultSni = "www.google.com",
-        sniPresets = listOf("www.google.com", "fonts.googleapis.com", "ajax.googleapis.com"),
-        priorityCidrs = listOf(
-            "142.250.0.0/15",
-            "172.217.0.0/16",
-            "216.58.192.0/19",
-        ),
-        allCidrs = listOf(
-            "142.250.0.0/15",
-            "172.217.0.0/16",
-            "216.58.192.0/19",
-            "74.125.0.0/16",
-            "34.117.0.0/16",
-            "35.190.0.0/16",
-        ),
     );
 
+    val allScanSnis: List<String>
+        get() = (sniPresets + iranSniPresets).distinct()
+
     companion object {
-        fun fromName(name: String): FrontingCdnProvider =
-            entries.firstOrNull { it.name.equals(name, ignoreCase = true) } ?: AKAMAI
+        fun fromName(name: String): FrontingCdnProvider = AKAMAI
     }
 }
 
@@ -301,6 +240,7 @@ data class ScannedIpResult(
     val httpStatus: Int,
     val serverHeader: String,
     val isClusterMatch: Boolean,
+    val matchedSni: String = "",
     val uploadSpeedKbps: Long? = null,
     val isTestingUpload: Boolean = false,
     val uploadError: String? = null,

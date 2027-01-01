@@ -58,13 +58,12 @@ class PhoenixDpiEvasionProxy(
 
         private val ANF_DSCP_CLASSES = intArrayOf(0x10, 0x00, 0x18, 0x28)
 
+        // Low-footprint 3-profile Auto Mode race: avoids 1-byte ANF micro-slice floods and includes
+        // unmanipulated Direct (OFF) for networks where stateful DPI penalizes active packet slicing.
         private val RACE_PROFILES = listOf(
-            Triple(DpiEvasionMode.FRAGMENT, 16, 0),
-            Triple(DpiEvasionMode.ANF, 2, 3),
-            Triple(DpiEvasionMode.ANF_TSFI, 2, 3),
-            Triple(DpiEvasionMode.TSFI, 16, 0),
             Triple(DpiEvasionMode.STEALTH, 16, 0),
-            Triple(DpiEvasionMode.STEALTH, 8, 1),
+            Triple(DpiEvasionMode.FRAGMENT, 16, 0),
+            Triple(DpiEvasionMode.OFF, 16, 0),
         )
 
         // Realistic browser web packet-size distribution (weights: 5/10/15/20/30/20%)
@@ -151,15 +150,37 @@ class PhoenixDpiEvasionProxy(
                     }
 
                     if (mode == DpiEvasionMode.STEALTH) {
-                        // RFC-valid TLS Record-Layer Split right across the SNI hostname:
-                        val part2Len = recordLen - splitPoint
-                        val rec1 = buildTlsHandshakeRecord(data, 5, splitPoint)
-                        val rec2 = buildTlsHandshakeRecord(data, 5 + splitPoint, part2Len)
-
-                        out.write(rec1, 0, rec1.size)
-                        out.flush()
-                        if (maxJitter > 0) sleepMicroJitter(maxJitter.coerceAtMost(2))
-                        out.write(rec2, 0, rec2.size)
+                        // RFC-valid TLS Record-Layer Split honoring fragmentSize across the SNI hostname:
+                        val sniStart = (sniRange?.first ?: (splitPoint - 6).coerceAtLeast(8)).coerceIn(8, recordLen - 8)
+                        val sniEnd = (sniRange?.last ?: (splitPoint + 6).coerceAtMost(recordLen - 4)).coerceIn(sniStart + 2, recordLen - 1)
+                        val cuts = mutableListOf<Int>()
+                        if (frag <= 12 && (sniEnd - sniStart) > frag) {
+                            // Tight multi-record TLS split right through the SNI string (3-4 RFC-valid records)
+                            var pos = (sniStart + (frag / 2).coerceAtLeast(2)).coerceIn(8, recordLen - 4)
+                            while (pos < sniEnd && cuts.size < 3) {
+                                cuts.add(pos)
+                                pos += frag.coerceAtLeast(4)
+                            }
+                        }
+                        if (cuts.isEmpty()) {
+                            cuts.add(splitPoint)
+                        }
+                        var cursor = 0
+                        for (cut in cuts) {
+                            val chunkLen = cut - cursor
+                            if (chunkLen > 0) {
+                                val rec = buildTlsHandshakeRecord(data, 5 + cursor, chunkLen)
+                                out.write(rec, 0, rec.size)
+                                out.flush()
+                                if (maxJitter > 0) sleepMicroJitter(maxJitter.coerceAtMost(2))
+                                cursor = cut
+                            }
+                        }
+                        val tailLen = recordLen - cursor
+                        if (tailLen > 0) {
+                            val tailRec = buildTlsHandshakeRecord(data, 5 + cursor, tailLen)
+                            out.write(tailRec, 0, tailRec.size)
+                        }
                         val consumed = 5 + recordLen
                         if (length > consumed) {
                             out.write(data, consumed, length - consumed)
@@ -168,16 +189,25 @@ class PhoenixDpiEvasionProxy(
                         return
                     }
 
-                    // Surgical FRAGMENT mode: slice ONLY across the SNI hostname (2-3 TCP segments total)
+                    // Surgical FRAGMENT mode honoring exact fragmentSize across the SNI hostname (2-5 TCP segments)
                     val absSniStart = (5 + (sniRange?.first ?: (splitPoint - 4).coerceAtLeast(8))).coerceIn(8, length - 4)
-                    val absSniMid = (5 + splitPoint).coerceIn(absSniStart + 1, length - 1)
+                    val absSniEnd = (5 + (sniRange?.last ?: (splitPoint + 6).coerceAtMost(recordLen - 2))).coerceIn(absSniStart + 2, length - 1)
                     out.write(data, 0, absSniStart)
                     out.flush()
-                    out.write(data, absSniStart, absSniMid - absSniStart)
-                    out.flush()
-                    if (maxJitter > 0) sleepMicroJitter(maxJitter.coerceAtMost(1))
-                    out.write(data, absSniMid, length - absSniMid)
-                    out.flush()
+                    var pos = absSniStart
+                    var sniPieces = 0
+                    while (pos < absSniEnd && sniPieces < 4) {
+                        val step = minOf(frag, absSniEnd - pos).coerceAtLeast(1)
+                        out.write(data, pos, step)
+                        out.flush()
+                        if (maxJitter > 0) sleepMicroJitter(maxJitter.coerceAtMost(2))
+                        pos += step
+                        sniPieces++
+                    }
+                    if (pos < length) {
+                        out.write(data, pos, length - pos)
+                        out.flush()
+                    }
                     return
                 }
             }
@@ -483,13 +513,15 @@ class PhoenixDpiEvasionProxy(
         pool = exec
         exec.execute { acceptLoop(server) }
 
-        val enableNoiseFlow = multiProfileRace || mode == DpiEvasionMode.TSFI || mode == DpiEvasionMode.ANF_TSFI
+        // Keep NoiseFlow OFF during Auto Mode to avoid extra background HTTPS connections that trigger
+        // carrier rate-limiters; run NoiseFlow only when the user explicitly selects TSFI or ANF_TSFI.
+        val enableNoiseFlow = !multiProfileRace && (mode == DpiEvasionMode.TSFI || mode == DpiEvasionMode.ANF_TSFI)
         if (enableNoiseFlow) {
             startTsfiNoiseFlows(exec)
         }
 
         val profileDesc = if (multiProfileRace) {
-            "mode=MULTI-RACE6x(FRAG/ANF/ANF+TSFI/TSFI/STEALTH) + NoiseFlow"
+            "mode=FAST-MATCH(${mode.name} ${fragmentSize}B/${jitterMs}ms + RACE3x, NoiseFlow=OFF)"
         } else {
             when (mode) {
                 DpiEvasionMode.ANF -> "mode=ANF(RTT-Adaptive Nested, jitter=${jitterMs.coerceIn(1, 5)}ms)"
@@ -696,9 +728,14 @@ class PhoenixDpiEvasionProxy(
         }
     }
 
+    private val effectiveRaceProfiles: List<Triple<DpiEvasionMode, Int, Int>> by lazy {
+        val primary = Triple(mode, fragmentSize.coerceIn(4, 64), jitterMs.coerceIn(0, 10))
+        (listOf(primary) + RACE_PROFILES).distinct().take(4)
+    }
+
     private fun resolveEffectiveProfile(connSeq: Long): Triple<DpiEvasionMode, Int, Int> {
         return if (multiProfileRace) {
-            RACE_PROFILES[(connSeq % RACE_PROFILES.size).toInt()]
+            effectiveRaceProfiles[(connSeq % effectiveRaceProfiles.size).toInt()]
         } else {
             Triple(mode, fragmentSize, jitterMs)
         }

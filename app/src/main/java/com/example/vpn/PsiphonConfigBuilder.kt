@@ -261,18 +261,21 @@ object PsiphonConfigBuilder {
             root.put("LimitTunnelProtocols", JSONArray(settings.tunnelProtocolPreset.psiphonProtocols))
         }
 
-        // Fast, mobile-safe Go dialer concurrency + anti-bufferbloat steady-state pool:
-        // Racing 96-128 parallel dial workers locks onto the lowest-RTT Psiphon server quickly without
-        // triggering carrier CGNAT SYN-flood drops, while capping TunnelPoolSize at 4 avoids bufferbloat.
-        val multiCount = if (settings.multiConnectionEnabled) settings.multiConnectionCount.coerceIn(2, 4) else 1
-        val muxPoolTarget = if (settings.muxEnabled) settings.muxConcurrency.coerceIn(2, 4) else 1
-        val effectivePoolSize = maxOf(multiCount, muxPoolTarget).coerceIn(1, 4)
-        if (effectivePoolSize > 1) {
-            root.put("TunnelPoolSize", effectivePoolSize)
-            root.put("ConnectionWorkerPoolSize", (effectivePoolSize * 32).coerceIn(96, 128))
+        // Calm, carrier-safe Go dialer concurrency:
+        // Strictly respect multiConnectionEnabled (do not let MUX inflate TunnelPoolSize >= 2)
+        // and keep ConnectionWorkerPoolSize low (16-28) to avoid Iranian mobile CGNAT throttling.
+        val effectivePoolSize = if (settings.multiConnectionEnabled) {
+            settings.multiConnectionCount.coerceIn(2, 4)
         } else {
-            root.put("ConnectionWorkerPoolSize", 80)
+            1
         }
+        root.put("TunnelPoolSize", effectivePoolSize)
+        val workerPoolSize = if (effectivePoolSize > 1) {
+            (effectivePoolSize * 10).coerceIn(20, 28)
+        } else {
+            16
+        }
+        root.put("ConnectionWorkerPoolSize", workerPoolSize)
 
         if (hasExplicitFrontingPatch) {
             root.remove("ServerEntrySignaturePublicKey")
@@ -384,8 +387,8 @@ object PsiphonConfigBuilder {
         if (settings.networkLatencyMultiplier > 1.05f) {
             root.put("NetworkLatencyMultiplier", settings.networkLatencyMultiplier.toDouble())
         }
-        root.put("TunnelPoolSize", 2)
-        root.put("ConnectionWorkerPoolSize", 80)
+        root.put("TunnelPoolSize", 1)
+        root.put("ConnectionWorkerPoolSize", 16)
         root.put("EmitDiagnosticNotices", false)
         root.put("EmitBytesTransferred", true)
         root.put("EmitServerAlerts", true)
@@ -556,9 +559,17 @@ object PsiphonConfigBuilder {
             emptyList()
         } else {
             settings.frontingSniDomain
-                .split(',', ';')
+                .split(',', ';', '\n')
                 .map { it.trim() }
                 .filter { it.isNotEmpty() }
+                .flatMap { token ->
+                    if (token.equals("ALL", ignoreCase = true)) {
+                        com.example.model.FrontingCdnProvider.AKAMAI.allScanSnis + "EMPTY"
+                    } else {
+                        listOf(token)
+                    }
+                }
+                .distinct()
         }
         val meekHost = settings.frontingMeekHost.trim()
 
@@ -747,6 +758,10 @@ object PsiphonConfigBuilder {
                 }
             }
         }
+        // Strip provider restriction IDs from custom-patched fronted entries so Psiphon's bundled
+        // tactics do not reject our verified clean-IP entries with "SkipServerEntry: restricted fronting provider ID".
+        json.remove("frontingProviderID")
+        json.remove("providerID")
         return json
     }
 

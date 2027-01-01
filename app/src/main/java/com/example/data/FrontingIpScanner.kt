@@ -24,7 +24,7 @@ import javax.net.ssl.SSLSocketFactory
 import kotlin.coroutines.coroutineContext
 
 data class FrontingScanConfig(
-    val provider: FrontingCdnProvider,
+    val provider: FrontingCdnProvider = FrontingCdnProvider.AKAMAI,
     val cidrs: List<String>,
     val sniDomain: String,
     val emptySni: Boolean,
@@ -33,6 +33,7 @@ data class FrontingScanConfig(
     val timeoutMs: Int = 1000,
     val concurrency: Int = 200,
     val directNetwork: Network? = null,
+    val sniCandidates: List<String> = emptyList(),
 )
 
 object FrontingIpScanner {
@@ -93,6 +94,18 @@ object FrontingIpScanner {
         return result.entries.map { it.key to it.value }
     }
 
+    fun parseSniCandidates(raw: String, fallback: String = FrontingCdnProvider.AKAMAI.defaultSni): List<String> {
+        val parsed = raw
+            .split(',', '\n', ';', ' ')
+            .map { it.trim().removePrefix("https://").removePrefix("http://").substringBefore('/').trim() }
+            .filter { it.isNotEmpty() && !it.equals("EMPTY", ignoreCase = true) && !it.equals("ALL", ignoreCase = true) }
+            .distinct()
+        return if (parsed.isNotEmpty()) parsed else listOf(fallback)
+    }
+
+    fun firstValidSni(raw: String, fallback: String = FrontingCdnProvider.AKAMAI.defaultSni): String =
+        parseSniCandidates(raw, fallback).first()
+
     fun isValidCidr(raw: String): Boolean = parseCidr(raw) != null
 
     fun scan(config: FrontingScanConfig): Flow<IpScanProgress> = channelFlow {
@@ -100,6 +113,14 @@ object FrontingIpScanner {
         if (candidates.isEmpty()) {
             send(IpScanProgress(isScanning = false, lastError = "No valid CIDR ranges selected"))
             return@channelFlow
+        }
+        val effectiveSnis = if (config.emptySni) {
+            listOf("")
+        } else if (config.sniCandidates.isNotEmpty()) {
+            config.sniCandidates.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+                .ifEmpty { parseSniCandidates(config.sniDomain, config.provider.defaultSni) }
+        } else {
+            parseSniCandidates(config.sniDomain, config.provider.defaultSni)
         }
 
         val total = candidates.size
@@ -144,10 +165,16 @@ object FrontingIpScanner {
                             val idx = nextIndex.getAndIncrement()
                             if (idx >= total) break
                             val (ip, cidr) = candidates[idx]
+                            val chosenSni = effectiveSnis[idx % effectiveSnis.size]
+                            val itemConfig = if (effectiveSnis.size > 1) {
+                                config.copy(sniDomain = chosenSni, emptySni = chosenSni.isBlank())
+                            } else {
+                                config
+                            }
                             val probed = probeFrontingIp(
                                 ip = ip,
                                 cidr = cidr,
-                                config = config,
+                                config = itemConfig,
                                 sslFactory = sslFactory,
                                 activeSockets = activeSockets,
                             )
@@ -226,7 +253,7 @@ object FrontingIpScanner {
             if (tlsBudget < 100) return null
             tcpSocket.soTimeout = tlsBudget
 
-            val sniHost = if (config.emptySni) "" else config.sniDomain.trim().ifBlank { config.provider.defaultSni }
+            val sniHost = if (config.emptySni) "" else firstValidSni(config.sniDomain, config.provider.defaultSni)
             sslSocket = sslFactory.createSocket(tcpSocket, sniHost.ifBlank { ip }, 443, true) as SSLSocket
             sslSocket.soTimeout = tlsBudget
 
@@ -273,38 +300,23 @@ object FrontingIpScanner {
                 linesRead++
             }
 
-            val isClusterMatch = when (config.provider) {
-                FrontingCdnProvider.AKAMAI -> {
-                    (statusCode in setOf(200, 301, 302, 403, 404) && !isAkamaiInvalidUrl) ||
-                        serverHeader.contains("Akamai", ignoreCase = true)
-                }
-                FrontingCdnProvider.FASTLY -> {
-                    statusCode in 200..499
-                }
-                FrontingCdnProvider.AZURE -> {
-                    statusCode in setOf(200, 301, 302, 403, 404)
-                }
-                FrontingCdnProvider.CLOUDFRONT -> {
-                    statusCode in setOf(200, 301, 302, 403, 404) || serverHeader.contains("CloudFront", ignoreCase = true)
-                }
-                FrontingCdnProvider.GOOGLE_CDN -> {
-                    statusCode in setOf(200, 301, 302, 404) || serverHeader.contains("gws", ignoreCase = true) || serverHeader.contains("ESF", ignoreCase = true)
-                }
-            }
+            val isClusterMatch = (statusCode in setOf(200, 301, 302, 403, 404) && !isAkamaiInvalidUrl) ||
+                serverHeader.contains("Akamai", ignoreCase = true)
 
             // Reject Akamai generic 400 Invalid URL when scanning with a custom meekHost
-            if (config.provider == FrontingCdnProvider.AKAMAI && statusCode == 400 && isAkamaiInvalidUrl) {
+            if (statusCode == 400 && isAkamaiInvalidUrl) {
                 return null
             }
 
             ScannedIpResult(
                 ip = ip,
                 cidr = cidr,
-                provider = config.provider,
+                provider = FrontingCdnProvider.AKAMAI,
                 latencyMs = latencyMs,
                 httpStatus = statusCode,
-                serverHeader = serverHeader.ifBlank { config.provider.label },
+                serverHeader = serverHeader.ifBlank { FrontingCdnProvider.AKAMAI.label },
                 isClusterMatch = isClusterMatch,
+                matchedSni = if (config.emptySni) "EMPTY" else sniHost,
             )
         } catch (_: Exception) {
             null
@@ -378,7 +390,7 @@ object FrontingIpScanner {
             tcpSocket.sendBufferSize = 16_384
             tcpSocket.tcpNoDelay = true
 
-            val sniHost = if (emptySni) "" else sniDomain.trim().ifBlank { provider.defaultSni }
+            val sniHost = if (emptySni) "" else firstValidSni(sniDomain, provider.defaultSni)
             sslSocket = sslFactory.createSocket(tcpSocket, sniHost.ifBlank { ip }, 443, true) as SSLSocket
             sslSocket.soTimeout = timeoutMs
 
@@ -462,7 +474,7 @@ object FrontingIpScanner {
             tcpSocket.soTimeout = timeoutMs
             tcpSocket.tcpNoDelay = true
 
-            val sniHost = if (emptySni) "" else sniDomain.trim().ifBlank { provider.defaultSni }
+            val sniHost = if (emptySni) "" else firstValidSni(sniDomain, provider.defaultSni)
             sslSocket = sslFactory.createSocket(tcpSocket, sniHost.ifBlank { ip }, 443, true) as SSLSocket
             sslSocket.soTimeout = timeoutMs
 

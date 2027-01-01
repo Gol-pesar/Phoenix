@@ -514,9 +514,9 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                         ?.distinct()
                         .orEmpty()
 
-                    val initialScanThreads = currentSettings.ipScanConcurrency.coerceAtLeast(profile.probeThreads).coerceIn(40, 240)
+                    val initialScanThreads = profile.probeThreads.coerceIn(24, 64)
                     val bgScoutScanned = AtomicInteger(0)
-                    val bgScoutTotal = AtomicInteger(maxOf(profile.akamaiSampleCount, currentSettings.ipScanConcurrency).coerceIn(180, 420))
+                    val bgScoutTotal = AtomicInteger(profile.akamaiSampleCount.coerceIn(80, 160))
                     val bgScoutFound = AtomicInteger(0)
                     val bgScoutBestMs = java.util.concurrent.atomic.AtomicLong(0L)
                     val useCacheThisRound = round == 1 && !bypassAutoCache && cached != null && cachedIps.isNotEmpty()
@@ -539,17 +539,15 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                         AutoModeOptimizer.assessNetworkQuality(ctx, currentSettings)
                     }
 
-                    val upgradedSni = if (cached != null) {
-                        if (cached.frontingCdnProvider == FrontingCdnProvider.AKAMAI) {
-                            "www.adobe.com,www.apple.com,www.microsoft.com,EMPTY,www.nvidia.com"
-                        } else {
-                            cached.frontingSniDomain.ifBlank { cached.frontingCdnProvider.defaultSni }
-                        }
-                    } else {
-                        FrontingCdnProvider.AKAMAI.defaultSni
-                    }
-                    val probeSniForCache = upgradedSni.substringBefore(',').trim()
-                        .ifBlank { FrontingCdnProvider.AKAMAI.defaultSni }
+                    val upgradedSni = (
+                        listOf("www.adobe.com", "www.apple.com", "www.microsoft.com") +
+                            FrontingCdnProvider.AKAMAI.iranSniPresets.take(4) +
+                            listOf("EMPTY")
+                        ).distinct().joinToString(",")
+                    val probeSniForCache = FrontingIpScanner.firstValidSni(
+                        cached?.frontingSniDomain.orEmpty(),
+                        FrontingCdnProvider.AKAMAI.defaultSni,
+                    )
 
                     if (useCacheThisRound && cached != null) {
                         TunnelStateHolder.appendLog(
@@ -559,7 +557,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                         liveCachedHitsDeferred = async(Dispatchers.IO) {
                             AutoModeOptimizer.probeCachedIpsFast(
                                 ips = cachedIps,
-                                provider = cached.frontingCdnProvider,
+                                provider = FrontingCdnProvider.AKAMAI,
                                 sniDomain = probeSniForCache,
                                 emptySni = cached.frontingEmptySni,
                                 context = ctx,
@@ -572,9 +570,13 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                     } else {
                         null
                     }
-                    freshScoutDeferred = async(Dispatchers.IO) {
+                    val useIranSniFocusThisRound = round >= 2 && round % 2 == 0
+
+                    // On Round 1, launch Pool B immediately in parallel with NetCheck & Pool A (0ms wasted wait!).
+                    // On Round 2+, await NetCheck first so slow/throttled links use longer timeouts & calmer threads.
+                    fun launchFreshScout(reportForScan: com.example.data.NetworkQualityReport?) = async(Dispatchers.IO) {
                         if (freshPrescan != null && freshPrescan.discoveredHits.isNotEmpty()) {
-                            val topIps = freshPrescan.discoveredHits.take(28).map { it.ip }
+                            val topIps = freshPrescan.discoveredHits.take(20).map { it.ip }
                             val liveHits = AutoModeOptimizer.probeCachedIpsFast(
                                 ips = topIps,
                                 provider = FrontingCdnProvider.AKAMAI,
@@ -601,6 +603,9 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                                         discoveredCleanIps = liveHits.size,
                                         settings = st.settings.copy(
                                             frontingCleanIp = updatedIps,
+                                            multiConnectionEnabled = false,
+                                            multiConnectionCount = 1,
+                                            muxConcurrency = 4,
                                             networkLatencyMultiplier = AutoModeOptimizer.MAX_LATENCY_MULTIPLIER,
                                         ),
                                     )
@@ -613,12 +618,11 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                             }
                         }
 
-                        val useAlternateCdnsThisRound = round >= 2 && round % 2 == 0
                         AutoModeOptimizer.discoverRankedStrategies(
                             context = ctx,
                             baseSettings = currentSettings,
-                            networkReport = null,
-                            preferAlternateCdns = useAlternateCdnsThisRound,
+                            networkReport = reportForScan,
+                            preferAlternateCdns = useIranSniFocusThisRound,
                             onScanProgress = { scanned, total, cleanFound, threads, bestMs, liveHits ->
                                 bgScoutScanned.set(scanned)
                                 bgScoutTotal.set(total)
@@ -655,11 +659,14 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                         )
                     }
 
-                    // Await live Network Quality Report (ran in parallel with Pool A & Pool B!)
+                    if (round == 1) {
+                        freshScoutDeferred = launchFreshScout(reportForScan = null)
+                    }
+
                     val netReport = netAssessDeferred.await()
                     if (!isActive || userCancelledConnect) return@launch
 
-                    val effectiveScanThreads = maxOf(initialScanThreads, netReport.recommendedScanThreads).coerceIn(40, 240)
+                    val effectiveScanThreads = netReport.recommendedScanThreads.coerceIn(24, 64)
                     TunnelStateHolder.appendLog(
                         LogLevel.INFO,
                         "Auto Mode [NetCheck R$round]: ${netReport.summaryLine()}",
@@ -667,18 +674,22 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
 
                     if (netReport.grade == NetworkQualityGrade.OFFLINE) {
                         liveCachedHitsDeferred?.cancel()
-                        freshScoutDeferred.cancel()
+                        freshScoutDeferred?.cancel()
                         _connectionStage.value = ConnectionStage.Retrying(
                             round = round,
                             reason = "Offline",
                         )
                         TunnelStateHolder.appendLog(
                             LogLevel.WARN,
-                            "Auto Mode [R$round]: network appears offline; waiting 1.8s and re-checking…",
+                            "Auto Mode [R$round]: network appears offline; waiting 4s and re-checking…",
                         )
-                        delay(1_800L)
+                        delay(4_000L)
                         round++
                         continue
+                    }
+
+                    if (freshScoutDeferred == null) {
+                        freshScoutDeferred = launchFreshScout(reportForScan = netReport)
                     }
 
                     val explicitUserRegion = currentSettings.egressRegion.trim().uppercase()
@@ -702,14 +713,11 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                                     results = liveCachedHits,
                                 )
                             }
-                            val cachedTunnels = liveIpList.size.coerceIn(
-                                2,
-                                netReport.recommendedTunnels.coerceAtMost(profile.maxParallelTunnels),
-                            )
+                            val cachedTunnels = netReport.recommendedTunnels.coerceIn(1, profile.maxParallelTunnels)
                             val refinedCached = cached.copy(
                                 domainFrontingEnabled = true,
                                 ipFrontingEnabled = true,
-                                multiConnectionEnabled = true,
+                                multiConnectionEnabled = cachedTunnels > 1,
                                 multiConnectionCount = cachedTunnels,
                                 frontingSniDomain = upgradedSni,
                                 frontingCleanIp = liveIpList.take(profile.maxCleanIpsInPool).joinToString("\n"),
@@ -767,6 +775,10 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                                 val cachedSettings = refinedCached.applyTo(
                                     baseSettings = currentSettings,
                                     regionOverride = targetRegion,
+                                ).copy(
+                                    multiConnectionEnabled = cachedTunnels > 1,
+                                    multiConnectionCount = cachedTunnels,
+                                    muxConcurrency = 4,
                                 )
                                 TunnelStateHolder.updateStatus(TunnelStatus.CONNECTING)
                                 launchVpnWithSettings(
@@ -834,11 +846,12 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                         threads = effectiveScanThreads,
                         bestLatencyMs = bgScoutBestMs.get(),
                     )
-                    if (!freshScoutDeferred.isCompleted) {
+                    val scoutJob = freshScoutDeferred!!
+                    if (!scoutJob.isCompleted) {
                         val scanTargetLabel = if (round >= 2 && round % 2 == 0) {
-                            "Alternate CDNs (Fastly/Azure/CloudFront/Google)"
+                            "Akamai BuiltWith Iran SNIs + Empty-SNI"
                         } else {
-                            "Akamai IPs & pings"
+                            "Akamai IPs, BuiltWith Iran SNIs & FRAG/STEALTH latency"
                         }
                         TunnelStateHolder.appendLog(
                             LogLevel.INFO,
@@ -846,27 +859,25 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                         )
                     }
 
-                    val discovery = freshScoutDeferred.await()
+                    val discovery = scoutJob.await()
                     if (!isActive || userCancelledConnect) return@launch
 
-                    // Refine discovered strategies with the live Network Quality Report (never drop to DPI=OFF when DPI is active)
-                    val targetTunnels = netReport.recommendedTunnels.coerceIn(2, profile.maxParallelTunnels)
+                    // Refine discovered strategies with low-footprint 1x tunnel & MUX=4x defaults
+                    val targetTunnels = netReport.recommendedTunnels.coerceIn(1, profile.maxParallelTunnels)
                     val strategies = discovery.strategies.map { st ->
-                        val safeDpiMode = if (st.settings.dpiEvasionMode == DpiEvasionMode.OFF && netReport.dpiInterferenceDetected) {
-                            DpiEvasionMode.FRAGMENT
-                        } else {
-                            st.settings.dpiEvasionMode
-                        }
                         val refinedSettings = if (discovery.optimalDpiProfile != null) {
                             st.settings.copy(
+                                multiConnectionEnabled = targetTunnels > 1,
                                 multiConnectionCount = targetTunnels,
-                                dpiEvasionMode = safeDpiMode,
+                                muxConcurrency = 4,
                                 networkLatencyMultiplier = AutoModeOptimizer.MAX_LATENCY_MULTIPLIER,
                             )
                         } else {
                             st.settings.copy(
+                                multiConnectionEnabled = targetTunnels > 1,
                                 multiConnectionCount = targetTunnels,
-                                dpiEvasionMode = if (netReport.recommendedDpiMode == DpiEvasionMode.OFF) DpiEvasionMode.FRAGMENT else netReport.recommendedDpiMode,
+                                muxConcurrency = 4,
+                                dpiEvasionMode = netReport.recommendedDpiMode,
                                 dpiFragmentSize = netReport.recommendedFragmentSize,
                                 dpiFragmentJitterMs = netReport.recommendedJitterMs,
                                 networkLatencyMultiplier = AutoModeOptimizer.MAX_LATENCY_MULTIPLIER,
@@ -1001,15 +1012,32 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                         }
                     }
 
-                    // All strategies in this round failed — NEVER stop; clear stale prescan and launch next round immediately!
+                    // All strategies in this round failed — NEVER stop, but cool down gracefully so the
+                    // mobile carrier rate-limiter resets instead of escalating to 100% packet loss.
                     AutoModeOptimizer.clearPrescanCache()
                     round++
-                    _connectionStage.value = ConnectionStage.Retrying(round = round)
-                    TunnelStateHolder.appendLog(
-                        LogLevel.WARN,
-                        "Auto Mode: all routes in Round ${round - 1} failed — re-checking network quality & starting Round $round…",
+                    val isThrottled = netReport.grade == NetworkQualityGrade.POOR || netReport.packetLossPercent >= 60
+                    val cooldownMs = when {
+                        isThrottled -> 12_000L
+                        netReport.grade == NetworkQualityGrade.MODERATE -> 6_000L
+                        else -> 3_000L
+                    }
+                    _connectionStage.value = ConnectionStage.Retrying(
+                        round = round,
+                        reason = if (isThrottled) "Carrier throttle cooldown (${cooldownMs / 1000}s)" else "",
                     )
-                    delay(450L)
+                    if (isThrottled) {
+                        TunnelStateHolder.appendLog(
+                            LogLevel.WARN,
+                            "Auto Mode: carrier throttle detected (Loss=${netReport.packetLossPercent}%); cooling down ${cooldownMs / 1000}s before Round $round (tip: Wi-Fi or 30s Airplane Mode resets mobile IP)…",
+                        )
+                    } else {
+                        TunnelStateHolder.appendLog(
+                            LogLevel.WARN,
+                            "Auto Mode: Round ${round - 1} missed — cooling down ${cooldownMs / 1000}s before Round $round…",
+                        )
+                    }
+                    delay(cooldownMs)
                 } catch (_: CancellationException) {
                     return@launch
                 } catch (e: Exception) {
@@ -1700,14 +1728,15 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
     ) {
         scanJob?.cancel()
         uploadBatchJob?.cancel()
+        val akamai = FrontingCdnProvider.AKAMAI
         val cidrs = buildList {
             val custom = customCidr.trim()
             if (custom.isNotBlank() && FrontingIpScanner.isValidCidr(custom)) {
                 add(custom)
             } else if (fullScan) {
-                addAll(provider.allCidrs)
+                addAll(akamai.allCidrs)
             } else {
-                addAll(provider.priorityCidrs)
+                addAll(akamai.priorityCidrs)
             }
         }
         val targetBatch = settings.value.ipScanConcurrency.coerceIn(20, 500)
@@ -1715,24 +1744,45 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
         val maxTargets = if (fullScan) maxOf(targetBatch * 2, 360) else targetBatch
         val directNetwork = NetworkUtils.findDirectPhysicalNetwork(getApplication())
 
+        // Always include BuiltWith Akamai Iran SNIs when scanning in multi-SNI / full-scan mode or blank/ALL input
+        val trimmedSni = sniDomain.trim()
+        val parsedSnis = if (emptySni) {
+            emptyList()
+        } else if (trimmedSni.isBlank() || trimmedSni.equals("ALL", ignoreCase = true) || fullScan) {
+            val explicit = if (trimmedSni.isNotBlank() && !trimmedSni.equals("ALL", ignoreCase = true)) {
+                FrontingIpScanner.parseSniCandidates(trimmedSni, akamai.defaultSni)
+            } else {
+                emptyList()
+            }
+            (explicit + akamai.allScanSnis).distinct()
+        } else {
+            FrontingIpScanner.parseSniCandidates(trimmedSni, akamai.defaultSni)
+        }
+        val sniSummary = when {
+            emptySni -> "EMPTY"
+            parsedSnis.size > 1 -> "${parsedSnis.size} Akamai+IR SNIs (${parsedSnis.first()}…)"
+            else -> parsedSnis.firstOrNull() ?: akamai.defaultSni
+        }
+
         TunnelStateHolder.appendLog(
             LogLevel.INFO,
-            "Starting ${provider.label} /24 Anycast IP scan (${cidrs.size} CIDRs, $maxTargets IPs @ $activeWorkers workers, 1.6s timeout, SNI=${if (emptySni) "EMPTY" else sniDomain.ifBlank { provider.defaultSni }})",
+            "Starting ${akamai.label} /24 Anycast IP scan (${cidrs.size} CIDRs, $maxTargets IPs @ $activeWorkers workers, 1.6s timeout, SNI=$sniSummary)",
         )
 
         scanJob = viewModelScope.launch {
             try {
                 FrontingIpScanner.scan(
                     FrontingScanConfig(
-                        provider = provider,
+                        provider = akamai,
                         cidrs = cidrs,
-                        sniDomain = sniDomain,
+                        sniDomain = parsedSnis.firstOrNull() ?: akamai.defaultSni,
                         emptySni = emptySni,
                         meekFrontingHost = meekHost,
                         maxTargets = maxTargets,
                         timeoutMs = 1_600,
                         concurrency = activeWorkers,
                         directNetwork = directNetwork,
+                        sniCandidates = parsedSnis,
                     ),
                 ).collect { progress ->
                     _scanProgress.value = progress
@@ -1740,7 +1790,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                 val finalClean = _scanProgress.value.cleanCount
                 TunnelStateHolder.appendLog(
                     LogLevel.TUNNEL,
-                    "Finished ${provider.label} IP scan: $finalClean clean Anycast IPs found.",
+                    "Finished ${akamai.label} IP scan: $finalClean clean Anycast IPs found.",
                 )
             } catch (_: CancellationException) {
                 _scanProgress.value = _scanProgress.value.copy(isScanning = false)

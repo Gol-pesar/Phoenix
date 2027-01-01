@@ -19,6 +19,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
@@ -405,23 +407,14 @@ fun FrontingSectionCard(
                         ) {
                             FrontingCdnProvider.entries.forEach { cdn ->
                                 FilterChip(
-                                    selected = provider == cdn,
+                                    selected = true,
                                     onClick = {
                                         provider = cdn
-                                        val newSni = cdn.defaultSni
-                                        sniDomain = newSni
-                                        if (cdn != FrontingCdnProvider.FASTLY && emptySni) {
-                                            emptySni = false
-                                        }
-                                        persist(
-                                            cdn = cdn,
-                                            sni = newSni,
-                                            empty = if (cdn != FrontingCdnProvider.FASTLY) false else emptySni,
-                                        )
+                                        persist(cdn = cdn, empty = false)
                                     },
                                     label = {
                                         Text(
-                                            text = cdn.label,
+                                            text = "${cdn.label} Only",
                                             style = MaterialTheme.typography.labelLarge,
                                         )
                                     },
@@ -430,13 +423,6 @@ fun FrontingSectionCard(
                             }
                         }
 
-                        val providerTip = when (provider) {
-                            FrontingCdnProvider.AKAMAI -> strings.scanTipAkamai
-                            FrontingCdnProvider.FASTLY -> strings.scanTipFastly
-                            FrontingCdnProvider.AZURE -> strings.scanTipAzure
-                            FrontingCdnProvider.CLOUDFRONT -> strings.scanTipCloudFront
-                            FrontingCdnProvider.GOOGLE_CDN -> strings.scanTipGoogleCdn
-                        }
                         Surface(
                             shape = RoundedCornerShape(12.dp),
                             color = cs.primaryContainer.copy(alpha = 0.32f),
@@ -444,63 +430,82 @@ fun FrontingSectionCard(
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Text(
-                                text = providerTip,
+                                text = strings.scanTipAkamai,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = cs.onSurface,
                                 modifier = Modifier.padding(11.dp),
                             )
                         }
 
-                        if (provider == FrontingCdnProvider.FASTLY) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                            ) {
-                                Text(
-                                    text = strings.emptySniFastlyLabel,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = cs.onSurface,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                Switch(
-                                    checked = emptySni,
-                                    onCheckedChange = { checked ->
-                                        emptySni = checked
-                                        persist(empty = checked)
+                        OutlinedTextField(
+                            value = sniDomain,
+                            onValueChange = { value ->
+                                sniDomain = value
+                                persist(sni = value)
+                            },
+                            label = { Text(strings.sniDomainLabel) },
+                            singleLine = true,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("fronting_sni_input"),
+                        )
+
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            SuggestionChip(
+                                onClick = {
+                                    val allMulti = "ALL"
+                                    sniDomain = allMulti
+                                    persist(sni = allMulti)
+                                },
+                                label = {
+                                    Text(
+                                        text = "ALL Akamai + IR (${provider.allScanSnis.size})",
+                                        fontFamily = MonoFontFamily,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 11.sp,
+                                    )
+                                },
+                                modifier = Modifier.testTag("sni_preset_all_akamai_ir"),
+                            )
+                            provider.sniPresets.forEach { preset ->
+                                SuggestionChip(
+                                    onClick = {
+                                        sniDomain = preset
+                                        persist(sni = preset)
                                     },
-                                    modifier = Modifier.testTag("empty_sni_switch"),
+                                    label = {
+                                        Text(
+                                            text = preset,
+                                            fontFamily = MonoFontFamily,
+                                            fontSize = 11.sp,
+                                        )
+                                    },
                                 )
                             }
                         }
 
-                        if (!emptySni) {
-                            OutlinedTextField(
-                                value = sniDomain,
-                                onValueChange = { value ->
-                                    sniDomain = value
-                                    persist(sni = value)
-                                },
-                                label = { Text(strings.sniDomainLabel) },
-                                singleLine = true,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("fronting_sni_input"),
+                        if (provider.iranSniPresets.isNotEmpty()) {
+                            Text(
+                                text = "Akamai Iran SNIs (${provider.iranSniPresets.size} — BuiltWith)",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = cs.onSurfaceVariant,
                             )
-
-                            FlowRow(
+                            LazyRow(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier.fillMaxWidth(),
                             ) {
-                                provider.sniPresets.forEach { preset ->
+                                items(provider.iranSniPresets, key = { it }) { iranSni ->
                                     SuggestionChip(
                                         onClick = {
-                                            sniDomain = preset
-                                            persist(sni = preset)
+                                            sniDomain = iranSni
+                                            persist(sni = iranSni)
                                         },
                                         label = {
                                             Text(
-                                                text = preset,
+                                                text = iranSni,
                                                 fontFamily = MonoFontFamily,
                                                 fontSize = 11.sp,
                                             )
@@ -924,8 +929,9 @@ private fun ScannedIpRow(
                             }
                         }
                     }
+                    val sniSuffix = if (result.matchedSni.isNotBlank()) " • ${result.matchedSni}" else ""
                     Text(
-                        text = "${result.provider.label} • HTTP ${result.httpStatus} • ${result.cidr}",
+                        text = "${result.provider.label} • HTTP ${result.httpStatus}$sniSuffix • ${result.cidr}",
                         fontFamily = MonoFontFamily,
                         fontSize = 10.5.sp,
                         color = cs.onSurfaceVariant,
