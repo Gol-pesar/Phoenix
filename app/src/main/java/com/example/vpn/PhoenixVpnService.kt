@@ -749,12 +749,7 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
         }
 
         val muxTag = if (params.muxEnabled) "MUX=${params.muxConcurrency}x" else "MUX=OFF"
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && httpProxyPort > 0) {
-            builder.setHttpProxy(ProxyInfo.buildDirectProxy("127.0.0.1", httpProxyPort))
-            emitLog(LogLevel.TUNNEL, "VPN active: Full Tun2Socks (:$socksProxyPort, $muxTag) + Direct HTTP Proxy (:$httpProxyPort)")
-        } else {
-            emitLog(LogLevel.TUNNEL, "VPN active: Full Tun2Socks -> 127.0.0.1:$socksProxyPort ($muxTag)")
-        }
+        emitLog(LogLevel.TUNNEL, "VPN active: Full Tun2Socks -> 127.0.0.1:$socksProxyPort ($muxTag • HTTP :$httpProxyPort)")
 
         val established = builder.establish()
             ?: throw IOException("VpnService.Builder.establish() returned null (VPN permission not granted)")

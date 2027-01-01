@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.net.Uri
+import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -79,6 +80,12 @@ sealed class UpstreamTestState {
     data class Failure(val reason: String) : UpstreamTestState()
 }
 
+data class ConnectTimingBanner(
+    val id: Long,
+    val durationMs: Long,
+    val previousDurationMs: Long?,
+)
+
 class PhoenixViewModel(application: Application) : AndroidViewModel(application) {
 
     private val settingsRepository = SettingsRepository(application)
@@ -133,6 +140,9 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
     private val _countryRaceState = MutableStateFlow(CountryRaceState())
     val countryRaceState: StateFlow<CountryRaceState> = _countryRaceState.asStateFlow()
 
+    private val _connectTimingBanner = MutableStateFlow<ConnectTimingBanner?>(null)
+    val connectTimingBanner: StateFlow<ConnectTimingBanner?> = _connectTimingBanner.asStateFlow()
+
     private var scanJob: Job? = null
     private var cfProxyScanJob: Job? = null
     private var countryRaceJob: Job? = null
@@ -140,8 +150,10 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
     private var autoConnectJob: Job? = null
     private var errorRecoveryJob: Job? = null
     private var realDelayJob: Job? = null
+    private var connectBannerDismissJob: Job? = null
 
     private val attemptIdCounter = AtomicLong(0L)
+    private val connectStartedAtMs = AtomicLong(0L)
 
     @Volatile
     private var activeAttemptId: Long = 0L
@@ -151,6 +163,12 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
 
     @Volatile
     private var userCancelledConnect: Boolean = false
+
+    fun dismissConnectTimingBanner() {
+        connectBannerDismissJob?.cancel()
+        connectBannerDismissJob = null
+        _connectTimingBanner.value = null
+    }
 
     private val vpnIpcReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -233,6 +251,25 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                             lastSavedRegion = region
                             settingsRepository.saveLastConnectedRegion(region)
                         }
+                        val startedAt = connectStartedAtMs.getAndSet(0L)
+                        if (startedAt > 0L) {
+                            val durationMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(100L)
+                            val prevMs = settingsRepository.getLastConnectDurationMs()
+                            settingsRepository.saveLastConnectDurationMs(durationMs)
+                            val event = ConnectTimingBanner(
+                                id = System.currentTimeMillis(),
+                                durationMs = durationMs,
+                                previousDurationMs = prevMs,
+                            )
+                            _connectTimingBanner.value = event
+                            connectBannerDismissJob?.cancel()
+                            connectBannerDismissJob = viewModelScope.launch {
+                                delay(4_800L)
+                                if (_connectTimingBanner.value?.id == event.id) {
+                                    _connectTimingBanner.value = null
+                                }
+                            }
+                        }
                         val s = settings.value
                         val tunnels = if (s.multiConnectionEnabled) s.multiConnectionCount else 1
                         _connectionStage.value = ConnectionStage.Connected(
@@ -253,6 +290,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                     }
                     TunnelStatus.DISCONNECTED -> {
                         _realDelayState.value = RealDelayState.Idle
+                        dismissConnectTimingBanner()
                         if (autoConnectJob?.isActive != true && errorRecoveryJob?.isActive != true) {
                             _connectionStage.value = ConnectionStage.Idle
                         }
@@ -460,6 +498,8 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
         refreshLanIp()
 
         userCancelledConnect = false
+        connectStartedAtMs.set(SystemClock.elapsedRealtime())
+        dismissConnectTimingBanner()
         errorRecoveryJob?.cancel()
         errorRecoveryJob = null
         autoConnectJob?.cancel()
@@ -532,39 +572,53 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                         )
 
                         val scannedResults = mutableListOf<ScannedIpResult>()
+                        val manualScanStartMs = SystemClock.elapsedRealtime()
                         val manualScanBudgetMs = if (effectiveManualTimeout == 0) {
-                            12_000L
+                            10_000L
                         } else {
-                            val waves = ((manualScanCount + manualWorkers - 1) / manualWorkers).coerceIn(1, 5)
-                            (effectiveManualTimeout.toLong() * waves.toLong() + 1_500L).coerceIn(3_500L, 18_000L)
+                            val waves = ((manualScanCount + manualWorkers - 1) / manualWorkers).coerceIn(1, 4)
+                            (effectiveManualTimeout.toLong() * waves.toLong() + 900L).coerceIn(2_600L, 14_000L)
                         }
                         kotlinx.coroutines.withTimeoutOrNull(manualScanBudgetMs) {
-                            FrontingIpScanner.scan(
-                                FrontingScanConfig(
-                                    provider = akamai,
-                                    cidrs = manualCidrs,
-                                    sniDomain = manualSnis.firstOrNull() ?: akamai.defaultSni,
-                                    emptySni = currentSettings.frontingEmptySni,
-                                    meekFrontingHost = currentSettings.frontingMeekHost,
-                                    maxTargets = manualScanCount,
-                                    timeoutMs = effectiveManualTimeout,
-                                    concurrency = manualWorkers,
-                                    directNetwork = directNetwork,
-                                    sniCandidates = manualSnis,
-                                ),
-                            ).collect { prog ->
-                                if (scanJob?.isActive != true) {
-                                    _scanProgress.value = prog
+                            kotlinx.coroutines.coroutineScope {
+                                val scanCollectJob = launch {
+                                    FrontingIpScanner.scan(
+                                        FrontingScanConfig(
+                                            provider = akamai,
+                                            cidrs = manualCidrs,
+                                            sniDomain = manualSnis.firstOrNull() ?: akamai.defaultSni,
+                                            emptySni = currentSettings.frontingEmptySni,
+                                            meekFrontingHost = currentSettings.frontingMeekHost,
+                                            maxTargets = manualScanCount,
+                                            timeoutMs = effectiveManualTimeout,
+                                            concurrency = manualWorkers,
+                                            directNetwork = directNetwork,
+                                            sniCandidates = manualSnis,
+                                        ),
+                                    ).collect { prog ->
+                                        if (scanJob?.isActive != true) {
+                                            _scanProgress.value = prog
+                                        }
+                                        scannedResults.clear()
+                                        scannedResults.addAll(prog.results)
+                                        _connectionStage.value = ConnectionStage.ScanningAkamai(
+                                            scanned = prog.scannedCount,
+                                            total = prog.totalCount,
+                                            cleanFound = prog.cleanCount,
+                                            threads = manualWorkers,
+                                            bestLatencyMs = prog.results.firstOrNull()?.latencyMs ?: 0L,
+                                        )
+                                        // Fast multi-cylinder early-exit in Manual Mode so Psiphon starts seconds sooner!
+                                        val elapsedScan = SystemClock.elapsedRealtime() - manualScanStartMs
+                                        if (prog.cleanCount >= 16 ||
+                                            (elapsedScan >= 1_000L && prog.cleanCount >= 8) ||
+                                            (elapsedScan >= 1_600L && prog.cleanCount >= 4)
+                                        ) {
+                                            throw CancellationException("Manual fast-harvest reached")
+                                        }
+                                    }
                                 }
-                                scannedResults.clear()
-                                scannedResults.addAll(prog.results)
-                                _connectionStage.value = ConnectionStage.ScanningAkamai(
-                                    scanned = prog.scannedCount,
-                                    total = prog.totalCount,
-                                    cleanFound = prog.cleanCount,
-                                    threads = manualWorkers,
-                                    bestLatencyMs = prog.results.firstOrNull()?.latencyMs ?: 0L,
-                                )
+                                scanCollectJob.join()
                             }
                         }
                         if (!isActive || userCancelledConnect) return@launch
@@ -965,7 +1019,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                                 cachedRace?.rankedReachableRegions?.forEach { r -> if (r !in this) add(r) }
                             }
                             val cachedVerifiedIps = cachedRace?.verifiedReachableServerIps.orEmpty()
-                            val cachedBaseTimeout = netReport.recommendedAttemptTimeoutMs.coerceIn(13_500L, 18_500L)
+                            val cachedBaseTimeout = netReport.recommendedAttemptTimeoutMs.coerceIn(11_000L, 16_000L)
                             val cachedPhases: List<Pair<String, Long>> = if (explicitUserRegion.isNotBlank() && !isDoubleHop) {
                                 listOf(explicitUserRegion to cachedBaseTimeout, "" to cachedBaseTimeout)
                             } else if (isDoubleHop) {
@@ -1101,7 +1155,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                     val discovery = scoutJob.await()
                     if (!isActive || userCancelledConnect) return@launch
                     // Brief settle pause after scan sockets close so mobile NAT does not throttle Psiphon's first dial
-                    delay(350L)
+                    delay(100L)
                     if (!isActive || userCancelledConnect) return@launch
 
                     // Preserve each strategy's multi-cylinder clean IP bank & DPI mode (do NOT downgrade to 1 tunnel!)
@@ -1157,7 +1211,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                     }
                     val poolBVerifiedIps = poolBRace?.verifiedReachableServerIps.orEmpty()
 
-                    val baseAttemptTimeoutMs = netReport.recommendedAttemptTimeoutMs.coerceIn(14_000L, 19_000L)
+                    val baseAttemptTimeoutMs = netReport.recommendedAttemptTimeoutMs.coerceIn(11_000L, 16_000L)
                     for ((index, strategy) in strategies.withIndex()) {
                         if (!isActive || userCancelledConnect) return@launch
                         val isLastStrategy = index == strategies.lastIndex
@@ -1509,6 +1563,8 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun resumeFromGhostMode() {
+        connectStartedAtMs.set(SystemClock.elapsedRealtime())
+        dismissConnectTimingBanner()
         val ctx = getApplication<Application>()
         val intent = Intent(ctx, PhoenixVpnService::class.java).apply {
             action = PhoenixVpnService.ACTION_RESUME_VPN
@@ -1526,6 +1582,8 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
 
     fun killVpnServer() {
         userCancelledConnect = true
+        connectStartedAtMs.set(0L)
+        dismissConnectTimingBanner()
         val wasAutoProbing = autoConnectJob?.isActive == true
         errorRecoveryJob?.cancel()
         errorRecoveryJob = null
@@ -1588,6 +1646,8 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
             startVpnService(bypassAutoCache = true)
             return
         }
+        connectStartedAtMs.set(SystemClock.elapsedRealtime())
+        dismissConnectTimingBanner()
         val ctx = getApplication<Application>()
         val intent = Intent(ctx, PhoenixVpnService::class.java).apply {
             action = PhoenixVpnService.ACTION_RECONNECT

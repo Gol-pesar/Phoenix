@@ -11,9 +11,20 @@ import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -23,9 +34,13 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
@@ -52,6 +67,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -95,8 +111,11 @@ import com.example.ui.theme.BrandFontFamily
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.PhoenixIcons
 import com.example.ui.theme.PhoenixTheme
+import com.example.viewmodel.ConnectTimingBanner
 import com.example.viewmodel.PhoenixViewModel
 import kotlinx.coroutines.launch
+import java.util.Locale
+import kotlin.math.abs
 
 private const val PAGE_TUNNEL = 0
 private const val PAGE_SETTINGS = 1
@@ -127,6 +146,7 @@ fun PhoenixApp(
 ) {
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val telemetry by viewModel.telemetry.collectAsStateWithLifecycle()
+    val connectTimingBanner by viewModel.connectTimingBanner.collectAsStateWithLifecycle()
 
     val resolvedLanguage = settings.language
     val strings = remember(resolvedLanguage) { AppStringsProvider.get(resolvedLanguage) }
@@ -841,7 +861,212 @@ fun PhoenixApp(
                         }
                     }
                 }
+
+                // Ephemeral floating graphical connection-speed celebration & comparison toast
+                ConnectTimingToastOverlay(
+                    banner = connectTimingBanner,
+                    language = resolvedLanguage,
+                    onDismiss = { viewModel.dismissConnectTimingBanner() },
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .statusBarsPadding()
+                        .padding(top = 62.dp, start = 16.dp, end = 16.dp),
+                )
             }
         }
+    }
+}
+
+@Composable
+private fun ConnectTimingToastOverlay(
+    banner: ConnectTimingBanner?,
+    language: AppLanguage,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val cs = MaterialTheme.colorScheme
+    var lastVisibleBanner by remember { mutableStateOf<ConnectTimingBanner?>(null) }
+    if (banner != null) {
+        lastVisibleBanner = banner
+    }
+    val display = lastVisibleBanner
+
+    AnimatedVisibility(
+        visible = banner != null && display != null,
+        enter = fadeIn(tween(260)) +
+            slideInVertically(tween(300)) { -it / 2 } +
+            scaleIn(tween(280), initialScale = 0.92f),
+        exit = fadeOut(tween(340)) +
+            slideOutVertically(tween(340)) { -it / 3 } +
+            scaleOut(tween(320), targetScale = 0.94f),
+        modifier = modifier,
+    ) {
+        if (display != null) {
+            val progress = remember(display.id) { Animatable(1f) }
+            LaunchedEffect(display.id) {
+                progress.snapTo(1f)
+                progress.animateTo(
+                    targetValue = 0f,
+                    animationSpec = tween(durationMillis = 4_800, easing = LinearEasing),
+                )
+            }
+
+            val prevMs = display.previousDurationMs
+            val deltaMs = if (prevMs != null) display.durationMs - prevMs else null
+            val isFaster = deltaMs != null && deltaMs < -150L
+            val isSlower = deltaMs != null && deltaMs > 150L
+            val accentColor = when {
+                isFaster -> cs.tertiary
+                isSlower -> cs.secondary
+                else -> cs.primary
+            }
+
+            val formattedNow = formatConnectDuration(display.durationMs, language)
+            val headline = when (language) {
+                AppLanguage.FA -> "اتصال در $formattedNow برقرار شد"
+                AppLanguage.ZH -> "连接成功 • 耗时 $formattedNow"
+                AppLanguage.RU -> "Подключено за $formattedNow"
+                AppLanguage.EN -> "Connected in $formattedNow"
+            }
+
+            val comparisonText = if (prevMs != null && deltaMs != null) {
+                val formattedPrev = formatConnectDuration(prevMs, language)
+                val formattedDiff = formatConnectDuration(abs(deltaMs), language)
+                when {
+                    isFaster -> when (language) {
+                        AppLanguage.FA -> "⚡ $formattedDiff سریع‌تر از دفعه قبل ($formattedPrev)"
+                        AppLanguage.ZH -> "⚡ 比上次快 $formattedDiff（上次 $formattedPrev）"
+                        AppLanguage.RU -> "⚡ На $formattedDiff быстрее прошлого ($formattedPrev)"
+                        AppLanguage.EN -> "⚡ $formattedDiff faster than last time ($formattedPrev)"
+                    }
+                    isSlower -> when (language) {
+                        AppLanguage.FA -> "⏱ $formattedDiff کندتر از دفعه قبل ($formattedPrev)"
+                        AppLanguage.ZH -> "⏱ 比上次慢 $formattedDiff（上次 $formattedPrev）"
+                        AppLanguage.RU -> "⏱ На $formattedDiff медленнее прошлого ($formattedPrev)"
+                        AppLanguage.EN -> "⏱ $formattedDiff slower than last time ($formattedPrev)"
+                    }
+                    else -> when (language) {
+                        AppLanguage.FA -> "≈ هم‌سرعت با دفعه قبل ($formattedPrev)"
+                        AppLanguage.ZH -> "≈ 与上次速度相同（$formattedPrev）"
+                        AppLanguage.RU -> "≈ Как в прошлый раз ($formattedPrev)"
+                        AppLanguage.EN -> "≈ Same speed as last time ($formattedPrev)"
+                    }
+                }
+            } else {
+                null
+            }
+
+            Surface(
+                modifier = Modifier
+                    .widthIn(max = 420.dp)
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(20.dp))
+                    .clickable(onClick = onDismiss)
+                    .testTag("connect_timing_toast"),
+                shape = RoundedCornerShape(20.dp),
+                color = cs.surfaceContainerHigh.copy(alpha = 0.96f),
+                border = BorderStroke(
+                    width = 1.25.dp,
+                    brush = Brush.horizontalGradient(
+                        listOf(
+                            accentColor.copy(alpha = 0.85f),
+                            cs.primary.copy(alpha = 0.45f),
+                            accentColor.copy(alpha = 0.85f),
+                        ),
+                    ),
+                ),
+                shadowElevation = 10.dp,
+                tonalElevation = 6.dp,
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(accentColor.copy(alpha = 0.18f))
+                                .border(1.dp, accentColor.copy(alpha = 0.45f), CircleShape),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = if (isSlower) PhoenixIcons.Timer else PhoenixIcons.Bolt,
+                                contentDescription = headline,
+                                tint = accentColor,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            Text(
+                                text = headline,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = cs.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (comparisonText != null) {
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = accentColor.copy(alpha = 0.14f),
+                                ) {
+                                    Text(
+                                        text = comparisonText,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = accentColor,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    // Smooth shrinking countdown bar showing automatic vanish
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(3.dp)
+                            .background(cs.outline.copy(alpha = 0.14f)),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth(progress.value.coerceIn(0f, 1f))
+                                .fillMaxHeight()
+                                .background(
+                                    Brush.horizontalGradient(
+                                        listOf(accentColor, cs.primary),
+                                    ),
+                                ),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun formatConnectDuration(durationMs: Long, language: AppLanguage): String {
+    val safeMs = durationMs.coerceAtLeast(100L)
+    val seconds = safeMs / 1000.0
+    val secStr = if (seconds >= 10.0) {
+        String.format(Locale.US, "%.1f", seconds)
+    } else {
+        String.format(Locale.US, "%.2f", seconds)
+    }
+    return when (language) {
+        AppLanguage.FA -> "$secStr ثانیه"
+        AppLanguage.ZH -> "${secStr}秒"
+        AppLanguage.RU -> "$secStr с"
+        AppLanguage.EN -> "${secStr}s"
     }
 }

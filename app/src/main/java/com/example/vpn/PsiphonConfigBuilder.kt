@@ -308,9 +308,9 @@ object PsiphonConfigBuilder {
         }
         root.put("TunnelPoolSize", effectivePoolSize)
         val workerPoolSize = if (effectivePoolSize > 1) {
-            (effectivePoolSize * 6).coerceIn(28, 48)
+            (effectivePoolSize * 8).coerceIn(36, 64)
         } else {
-            28
+            36
         }
         root.put("ConnectionWorkerPoolSize", workerPoolSize)
 

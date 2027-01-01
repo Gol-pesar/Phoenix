@@ -7,6 +7,7 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -52,6 +53,7 @@ class SettingsRepository(private val context: Context) {
         val DPI_AUTO_TLS_ROTATE = booleanPreferencesKey("dpi_auto_tls_rotate")
         val LAST_SUCCESSFUL_AUTO_STRATEGY_JSON = stringPreferencesKey("last_successful_auto_strategy_json")
         val LAST_CONNECTED_REGION = stringPreferencesKey("last_connected_region")
+        val LAST_CONNECT_DURATION_MS = longPreferencesKey("last_connect_duration_ms")
         val LANGUAGE_PREF = stringPreferencesKey("language_preference")
         val THEME_MODE = stringPreferencesKey("theme_mode")
         val COLOR_PALETTE = stringPreferencesKey("color_palette")
@@ -562,6 +564,18 @@ class SettingsRepository(private val context: Context) {
         context.phoenixDataStore.edit { prefs ->
             prefs[Keys.CUSTOM_CONFIG_JSON] = configJson
             prefs[Keys.EMBEDDED_SERVER_ENTRIES] = serverEntries
+        }
+    }
+
+    suspend fun getLastConnectDurationMs(): Long? {
+        val v = context.phoenixDataStore.data.first()[Keys.LAST_CONNECT_DURATION_MS] ?: return null
+        return v.takeIf { it > 0L }
+    }
+
+    suspend fun saveLastConnectDurationMs(durationMs: Long) {
+        if (durationMs <= 0L) return
+        context.phoenixDataStore.edit { prefs ->
+            prefs[Keys.LAST_CONNECT_DURATION_MS] = durationMs
         }
     }
 

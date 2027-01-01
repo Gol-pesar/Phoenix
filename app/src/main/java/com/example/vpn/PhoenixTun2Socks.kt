@@ -59,14 +59,14 @@ class PhoenixTun2Socks(
         private const val LOCAL_WINDOW = 65_535
         private const val LOCAL_WINDOW_SCALE = 4 // 65,535 << 4 = ~1 MB receive window
         private const val MAX_OUTBOUND_QUEUE_BYTES = 1_572_864 // 1.5 MB per flow before backpressure
-        private const val SOCKS_CONNECT_TIMEOUT_MS = 7_500
-        private const val DNS_TIMEOUT_MS = 2_200
+        private const val SOCKS_CONNECT_TIMEOUT_MS = 15_000
+        private const val DNS_TIMEOUT_MS = 3_500
         private const val DNS_CACHE_FRESH_TTL_MS = 180_000L // 3 min fresh hit (<1ms)
         private const val DNS_CACHE_STALE_TTL_MS = 900_000L // 15 min stale-while-revalidate (<1ms)
-        private const val SESSION_IDLE_TIMEOUT_MS = 120_000L
+        private const val SESSION_IDLE_TIMEOUT_MS = 300_000L // 5 min keeps Telegram MTProto push sockets alive
         private const val BASE_MAX_TCP_SESSIONS = 384
         private const val MUX_MAX_TCP_SESSIONS = 512
-        private const val MUX_SOCKET_TTL_MS = 25_000L
+        private const val MUX_SOCKET_TTL_MS = 12_000L
         private const val MUX_DNS_IDLE_TTL_MS = 55_000L
         private const val IPTOS_LOWDELAY = 0x10
 
@@ -184,20 +184,46 @@ class PhoenixTun2Socks(
     private val dnsPrewarmInFlight = AtomicInteger(0)
     private val tunReadPackets = AtomicLong(0L)
 
-    private val workerSeq = AtomicInteger(0)
-    private val workerPool = java.util.concurrent.ThreadPoolExecutor(
-        8,
-        96,
+    private val sessionSeq = AtomicInteger(0)
+    // Dedicated SynchronousQueue executor for long-lived blocking TCP reader threads:
+    // NEVER queues behind core threads (fixes 8-socket deadlock that blocked Telegram MTProto!).
+    private val sessionPool = java.util.concurrent.ThreadPoolExecutor(
+        0,
+        MUX_MAX_TCP_SESSIONS + 32,
         30L,
         TimeUnit.SECONDS,
-        java.util.concurrent.LinkedBlockingQueue(256),
+        java.util.concurrent.SynchronousQueue(),
         { r ->
             Thread(
                 {
                     runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_DEFAULT) }
                     r.run()
                 },
-                "phoenix-tun-worker-${workerSeq.incrementAndGet()}",
+                "phoenix-tun-sess-${sessionSeq.incrementAndGet()}",
+            ).apply {
+                isDaemon = true
+                priority = Thread.NORM_PRIORITY
+            }
+        },
+        java.util.concurrent.ThreadPoolExecutor.DiscardPolicy(),
+    )
+
+    private val ioSeq = AtomicInteger(0)
+    // Dedicated SynchronousQueue executor for short I/O tasks (outbound drains, DNS queries, MUX refills)
+    // so persistent TCP sockets can NEVER starve DNS or outbound packet writes!
+    private val ioPool = java.util.concurrent.ThreadPoolExecutor(
+        4,
+        128,
+        30L,
+        TimeUnit.SECONDS,
+        java.util.concurrent.SynchronousQueue(),
+        { r ->
+            Thread(
+                {
+                    runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_DEFAULT) }
+                    r.run()
+                },
+                "phoenix-tun-io-${ioSeq.incrementAndGet()}",
             ).apply {
                 isDaemon = true
                 priority = Thread.NORM_PRIORITY
@@ -279,7 +305,8 @@ class PhoenixTun2Socks(
         sessions.clear()
         dnsCache.clear()
         drainMuxPools()
-        runCatching { workerPool.shutdownNow() }
+        runCatching { sessionPool.shutdownNow() }
+        runCatching { ioPool.shutdownNow() }
         tunOut = null
     }
 
@@ -303,7 +330,7 @@ class PhoenixTun2Socks(
             dnsPrewarmInFlight.incrementAndGet()
             val upstream = DNS_UPSTREAMS[idx % DNS_UPSTREAMS.size]
             runCatching {
-                workerPool.execute {
+                ioPool.execute {
                     try {
                         if (!running.get()) return@execute
                         val sock = openSocks5TcpTunnel(
@@ -342,7 +369,7 @@ class PhoenixTun2Socks(
         repeat(toCreate) {
             muxRefillInFlight.incrementAndGet()
             runCatching {
-                workerPool.execute {
+                ioPool.execute {
                     try {
                         if (!running.get()) return@execute
                         val sock = openGreetedSocks5Socket(SOCKS_CONNECT_TIMEOUT_MS)
@@ -431,15 +458,70 @@ class PhoenixTun2Socks(
     }
 
     /**
-     * Immediately responds to captured IPv6 TCP/UDP packets with ICMPv6 Destination Unreachable
-     * (Type 1, Code 1 - Administratively Prohibited) so dual-stack Android apps fall back to
-     * tunneled IPv4 in < 1 ms instead of waiting for Happy Eyeballs timeout or leaking IPv6.
+     * Immediately rejects captured IPv6 packets so dual-stack Android apps (especially Telegram MTProto)
+     * switch from IPv6 (2001:b28:...) to tunneled IPv4 (149.154.x.x) in < 1 ms instead of stalling:
+     * - For IPv6 TCP packets (e.g. SYN), sends an immediate IPv6 TCP RST+ACK (instant ECONNREFUSED).
+     * - For IPv6 UDP/other packets, sends ICMPv6 Destination Unreachable (Type 1, Code 1).
      */
     private fun handleIpv6Packet(pkt: ByteArray, len: Int) {
         if (len < 40) return
         val nextHeader = pkt[6].toInt() and 0xFF
         // Do not reply to ICMPv6 (58) to prevent loops
         if (nextHeader == 58) return
+
+        // Instant IPv6 TCP RST+ACK so Android's kernel aborts IPv6 SYN immediately with ECONNREFUSED
+        if (nextHeader == IP_PROTO_TCP && len >= 60) {
+            val tcpFlags = pkt[40 + 13].toInt() and 0xFF
+            if ((tcpFlags and TCP_RST) != 0) return
+            val srcPort = readU16(pkt, 40)
+            val dstPort = readU16(pkt, 42)
+            val seq = readU32(pkt, 44)
+            val ack = readU32(pkt, 48)
+            val isSyn = (tcpFlags and TCP_SYN) != 0
+            val isFin = (tcpFlags and TCP_FIN) != 0
+            val isAck = (tcpFlags and TCP_ACK) != 0
+            val tcpHeaderLen = ((pkt[40 + 12].toInt() ushr 4) and 0x0F) * 4
+            val payloadLen = (len - 40 - tcpHeaderLen).coerceAtLeast(0)
+
+            val reply = ByteArray(60)
+            // IPv6 Header (40B): Version=6, PayloadLength=20, NextHeader=6 (TCP), HopLimit=64
+            reply[0] = 0x60.toByte()
+            reply[4] = 0
+            reply[5] = 20.toByte()
+            reply[6] = IP_PROTO_TCP.toByte()
+            reply[7] = 64.toByte()
+            // Swap Src (8..23) and Dst (24..39)
+            System.arraycopy(pkt, 24, reply, 8, 16)
+            System.arraycopy(pkt, 8, reply, 24, 16)
+
+            // TCP Header (20B) at offset 40
+            writeU16(reply, 40, dstPort)
+            writeU16(reply, 42, srcPort)
+            writeU32(reply, 44, if (isAck) ack else 0L)
+            val ackNum = (seq + payloadLen + (if (isSyn) 1 else 0) + (if (isFin) 1 else 0)) and 0xFFFFFFFFL
+            writeU32(reply, 48, ackNum)
+            reply[52] = 0x50.toByte() // Data offset = 5 (20 bytes)
+            reply[53] = (if (isAck) TCP_RST else (TCP_RST or TCP_ACK)).toByte()
+            writeU16(reply, 54, 0)
+
+            // Compute IPv6 TCP checksum (pseudo-header + 20-byte TCP header)
+            var sum = 0L
+            for (i in 8 until 40 step 2) {
+                sum += ((reply[i].toInt() and 0xFF) shl 8) or (reply[i + 1].toInt() and 0xFF)
+            }
+            sum += 20L
+            sum += IP_PROTO_TCP.toLong()
+            for (i in 40 until 60 step 2) {
+                sum += ((reply[i].toInt() and 0xFF) shl 8) or (reply[i + 1].toInt() and 0xFF)
+            }
+            while ((sum ushr 16) != 0L) {
+                sum = (sum and 0xFFFFL) + (sum ushr 16)
+            }
+            val checksum = (sum.inv() and 0xFFFFL).toInt()
+            writeU16(reply, 56, checksum)
+            writeTunPacket(reply)
+            return
+        }
 
         val quotedLen = len.coerceAtMost(128)
         val icmpLen = 8 + quotedLen
@@ -545,7 +627,7 @@ class PhoenixTun2Socks(
             )
             sessions[key] = session
 
-            workerPool.execute { connectTcpThroughSocks(session) }
+            sessionPool.execute { connectTcpThroughSocks(session) }
             return
         }
 
@@ -702,7 +784,7 @@ class PhoenixTun2Socks(
         if (!running.get() || session.state == TcpState.CLOSED) return
         if (!session.outboundDrainActive.compareAndSet(false, true)) return
         runCatching {
-            workerPool.execute { drainSessionOutbound(session) }
+            ioPool.execute { drainSessionOutbound(session) }
         }.onFailure {
             session.outboundDrainActive.set(false)
         }
@@ -756,8 +838,16 @@ class PhoenixTun2Socks(
     private fun connectTcpThroughSocks(session: TcpSession) {
         var sock: Socket? = null
         try {
+            // If Android/apps send DNS-over-TCP (53) or DoT (853) to our virtual TUN DNS gateway (10.10.0.1),
+            // transparently rewrite the upstream SOCKS5 target to 1.1.1.1 so TCP DNS never fails!
+            val isVirtualDnsGateway = session.remoteIpBytes[0] == 10.toByte() &&
+                session.remoteIpBytes[1] == 10.toByte() &&
+                session.remoteIpBytes[2] == 0.toByte() &&
+                session.remoteIpBytes[3] == 1.toByte() &&
+                (session.key.dstPort == 53 || session.key.dstPort == 853)
+            val dialIp = if (isVirtualDnsGateway) DNS_UPSTREAMS.first() else session.remoteIpBytes
             sock = openSocks5TcpTunnel(
-                targetIp = session.remoteIpBytes,
+                targetIp = dialIp,
                 targetPort = session.key.dstPort,
                 connectTimeoutMs = SOCKS_CONNECT_TIMEOUT_MS,
             )
@@ -997,7 +1087,7 @@ class PhoenixTun2Socks(
                     if (activeDnsCounter.get() < 48) {
                         activeDnsCounter.incrementAndGet()
                         runCatching {
-                            workerPool.execute {
+                            ioPool.execute {
                                 try {
                                     val fresh = resolveDnsViaSocksTcp(dnsPayload)
                                     if (fresh != null && running.get()) {
@@ -1026,7 +1116,7 @@ class PhoenixTun2Socks(
 
             if (activeDnsCounter.get() >= 48) return
             activeDnsCounter.incrementAndGet()
-            workerPool.execute {
+            ioPool.execute {
                 try {
                     val reply = resolveDnsViaSocksTcp(dnsPayload)
                     if (reply != null && running.get()) {
@@ -1107,7 +1197,7 @@ class PhoenixTun2Socks(
         val remaining = AtomicInteger(primaryUpstreams.size)
         for (upstreamIp in primaryUpstreams) {
             runCatching {
-                workerPool.execute {
+                ioPool.execute {
                     var sock: Socket? = null
                     try {
                         if (winner.isDone || !running.get()) return@execute
