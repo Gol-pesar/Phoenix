@@ -414,16 +414,21 @@ object AutoModeOptimizer {
             NetworkQualityGrade.POOR, NetworkQualityGrade.OFFLINE -> 2_800
         }
 
-        // Generous Psiphon handshake window (18-26s) so slow/congested mobile links are not killed mid-handshake
+        // Crisp attempt window (14-19s) — active handshakes automatically receive +12s/+14s grace
+        // in awaitAutoAttemptOutcome, while DPI-blackholed paths pivot fast to the next strategy!
         val recommendedAttemptTimeoutMs = when (grade) {
-            NetworkQualityGrade.EXCELLENT -> 18_000L
-            NetworkQualityGrade.GOOD -> 20_000L
-            NetworkQualityGrade.MODERATE -> 23_000L
-            NetworkQualityGrade.POOR, NetworkQualityGrade.OFFLINE -> 26_000L
+            NetworkQualityGrade.EXCELLENT -> 14_000L
+            NetworkQualityGrade.GOOD -> 15_500L
+            NetworkQualityGrade.MODERATE -> 17_000L
+            NetworkQualityGrade.POOR, NetworkQualityGrade.OFFLINE -> 19_000L
         }
 
-        // Native Direct Psiphon (Anti-DPI=OFF) + All-Protocol AUTO first (matches proven direct connect!)
-        val (recDpiMode, recFragSize, recJitterMs) = Triple(DpiEvasionMode.OFF, 16, 0)
+        // Active cellular-safe Anti-DPI by default (modem-safe 2-3ms pacing defeats Iranian DPI)
+        val (recDpiMode, recFragSize, recJitterMs) = if (dpiDetected || grade == NetworkQualityGrade.POOR) {
+            Triple(DpiEvasionMode.ANF, 4, 3)
+        } else {
+            Triple(DpiEvasionMode.STEALTH, 4, 3)
+        }
 
         val recommendedProtocol = TunnelProtocolPreset.AUTO
 
@@ -837,9 +842,9 @@ object AutoModeOptimizer {
         // Zero Akamai hits on this sweep: build immediate Akamai + Unfronted rescue strategies (NO other CDNs!)
         val directProbe = probeDirectNetworkHealth(sslFactory)
         val fallbackDpi = OptimalDpiProfile(
-            mode = networkReport?.recommendedDpiMode ?: DpiEvasionMode.STEALTH,
-            fragmentSize = networkReport?.recommendedFragmentSize ?: 16,
-            jitterMs = networkReport?.recommendedJitterMs ?: 0,
+            mode = networkReport?.recommendedDpiMode?.takeIf { it != DpiEvasionMode.OFF } ?: DpiEvasionMode.STEALTH,
+            fragmentSize = (networkReport?.recommendedFragmentSize ?: 4).coerceIn(2, 12),
+            jitterMs = (networkReport?.recommendedJitterMs ?: 3).coerceIn(2, 5),
             latencyMs = if (directProbe.reachable) directProbe.latencyMs else 500L,
         )
         return AutoDiscoveryResult(
@@ -977,10 +982,11 @@ object AutoModeOptimizer {
 
         val selectedIps = selectLowPingCleanPool(rankedPool, profile)
         val bestMs = rankedPool.first().latencyMs
-        val benchDpi = optimalDpi?.mode ?: DpiEvasionMode.OFF
-        val primaryFrag = (optimalDpi?.fragmentSize ?: 16).coerceIn(4, 32)
-        val primaryJitter = (optimalDpi?.jitterMs ?: 0).coerceIn(0, 5)
-        val evasionFallbackMode = if (benchDpi != DpiEvasionMode.OFF) benchDpi else DpiEvasionMode.STEALTH
+        val benchDpi = optimalDpi?.mode?.takeIf { it != DpiEvasionMode.OFF }
+            ?: networkReport?.recommendedDpiMode?.takeIf { it != DpiEvasionMode.OFF }
+            ?: DpiEvasionMode.STEALTH
+        val primaryFrag = (optimalDpi?.fragmentSize ?: 4).coerceIn(2, 12)
+        val primaryJitter = (optimalDpi?.jitterMs ?: 3).coerceIn(2, 5)
 
         // Put the live-verified BuiltWith Iran SNIs + EMPTY FIRST followed by proven global Akamai SNIs
         val liveMatchedSnis = rankedPool
@@ -993,14 +999,15 @@ object AutoModeOptimizer {
                 listOf("EMPTY", "www.adobe.com", "www.apple.com", "www.microsoft.com")
             ).distinct().take(8).joinToString(",")
         val secondarySniHeader = (
-            listOf("EMPTY", "www.adobe.com", "www.apple.com", "www.microsoft.com") +
-                liveMatchedSnis
+            listOf("EMPTY") +
+                liveMatchedSnis +
+                listOf("www.adobe.com", "www.apple.com", "www.microsoft.com")
             ).distinct().take(8).joinToString(",")
 
-        // Strategy 1 (Proven Fastest: Native Direct Psiphon Anti-DPI=OFF + All-Proto + Clean Akamai IPs):
-        // Avoids local HTTP CONNECT proxy overhead & lets Psiphon's native Go dialer race ALL protocols cleanly!
-        val akamaiDirectPrimary = AutoModeStrategy(
-            name = "Akamai Direct (OFF) + All-Proto (${selectedIps.size} IPs)",
+        // Strategy 1 (Primary Iranian DPI-Buster: Akamai Clean IPs + Active Paced Anti-DPI + RACE4x):
+        // Races STEALTH(4B/3ms) + FRAGMENT(4B/3ms) + ANF(2B/2ms) + STEALTH(8B/2ms) across 28 TCP dialers!
+        val akamaiAntiDpiPrimary = AutoModeStrategy(
+            name = "Akamai ${benchDpi.name} ${primaryFrag}B/${primaryJitter}ms + RACE4x (${selectedIps.size} IPs)",
             scoreMs = bestMs,
             discoveredCleanIps = selectedIps.size,
             settings = baseSettings.copy(
@@ -1015,23 +1022,7 @@ object AutoModeOptimizer {
                 frontingCleanIp = selectedIps.joinToString("\n"),
                 tunnelProtocolPreset = TunnelProtocolPreset.AUTO,
                 tlsProfilePreset = TlsProfilePreset.RANDOMIZED,
-                dpiEvasionMode = DpiEvasionMode.OFF,
-                dpiFragmentSize = primaryFrag,
-                dpiFragmentJitterMs = 0,
-                networkLatencyMultiplier = MAX_LATENCY_MULTIPLIER,
-                disableTimeouts = false,
-            ),
-        )
-
-        // Strategy 2 (Lowest-Latency Anti-DPI STEALTH/FRAGMENT + All-Proto Akamai + BuiltWith Iran SNIs):
-        val akamaiEvasionSecondary = AutoModeStrategy(
-            name = "Akamai ${evasionFallbackMode.name} ${primaryFrag}B All-Proto (${selectedIps.size} IPs)",
-            scoreMs = bestMs + 25L,
-            discoveredCleanIps = selectedIps.size,
-            settings = akamaiDirectPrimary.settings.copy(
-                frontingSniDomain = secondarySniHeader,
-                tunnelProtocolPreset = TunnelProtocolPreset.AUTO,
-                dpiEvasionMode = evasionFallbackMode,
+                dpiEvasionMode = benchDpi,
                 dpiFragmentSize = primaryFrag,
                 dpiFragmentJitterMs = primaryJitter,
                 networkLatencyMultiplier = MAX_LATENCY_MULTIPLIER,
@@ -1039,10 +1030,11 @@ object AutoModeOptimizer {
             ),
         )
 
-        // Strategy 3 (Pure Unfronted Direct Clean — keeps original ServerEntrySignaturePublicKey & full native Psiphon):
-        val unfrontedClean = AutoModeStrategy(
-            name = "Psiphon Direct Unfronted (Fronting=OFF)",
-            scoreMs = bestMs + 60L,
+        // Strategy 2 (Native Direct Psiphon — Always-On Go UseFragmentor + QUIC-OSSH + INPROXY):
+        // No local HTTP proxy, preserves original ServerEntrySignaturePublicKey & unlocks UDP/QUIC/Inproxy!
+        val nativeDirectSecondary = AutoModeStrategy(
+            name = "Psiphon Native Direct (Go-Fragmentor + QUIC/Inproxy)",
+            scoreMs = bestMs + 30L,
             discoveredCleanIps = 0,
             settings = baseSettings.copy(
                 domainFrontingEnabled = false,
@@ -1055,13 +1047,29 @@ object AutoModeOptimizer {
                 tlsProfilePreset = TlsProfilePreset.RANDOMIZED,
                 dpiEvasionMode = DpiEvasionMode.OFF,
                 dpiFragmentSize = primaryFrag,
-                dpiFragmentJitterMs = 0,
+                dpiFragmentJitterMs = primaryJitter,
                 networkLatencyMultiplier = MAX_LATENCY_MULTIPLIER,
                 disableTimeouts = false,
             ),
         )
 
-        return listOf(akamaiDirectPrimary, akamaiEvasionSecondary, unfrontedClean)
+        // Strategy 3 (Ultra-Strict Carrier DPI — Akamai Clean IPs + ANF Nested + FRONTED-MEEK + EMPTY SNI):
+        val akamaiAnfFronted = AutoModeStrategy(
+            name = "Akamai ANF Nested + FRONTED-MEEK (${selectedIps.size} IPs)",
+            scoreMs = bestMs + 55L,
+            discoveredCleanIps = selectedIps.size,
+            settings = akamaiAntiDpiPrimary.settings.copy(
+                frontingSniDomain = secondarySniHeader,
+                tunnelProtocolPreset = TunnelProtocolPreset.FRONTED_MEEK,
+                dpiEvasionMode = DpiEvasionMode.ANF,
+                dpiFragmentSize = 4,
+                dpiFragmentJitterMs = 3,
+                networkLatencyMultiplier = MAX_LATENCY_MULTIPLIER,
+                disableTimeouts = false,
+            ),
+        )
+
+        return listOf(akamaiAntiDpiPrimary, nativeDirectSecondary, akamaiAnfFronted)
     }
 
     private fun buildAkamaiRescueStrategies(
@@ -1070,17 +1078,42 @@ object AutoModeOptimizer {
         optimalDpi: OptimalDpiProfile? = null,
         networkReport: NetworkQualityReport? = null,
     ): List<AutoModeStrategy> {
-        val dpiFrag = (optimalDpi?.fragmentSize ?: 16).coerceIn(4, 32)
-        val dpiJitter = (optimalDpi?.jitterMs ?: 0).coerceIn(0, 5)
+        val rescueDpi = optimalDpi?.mode?.takeIf { it != DpiEvasionMode.OFF }
+            ?: networkReport?.recommendedDpiMode?.takeIf { it != DpiEvasionMode.OFF }
+            ?: DpiEvasionMode.STEALTH
+        val dpiFrag = (optimalDpi?.fragmentSize ?: 4).coerceIn(2, 12)
+        val dpiJitter = (optimalDpi?.jitterMs ?: 3).coerceIn(2, 5)
         val iranSnisSample = FrontingCdnProvider.AKAMAI.iranSniPresets.take(4)
-        val akamaiRescueSni = (iranSnisSample + listOf("EMPTY", "www.adobe.com", "www.apple.com", "www.microsoft.com"))
+        val akamaiRescueSni = (listOf("EMPTY") + iranSnisSample + listOf("www.adobe.com", "www.apple.com", "www.microsoft.com"))
             .distinct()
             .joinToString(",")
 
         return listOf(
+            // Rescue 1: Direct Psiphon servers with active paced Anti-DPI + RACE4x (breaks DPI on TLS-OSSH/OSSH/MEEK!)
             AutoModeStrategy(
-                name = "Psiphon Direct Unfronted (OFF)",
+                name = "Direct Anti-DPI ${rescueDpi.name} ${dpiFrag}B/${dpiJitter}ms + RACE4x",
                 scoreMs = if (directProbe.reachable) directProbe.latencyMs else 450L,
+                discoveredCleanIps = 0,
+                settings = baseSettings.copy(
+                    domainFrontingEnabled = false,
+                    ipFrontingEnabled = false,
+                    multiConnectionEnabled = false,
+                    multiConnectionCount = 1,
+                    muxConcurrency = 8,
+                    frontingCdnProvider = FrontingCdnProvider.AKAMAI,
+                    tunnelProtocolPreset = TunnelProtocolPreset.AUTO,
+                    tlsProfilePreset = TlsProfilePreset.RANDOMIZED,
+                    dpiEvasionMode = rescueDpi,
+                    dpiFragmentSize = dpiFrag,
+                    dpiFragmentJitterMs = dpiJitter,
+                    networkLatencyMultiplier = MAX_LATENCY_MULTIPLIER,
+                    disableTimeouts = false,
+                ),
+            ),
+            // Rescue 2: Pure Native Direct Psiphon (Go UseFragmentor + QUIC-OSSH + INPROXY)
+            AutoModeStrategy(
+                name = "Psiphon Native Direct (Go-Fragmentor + QUIC/Inproxy)",
+                scoreMs = if (directProbe.reachable) directProbe.latencyMs + 30L else 600L,
                 discoveredCleanIps = 0,
                 settings = baseSettings.copy(
                     domainFrontingEnabled = false,
@@ -1093,35 +1126,14 @@ object AutoModeOptimizer {
                     tlsProfilePreset = TlsProfilePreset.RANDOMIZED,
                     dpiEvasionMode = DpiEvasionMode.OFF,
                     dpiFragmentSize = dpiFrag,
-                    dpiFragmentJitterMs = 0,
+                    dpiFragmentJitterMs = dpiJitter,
                     networkLatencyMultiplier = MAX_LATENCY_MULTIPLIER,
                     disableTimeouts = false,
                 ),
             ),
+            // Rescue 3: Akamai Domain-Front + ANF Nested + EMPTY/Iran SNIs
             AutoModeStrategy(
-                name = "Akamai Domain-Front Direct (OFF)",
-                scoreMs = if (directProbe.reachable) directProbe.latencyMs + 30L else 600L,
-                discoveredCleanIps = 0,
-                settings = baseSettings.copy(
-                    domainFrontingEnabled = true,
-                    ipFrontingEnabled = false,
-                    multiConnectionEnabled = false,
-                    multiConnectionCount = 1,
-                    muxConcurrency = 8,
-                    frontingCdnProvider = FrontingCdnProvider.AKAMAI,
-                    frontingSniDomain = akamaiRescueSni,
-                    frontingEmptySni = false,
-                    tunnelProtocolPreset = TunnelProtocolPreset.AUTO,
-                    tlsProfilePreset = TlsProfilePreset.RANDOMIZED,
-                    dpiEvasionMode = DpiEvasionMode.OFF,
-                    dpiFragmentSize = dpiFrag,
-                    dpiFragmentJitterMs = 0,
-                    networkLatencyMultiplier = MAX_LATENCY_MULTIPLIER,
-                    disableTimeouts = false,
-                ),
-            ),
-            AutoModeStrategy(
-                name = "Akamai Domain-Front STEALTH ${dpiFrag}B",
+                name = "Akamai Domain-Front ANF + RACE4x",
                 scoreMs = if (directProbe.reachable) directProbe.latencyMs + 60L else 750L,
                 discoveredCleanIps = 0,
                 settings = baseSettings.copy(
@@ -1135,9 +1147,9 @@ object AutoModeOptimizer {
                     frontingEmptySni = false,
                     tunnelProtocolPreset = TunnelProtocolPreset.AUTO,
                     tlsProfilePreset = TlsProfilePreset.RANDOMIZED,
-                    dpiEvasionMode = DpiEvasionMode.STEALTH,
-                    dpiFragmentSize = dpiFrag,
-                    dpiFragmentJitterMs = dpiJitter,
+                    dpiEvasionMode = DpiEvasionMode.ANF,
+                    dpiFragmentSize = 4,
+                    dpiFragmentJitterMs = 3,
                     networkLatencyMultiplier = MAX_LATENCY_MULTIPLIER,
                     disableTimeouts = false,
                 ),
@@ -1146,9 +1158,8 @@ object AutoModeOptimizer {
     }
 
     /**
-     * Benchmarks ALL FRAGMENT & STEALTH fragment sizes & jitters (plus OFF Direct) concurrently
-     * against the fastest discovered Akamai IP in a single ~400–1100ms parallel wave, and immediately
-     * returns the exact lowest-latency working profile so zero user time is wasted.
+     * Benchmarks cellular-safe paced STEALTH, FRAGMENT & ANF profiles concurrently against the
+     * fastest discovered Akamai IP in ~400–950ms and selects the lowest-latency working Anti-DPI profile.
      */
     suspend fun benchmarkOptimalDpiFragment(
         targetIp: String,
@@ -1158,25 +1169,21 @@ object AutoModeOptimizer {
         sslFactory: SSLSocketFactory = SSLSocketFactory.getDefault() as SSLSocketFactory,
     ): OptimalDpiProfile {
         val candidates = listOf(
+            Triple(DpiEvasionMode.STEALTH, 4, 2),
+            Triple(DpiEvasionMode.STEALTH, 6, 3),
+            Triple(DpiEvasionMode.STEALTH, 8, 2),
+            Triple(DpiEvasionMode.FRAGMENT, 4, 2),
+            Triple(DpiEvasionMode.FRAGMENT, 8, 3),
+            Triple(DpiEvasionMode.ANF, 2, 2),
+            Triple(DpiEvasionMode.ANF, 4, 3),
             Triple(DpiEvasionMode.OFF, 16, 0),
-            Triple(DpiEvasionMode.FRAGMENT, 4, 0),
-            Triple(DpiEvasionMode.FRAGMENT, 8, 0),
-            Triple(DpiEvasionMode.FRAGMENT, 16, 0),
-            Triple(DpiEvasionMode.FRAGMENT, 32, 0),
-            Triple(DpiEvasionMode.FRAGMENT, 8, 1),
-            Triple(DpiEvasionMode.STEALTH, 4, 0),
-            Triple(DpiEvasionMode.STEALTH, 8, 0),
-            Triple(DpiEvasionMode.STEALTH, 16, 0),
-            Triple(DpiEvasionMode.STEALTH, 32, 0),
-            Triple(DpiEvasionMode.STEALTH, 8, 1),
-            Triple(DpiEvasionMode.STEALTH, 16, 1),
         )
         val dispatcher = getCacheVerifyDispatcher()
         val results = ConcurrentLinkedQueue<OptimalDpiProfile>()
         val completed = AtomicInteger(0)
         val startMs = System.currentTimeMillis()
 
-        withTimeoutOrNull(1_150L) {
+        withTimeoutOrNull(1_050L) {
             coroutineScope {
                 val jobs = candidates.map { (mode, fragSize, jitterMs) ->
                     launch(dispatcher) {
@@ -1209,10 +1216,9 @@ object AutoModeOptimizer {
                         delay(25L)
                         val elapsed = System.currentTimeMillis() - startMs
                         val snap = results.toList()
-                        val hasFrag = snap.any { it.mode == DpiEvasionMode.FRAGMENT }
                         val hasStealth = snap.any { it.mode == DpiEvasionMode.STEALTH }
-                        // Fast early-exit once both FRAGMENT & STEALTH have returned low-latency winners
-                        if (elapsed >= 380L && snap.size >= 5 && hasFrag && hasStealth) {
+                        val hasFragOrAnf = snap.any { it.mode == DpiEvasionMode.FRAGMENT || it.mode == DpiEvasionMode.ANF }
+                        if (elapsed >= 360L && snap.size >= 4 && hasStealth && hasFragOrAnf) {
                             jobs.forEach { it.cancel() }
                             break
                         }
@@ -1223,24 +1229,18 @@ object AutoModeOptimizer {
             }
         }
 
-        // Match the absolute lowest-latency responding FRAGMENT/STEALTH/OFF profile
+        // Always prefer the lowest-latency working active Anti-DPI profile (STEALTH/FRAGMENT/ANF)
+        // because Strategy 2 already covers pure Direct Native Psiphon (OFF + Go Fragmentor + QUIC).
         val sorted = results.sortedBy { it.latencyMs }
-        val fastest = sorted.firstOrNull()
-        if (fastest != null) {
-            if (fastest.mode == DpiEvasionMode.OFF) {
-                // Only prefer 0ms STEALTH/FRAGMENT over OFF if virtually identical RTT (<= 6ms)
-                val closeZeroJitter = sorted.firstOrNull {
-                    it.mode != DpiEvasionMode.OFF && it.jitterMs == 0 && (it.latencyMs - fastest.latencyMs) <= 6L
-                }
-                if (closeZeroJitter != null) return closeZeroJitter
-            }
-            return fastest
+        val fastestActiveDpi = sorted.firstOrNull { it.mode != DpiEvasionMode.OFF }
+        if (fastestActiveDpi != null) {
+            return fastestActiveDpi
         }
         return OptimalDpiProfile(
             mode = DpiEvasionMode.STEALTH,
-            fragmentSize = 16,
-            jitterMs = 0,
-            latencyMs = 900L,
+            fragmentSize = 4,
+            jitterMs = 3,
+            latencyMs = sorted.firstOrNull()?.latencyMs ?: 900L,
         )
     }
 

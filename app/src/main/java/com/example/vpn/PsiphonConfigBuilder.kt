@@ -274,16 +274,35 @@ object PsiphonConfigBuilder {
 
         // Protocol selection:
         // - Explicit preset (e.g. FRONTED_MEEK) restricts Psiphon to those exact protocols.
-        // - AUTO leaves LimitTunnelProtocols unset so Psiphon simultaneously races patched
-        //   FRONTED-MEEK entries alongside OSSH, TLS-OSSH, QUIC-OSSH, UNFRONTED-MEEK, and INPROXY
-        //   (critical for Irancell / strict carriers where fronted Akamai may be throttled).
+        // - AUTO with local Anti-DPI HTTP CONNECT proxy restricts to TCP-compatible protocols so
+        //   dial workers are NEVER wasted on UDP/QUIC/WebRTC dials that cannot cross HTTP CONNECT.
+        // - AUTO with direct native Psiphon (dpiEvasionMode == OFF) leaves LimitTunnelProtocols
+        //   unset so Psiphon races QUIC-OSSH, INPROXY, FRONTED-MEEK, TLS-OSSH, and OSSH together.
+        val localAntiDpiProxyActive = settings.dpiEvasionMode != DpiEvasionMode.OFF && !settings.upstreamProxyEnabled
         if (settings.tunnelProtocolPreset.psiphonProtocols.isNotEmpty()) {
             root.put("LimitTunnelProtocols", JSONArray(settings.tunnelProtocolPreset.psiphonProtocols))
+        } else if (localAntiDpiProxyActive) {
+            root.put(
+                "LimitTunnelProtocols",
+                JSONArray(
+                    listOf(
+                        "FRONTED-MEEK-OSSH",
+                        "FRONTED-MEEK-HTTP-OSSH",
+                        "TLS-OSSH",
+                        "OSSH",
+                        "UNFRONTED-MEEK-HTTPS-OSSH",
+                        "UNFRONTED-MEEK-OSSH",
+                        "UNFRONTED-MEEK-SESSION-TICKET-OSSH",
+                        "SSH",
+                    ),
+                ),
+            )
         }
 
         // Calm, carrier-safe Go dialer concurrency:
         // Strictly respect multiConnectionEnabled (do not let MUX inflate TunnelPoolSize >= 2)
-        // and keep ConnectionWorkerPoolSize low (16-28) to avoid Iranian mobile CGNAT throttling.
+        // and keep ConnectionWorkerPoolSize at 28 so the 4-way Anti-DPI race gets 7 workers/profile
+        // without tripping Iranian mobile CGNAT SYN throttling.
         val effectivePoolSize = if (settings.multiConnectionEnabled) {
             settings.multiConnectionCount.coerceIn(2, 4)
         } else {
@@ -291,9 +310,9 @@ object PsiphonConfigBuilder {
         }
         root.put("TunnelPoolSize", effectivePoolSize)
         val workerPoolSize = if (effectivePoolSize > 1) {
-            (effectivePoolSize * 10).coerceIn(24, 32)
+            (effectivePoolSize * 10).coerceIn(28, 36)
         } else {
-            24
+            28
         }
         root.put("ConnectionWorkerPoolSize", workerPoolSize)
 
@@ -313,9 +332,9 @@ object PsiphonConfigBuilder {
             val rotated = autoRotateTlsProfiles[tlsRotationCounter.getAndIncrement() % autoRotateTlsProfiles.size]
             root.put("CustomTLSProfile", rotated)
         }
-        if (settings.dpiEvasionMode != DpiEvasionMode.OFF) {
-            root.put("UseFragmentor", true)
-        }
+        // Always enable Psiphon's built-in Go TCP/TLS fragmentor (zero extra proxy hop)
+        // so BOTH direct connections and fronted/proxied connections defeat ISP DPI!
+        root.put("UseFragmentor", true)
         if (settings.networkLatencyMultiplier > 1.05f) {
             root.put("NetworkLatencyMultiplier", settings.networkLatencyMultiplier.toDouble())
         }

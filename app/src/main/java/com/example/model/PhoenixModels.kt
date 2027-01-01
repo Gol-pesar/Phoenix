@@ -448,8 +448,8 @@ data class PhoenixSettings(
     // Protocol, TLS & Anti-DPI Evasion Engine
     val tunnelProtocolPreset: TunnelProtocolPreset = TunnelProtocolPreset.FRONTED_MEEK,
     val tlsProfilePreset: TlsProfilePreset = TlsProfilePreset.RANDOMIZED,
-    val dpiEvasionMode: DpiEvasionMode = DpiEvasionMode.FRAGMENT,
-    val dpiFragmentSize: Int = 12,
+    val dpiEvasionMode: DpiEvasionMode = DpiEvasionMode.STEALTH,
+    val dpiFragmentSize: Int = 6,
     val dpiFragmentJitterMs: Int = 2,
     val dpiAutoTlsRotate: Boolean = true,
     val networkLatencyMultiplier: Float = 3.0f,
@@ -504,9 +504,9 @@ data class CachedAutoStrategy(
     val networkLatencyMultiplier: Float,
     val disableTimeouts: Boolean,
     val lastConnectedRegion: String = "",
-    val dpiEvasionMode: DpiEvasionMode = DpiEvasionMode.FRAGMENT,
-    val dpiFragmentSize: Int = 12,
-    val dpiFragmentJitterMs: Int = 1,
+    val dpiEvasionMode: DpiEvasionMode = DpiEvasionMode.STEALTH,
+    val dpiFragmentSize: Int = 6,
+    val dpiFragmentJitterMs: Int = 2,
 ) {
     fun applyTo(
         baseSettings: PhoenixSettings,
@@ -526,7 +526,7 @@ data class CachedAutoStrategy(
         networkLatencyMultiplier = networkLatencyMultiplier.coerceIn(1.0f, 3.0f),
         disableTimeouts = disableTimeouts,
         dpiEvasionMode = dpiEvasionMode,
-        dpiFragmentSize = dpiFragmentSize.coerceIn(4, 32),
+        dpiFragmentSize = dpiFragmentSize.coerceIn(2, 32),
         dpiFragmentJitterMs = dpiFragmentJitterMs.coerceIn(0, 10),
     )
 

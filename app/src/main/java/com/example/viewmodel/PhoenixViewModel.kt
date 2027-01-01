@@ -824,6 +824,12 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                                 s = currentSettings,
                                 connectedRegion = preferredRegion,
                             )
+                            val cachedDpiMode = baseCached.dpiEvasionMode.takeIf { it != DpiEvasionMode.OFF }
+                                ?: DpiEvasionMode.STEALTH
+                            val cachedFrag = baseCached.dpiFragmentSize.takeIf { baseCached.dpiEvasionMode != DpiEvasionMode.OFF }
+                                ?.coerceIn(2, 12) ?: 4
+                            val cachedJitter = baseCached.dpiFragmentJitterMs.takeIf { baseCached.dpiEvasionMode != DpiEvasionMode.OFF }
+                                ?.coerceIn(2, 5) ?: 3
                             val refinedCached = baseCached.copy(
                                 domainFrontingEnabled = true,
                                 ipFrontingEnabled = true,
@@ -832,9 +838,9 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                                 frontingSniDomain = upgradedSni,
                                 frontingCleanIp = liveIpList.take(profile.maxCleanIpsInPool).joinToString("\n"),
                                 tunnelProtocolPreset = TunnelProtocolPreset.AUTO,
-                                dpiEvasionMode = DpiEvasionMode.OFF,
-                                dpiFragmentSize = 16,
-                                dpiFragmentJitterMs = 0,
+                                dpiEvasionMode = cachedDpiMode,
+                                dpiFragmentSize = cachedFrag,
+                                dpiFragmentJitterMs = cachedJitter,
                                 networkLatencyMultiplier = AutoModeOptimizer.MAX_LATENCY_MULTIPLIER,
                                 disableTimeouts = false,
                             )
@@ -853,7 +859,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                                 cachedRace?.rankedReachableRegions?.forEach { r -> if (r !in this) add(r) }
                             }
                             val cachedVerifiedIps = cachedRace?.verifiedReachableServerIps.orEmpty()
-                            val cachedBaseTimeout = netReport.recommendedAttemptTimeoutMs.coerceIn(18_000L, 26_000L)
+                            val cachedBaseTimeout = netReport.recommendedAttemptTimeoutMs.coerceIn(13_500L, 18_500L)
                             val cachedPhases: List<Pair<String, Long>> = if (explicitUserRegion.isNotBlank() && !isDoubleHop) {
                                 listOf(explicitUserRegion to cachedBaseTimeout, "" to cachedBaseTimeout)
                             } else if (isDoubleHop) {
@@ -888,7 +894,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                                 val tagRegion = if (isDoubleHop) "Hop1:AUTO" else targetRegion.ifBlank { "ANY" }
                                 TunnelStateHolder.appendLog(
                                     LogLevel.INFO,
-                                    "Auto Mode [Pool A]: Direct fast-track (${liveIpList.size} live IPs • best ${bestCachedMs}ms | Anti-DPI=OFF | All-Proto | $regionLogLabel)…",
+                                    "Auto Mode [Pool A]: Anti-DPI fast-track (${liveIpList.size} live IPs • best ${bestCachedMs}ms | Anti-DPI=${refinedCached.dpiEvasionMode.name} ${cachedFrag}B/${cachedJitter}ms+RACE4x | $regionLogLabel)…",
                                 )
                                 val cachedSettings = refinedCached.applyTo(
                                     baseSettings = currentSettings,
@@ -1047,7 +1053,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                     }
                     val poolBVerifiedIps = poolBRace?.verifiedReachableServerIps.orEmpty()
 
-                    val baseAttemptTimeoutMs = maxOf(netReport.recommendedAttemptTimeoutMs, 18_000L)
+                    val baseAttemptTimeoutMs = netReport.recommendedAttemptTimeoutMs.coerceIn(14_000L, 19_000L)
                     for ((index, strategy) in strategies.withIndex()) {
                         if (!isActive || userCancelledConnect) return@launch
                         val isLastStrategy = index == strategies.lastIndex
@@ -1095,8 +1101,8 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                             )
 
                             val attemptTimeoutMs = when {
-                                isFinalInRound -> baseAttemptTimeoutMs + 5_000L
-                                targetRegion.isNotBlank() && !isDoubleHop -> (baseAttemptTimeoutMs - 1_000L).coerceAtLeast(16_000L)
+                                isFinalInRound -> baseAttemptTimeoutMs + 4_000L
+                                targetRegion.isNotBlank() && !isDoubleHop -> (baseAttemptTimeoutMs - 1_000L).coerceAtLeast(13_000L)
                                 else -> baseAttemptTimeoutMs
                             }
 
@@ -1220,8 +1226,9 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                 stage2BonusUsed = true
                 effectiveTimeout = maxOf(effectiveTimeout, waitedMs + 14_000L)
             }
-            // Fast fail-over in Auto Mode only if completely silent after 15s (no ApplicationParameters at all)
-            if (waitedMs >= 15_000L && snap.handshakeProgress == 0 && !snap.hop2Connecting && effectiveTimeout != Long.MAX_VALUE) {
+            // Fast fail-over in Auto Mode if completely silent after 11.5s (no ApplicationParameters at all)
+            // while live handshakes (handshakeProgress >= 1) keep full +12s/+14s protection.
+            if (waitedMs >= 11_500L && snap.handshakeProgress == 0 && !snap.hop2Connecting && effectiveTimeout != Long.MAX_VALUE) {
                 return AutoAttemptOutcome.FAILED_OR_TIMEOUT
             }
             // When Hop 1 succeeds and Hop 2 starts chaining in Psiphon-in-Psiphon mode, grant Hop 2 a full 18s window

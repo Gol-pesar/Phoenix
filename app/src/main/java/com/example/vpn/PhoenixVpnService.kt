@@ -969,7 +969,7 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
             activeParams.psiphonInPsiphon -> "Psiphon-in-Psiphon (Hop1=AUTO -> Hop2=${activeParams.egressRegion.ifBlank { "AUTO" }})"
             else -> "Direct"
         }
-        val dpiLabel = if (activeParams.dpiMultiRace) "${activeParams.dpiEvasionMode.name}+RACE3x" else activeParams.dpiEvasionMode.name
+        val dpiLabel = if (activeParams.dpiMultiRace) "${activeParams.dpiEvasionMode.name}+RACE4x" else activeParams.dpiEvasionMode.name
         emitLog(
             LogLevel.INFO,
             "Loaded Psiphon config (Mode=$modeLabel, AntiDPI=$dpiLabel, SOCKS=${activeParams.socksPort}, HTTP=${activeParams.httpPort})",

@@ -12,8 +12,11 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLSocket
@@ -58,12 +61,13 @@ class PhoenixDpiEvasionProxy(
 
         private val ANF_DSCP_CLASSES = intArrayOf(0x10, 0x00, 0x18, 0x28)
 
-        // Low-footprint 3-profile Auto Mode race: avoids 1-byte ANF micro-slice floods and includes
-        // unmanipulated Direct (OFF) for networks where stateful DPI penalizes active packet slicing.
+        // High-potency 4-profile Auto Mode race tuned for Iranian mobile/fixed DPI (MCI/Irancell/TCI):
+        // Every profile enforces 2-3ms cellular pacing so LTE/5G modems cannot re-coalesce split writes.
         private val RACE_PROFILES = listOf(
-            Triple(DpiEvasionMode.STEALTH, 16, 0),
-            Triple(DpiEvasionMode.FRAGMENT, 16, 0),
-            Triple(DpiEvasionMode.OFF, 16, 0),
+            Triple(DpiEvasionMode.STEALTH, 4, 3),
+            Triple(DpiEvasionMode.FRAGMENT, 4, 3),
+            Triple(DpiEvasionMode.ANF, 2, 2),
+            Triple(DpiEvasionMode.STEALTH, 8, 2),
         )
 
         // Realistic browser web packet-size distribution (weights: 5/10/15/20/30/20%)
@@ -76,13 +80,13 @@ class PhoenixDpiEvasionProxy(
             repeat(20) { add(1400) }
         }.toIntArray()
 
-        // High-availability permitted web hosts for TSFI concurrent statistical cover traffic
+        // High-availability permitted domestic web hosts for TSFI concurrent statistical cover traffic
         private val TSFI_NOISE_TARGETS = listOf(
             "www.aparat.com",
             "www.digikala.com",
             "www.varzesh3.com",
-            "www.google.com",
-            "www.wikipedia.org",
+            "www.namnak.com",
+            "www.shaparak.ir",
         )
 
         private val TSFI_USER_AGENTS = listOf(
@@ -129,8 +133,10 @@ class PhoenixDpiEvasionProxy(
                 return
             }
 
-            val frag = fragmentSize.coerceIn(4, 64)
-            val maxJitter = jitterMs.coerceIn(0, 15)
+            val frag = fragmentSize.coerceIn(2, 32)
+            // Enforce cellular-safe minimum pacing (2ms) so LTE/5G baseband modems do not coalesce
+            // back-to-back TCP segments into a single IP frame visible to stateful DPI.
+            val pacingMs = jitterMs.coerceIn(2, 12)
 
             // Check if this is a TLS Handshake ClientHello record:
             // Byte 0 = 0x16 (Handshake), Byte 1 = 0x03 (TLS 1.x), Byte 5 = 0x01 (ClientHello)
@@ -150,20 +156,19 @@ class PhoenixDpiEvasionProxy(
                     }
 
                     if (mode == DpiEvasionMode.STEALTH) {
-                        // RFC-valid TLS Record-Layer Split honoring fragmentSize across the SNI hostname:
-                        val sniStart = (sniRange?.first ?: (splitPoint - 6).coerceAtLeast(8)).coerceIn(8, recordLen - 8)
+                        // Aggressive RFC-valid TLS Record-Layer Split (3-4 separate TLS records + paced flushes):
+                        // Record 1 carries only the first 2-4 bytes of ClientHello (defeats first-record JA3/SNI DPI),
+                        // followed by 1-2 cuts directly inside the SNI hostname, then the tail record.
+                        val sniStart = (sniRange?.first ?: (splitPoint - 6).coerceAtLeast(10)).coerceIn(8, recordLen - 8)
                         val sniEnd = (sniRange?.last ?: (splitPoint + 6).coerceAtMost(recordLen - 4)).coerceIn(sniStart + 2, recordLen - 1)
                         val cuts = mutableListOf<Int>()
-                        if (frag <= 12 && (sniEnd - sniStart) > frag) {
-                            // Tight multi-record TLS split right through the SNI string (3-4 RFC-valid records)
-                            var pos = (sniStart + (frag / 2).coerceAtLeast(2)).coerceIn(8, recordLen - 4)
-                            while (pos < sniEnd && cuts.size < 3) {
-                                cuts.add(pos)
-                                pos += frag.coerceAtLeast(4)
-                            }
-                        }
-                        if (cuts.isEmpty()) {
-                            cuts.add(splitPoint)
+                        val firstCut = Random.nextInt(2, 6).coerceIn(2, (sniStart - 2).coerceAtLeast(2))
+                        cuts.add(firstCut)
+                        val sniCut1 = (sniStart + 2).coerceIn(firstCut + 2, recordLen - 4)
+                        cuts.add(sniCut1)
+                        val sniCut2 = (sniCut1 + frag.coerceIn(3, 8)).coerceAtMost(sniEnd)
+                        if (sniCut2 > sniCut1 + 1 && sniCut2 < recordLen - 2) {
+                            cuts.add(sniCut2)
                         }
                         var cursor = 0
                         for (cut in cuts) {
@@ -172,7 +177,7 @@ class PhoenixDpiEvasionProxy(
                                 val rec = buildTlsHandshakeRecord(data, 5 + cursor, chunkLen)
                                 out.write(rec, 0, rec.size)
                                 out.flush()
-                                if (maxJitter > 0) sleepMicroJitter(maxJitter.coerceAtMost(2))
+                                sleepPaced(pacingMs)
                                 cursor = cut
                             }
                         }
@@ -189,18 +194,30 @@ class PhoenixDpiEvasionProxy(
                         return
                     }
 
-                    // Surgical FRAGMENT mode honoring exact fragmentSize across the SNI hostname (2-5 TCP segments)
-                    val absSniStart = (5 + (sniRange?.first ?: (splitPoint - 4).coerceAtLeast(8))).coerceIn(8, length - 4)
+                    // Surgical FRAGMENT mode:
+                    // 1) Tiny 2-3B cut inside the 5-byte TLS record header (breaks TLS magic-byte DPI classifiers)
+                    // 2) Prefix up to inside the SNI hostname
+                    // 3) Tight paced micro-slices across the SNI hostname
+                    val headerCut = Random.nextInt(2, 4).coerceAtMost(length - 4)
+                    val absSniStart = (5 + (sniRange?.first ?: (splitPoint - 4).coerceAtLeast(8))).coerceIn(headerCut + 4, length - 4)
                     val absSniEnd = (5 + (sniRange?.last ?: (splitPoint + 6).coerceAtMost(recordLen - 2))).coerceIn(absSniStart + 2, length - 1)
-                    out.write(data, 0, absSniStart)
+                    out.write(data, 0, headerCut)
                     out.flush()
-                    var pos = absSniStart
+                    sleepPaced(pacingMs)
+
+                    val midFirstSni = (absSniStart + 2).coerceAtMost(absSniEnd)
+                    out.write(data, headerCut, midFirstSni - headerCut)
+                    out.flush()
+                    sleepPaced(pacingMs)
+
+                    var pos = midFirstSni
                     var sniPieces = 0
+                    val sniStep = frag.coerceIn(2, 8)
                     while (pos < absSniEnd && sniPieces < 4) {
-                        val step = minOf(frag, absSniEnd - pos).coerceAtLeast(1)
+                        val step = minOf(sniStep, absSniEnd - pos).coerceAtLeast(1)
                         out.write(data, pos, step)
                         out.flush()
-                        if (maxJitter > 0) sleepMicroJitter(maxJitter.coerceAtMost(2))
+                        sleepPaced(pacingMs)
                         pos += step
                         sniPieces++
                     }
@@ -212,8 +229,34 @@ class PhoenixDpiEvasionProxy(
                 }
             }
 
-            // Non-TLS (HTTP Host header / OSSH): fast 4-cut header split with minimal delay
-            writeTcpFragmented(out, data, length, frag, maxJitter.coerceAtMost(1), maxFragments = 4)
+            // Plaintext HTTP (FRONTED-MEEK-HTTP-OSSH / UNFRONTED-MEEK-OSSH): slice directly across the Host: header
+            val httpHostRange = findHttpHostValueRange(data, length)
+            if (httpHostRange != null) {
+                val cut1 = (httpHostRange.first + 2).coerceIn(4, length - 2)
+                out.write(data, 0, cut1)
+                out.flush()
+                sleepPaced(pacingMs)
+                var pos = cut1
+                var hostPieces = 0
+                val stepSize = frag.coerceIn(2, 6)
+                while (pos < httpHostRange.last && hostPieces < 4) {
+                    val step = minOf(stepSize, httpHostRange.last - pos).coerceAtLeast(1)
+                    out.write(data, pos, step)
+                    out.flush()
+                    sleepPaced(pacingMs)
+                    pos += step
+                    hostPieces++
+                }
+                if (pos < length) {
+                    out.write(data, pos, length - pos)
+                    out.flush()
+                }
+                return
+            }
+
+            // Binary OSSH / SSH opening handshake: tiny 3-6B opening segment + paced small slices
+            // to break OSSH first-packet entropy and length classifiers.
+            writeTcpFragmented(out, data, length, frag.coerceIn(4, 12), pacingMs, maxFragments = 5)
         }
 
         /**
@@ -433,34 +476,63 @@ class PhoenixDpiEvasionProxy(
             }.getOrNull()
         }
 
+        private fun findHttpHostValueRange(data: ByteArray, length: Int): IntRange? {
+            if (length < 24) return null
+            // Quick ASCII check for common HTTP request verbs
+            val b0 = data[0].toInt() and 0xFF
+            if (b0 != 'G'.code && b0 != 'P'.code && b0 != 'H'.code && b0 != 'O'.code) return null
+            val limit = length.coerceAtMost(1024)
+            val text = String(data, 0, limit, Charsets.ISO_8859_1)
+            val idx = text.indexOf("\r\nHost:", ignoreCase = true)
+            if (idx < 0) return null
+            val valStart = idx + 7
+            val lineEnd = text.indexOf("\r\n", valStart)
+            if (lineEnd <= valStart + 2) return null
+            var trimmedStart = valStart
+            while (trimmedStart < lineEnd && text[trimmedStart] == ' ') trimmedStart++
+            if (lineEnd - trimmedStart < 3) return null
+            return trimmedStart..lineEnd
+        }
+
         private fun writeTcpFragmented(
             out: OutputStream,
             data: ByteArray,
             length: Int,
             fragSize: Int,
-            maxJitterMs: Int,
+            pacingMs: Int,
             maxFragments: Int,
         ) {
             var offset = 0
             var count = 0
             while (offset < length && count < maxFragments) {
                 val step = if (count == 0) {
-                    (fragSize / 2).coerceIn(4, 16).coerceAtMost(length - offset)
+                    Random.nextInt(3, 7).coerceAtMost(length - offset)
                 } else {
-                    val jitteredSize = (fragSize + Random.nextInt(-2, 4)).coerceAtLeast(4)
+                    val jitteredSize = (fragSize + Random.nextInt(-2, 4)).coerceAtLeast(3)
                     jitteredSize.coerceAtMost(length - offset)
                 }
                 out.write(data, offset, step)
                 out.flush()
                 offset += step
                 count++
-                if (offset < length && maxJitterMs > 0) {
-                    sleepMicroJitter(maxJitterMs)
+                if (offset < length && pacingMs > 0) {
+                    sleepPaced(pacingMs)
                 }
             }
             if (offset < length) {
                 out.write(data, offset, length - offset)
                 out.flush()
+            }
+        }
+
+        private fun sleepPaced(targetMs: Int) {
+            val minMs = (targetMs - 1).coerceAtLeast(1)
+            val maxMs = (targetMs + 1).coerceAtLeast(minMs)
+            val delay = Random.nextInt(minMs, maxMs + 1).toLong()
+            try {
+                Thread.sleep(delay)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
             }
         }
 
@@ -498,17 +570,28 @@ class PhoenixDpiEvasionProxy(
         }
         serverSocket = server
 
-        val exec = Executors.newCachedThreadPool { r ->
-            Thread(
-                {
-                    runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY) }
-                    r.run()
-                },
-                "phoenix-dpi-proxy",
-            ).apply {
-                isDaemon = true
-                priority = Thread.NORM_PRIORITY + 1
-            }
+        val threadSeq = AtomicInteger(0)
+        val exec = ThreadPoolExecutor(
+            8,
+            128,
+            30L,
+            TimeUnit.SECONDS,
+            SynchronousQueue(),
+            { r ->
+                Thread(
+                    {
+                        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_DEFAULT) }
+                        r.run()
+                    },
+                    "phoenix-dpi-proxy-${threadSeq.incrementAndGet()}",
+                ).apply {
+                    isDaemon = true
+                    priority = Thread.NORM_PRIORITY
+                }
+            },
+            ThreadPoolExecutor.AbortPolicy(),
+        ).apply {
+            allowCoreThreadTimeOut(true)
         }
         pool = exec
         exec.execute { acceptLoop(server) }
@@ -521,13 +604,13 @@ class PhoenixDpiEvasionProxy(
         }
 
         val profileDesc = if (multiProfileRace) {
-            "mode=FAST-MATCH(${mode.name} ${fragmentSize}B/${jitterMs}ms + RACE3x, NoiseFlow=OFF)"
+            "mode=DPI-RACE4x(${mode.name} ${fragmentSize}B/${jitterMs.coerceAtLeast(2)}ms + STEALTH/FRAG/ANF, NoiseFlow=OFF)"
         } else {
             when (mode) {
                 DpiEvasionMode.ANF -> "mode=ANF(RTT-Adaptive Nested, jitter=${jitterMs.coerceIn(1, 5)}ms)"
                 DpiEvasionMode.TSFI -> "mode=TSFI(WebMorph + 2x HTTPS NoiseFlow)"
                 DpiEvasionMode.ANF_TSFI -> "mode=ANF+TSFI Hybrid(RTT-Adaptive Nested + WebMorph + NoiseFlow)"
-                else -> "mode=${mode.name}, frag=${fragmentSize}B, jitter=${jitterMs}ms"
+                else -> "mode=${mode.name}, frag=${fragmentSize}B, pace=${jitterMs.coerceAtLeast(2)}ms"
             }
         }
         onLog(
@@ -649,7 +732,11 @@ class PhoenixDpiEvasionProxy(
                 runCatching { client.close() }
                 break
             }
-            exec.execute { handleConnectClient(client) }
+            try {
+                exec.execute { handleConnectClient(client) }
+            } catch (_: Exception) {
+                runCatching { client.close() }
+            }
         }
     }
 
@@ -729,7 +816,7 @@ class PhoenixDpiEvasionProxy(
     }
 
     private val effectiveRaceProfiles: List<Triple<DpiEvasionMode, Int, Int>> by lazy {
-        val primary = Triple(mode, fragmentSize.coerceIn(4, 64), jitterMs.coerceIn(0, 10))
+        val primary = Triple(mode, fragmentSize.coerceIn(2, 32), jitterMs.coerceIn(2, 10))
         (listOf(primary) + RACE_PROFILES).distinct().take(4)
     }
 
