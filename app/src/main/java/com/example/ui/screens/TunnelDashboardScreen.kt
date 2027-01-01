@@ -110,6 +110,7 @@ fun TunnelDashboardScreen(
     onKillServer: () -> Unit,
     onTestRealDelay: () -> Unit,
     onTestAllCountries: () -> Unit = {},
+    onTestCountryServers: (String) -> Unit = {},
     onToggleAutoMode: (Boolean) -> Unit,
     onTogglePsiphonInPsiphon: (Boolean) -> Unit,
     onTogglePsiphonCloudflare: (Boolean) -> Unit,
@@ -1217,12 +1218,21 @@ fun TunnelDashboardScreen(
                                     color = cs.primary,
                                 )
                                 Spacer(Modifier.width(6.dp))
-                                Text(
-                                    text = String.format(
+                                val progressText = if (countryRaceState.totalServersCount > 0) {
+                                    String.format(
+                                        strings.testingCountriesProgress,
+                                        countryRaceState.testedServersCount,
+                                        countryRaceState.totalServersCount,
+                                    )
+                                } else {
+                                    String.format(
                                         strings.testingCountriesProgress,
                                         countryRaceState.completedCount,
                                         countryRaceState.totalCount.coerceAtLeast(1),
-                                    ),
+                                    )
+                                }
+                                Text(
+                                    text = progressText,
                                     style = MaterialTheme.typography.labelMedium,
                                     maxLines = 1,
                                     softWrap = false,
@@ -1250,12 +1260,17 @@ fun TunnelDashboardScreen(
                     style = MaterialTheme.typography.bodySmall,
                     color = cs.onSurfaceVariant,
                 )
-                if (!showCfProxyCountryList && countryRaceState.isTesting && countryRaceState.totalCount > 0) {
+                if (!showCfProxyCountryList && countryRaceState.isTesting &&
+                    (countryRaceState.totalServersCount > 0 || countryRaceState.totalCount > 0)
+                ) {
+                    val progressFraction = if (countryRaceState.totalServersCount > 0) {
+                        (countryRaceState.testedServersCount.toFloat() / countryRaceState.totalServersCount.toFloat()).coerceIn(0f, 1f)
+                    } else {
+                        (countryRaceState.completedCount.toFloat() / countryRaceState.totalCount.toFloat()).coerceIn(0f, 1f)
+                    }
                     Spacer(Modifier.height(8.dp))
                     LinearProgressIndicator(
-                        progress = {
-                            (countryRaceState.completedCount.toFloat() / countryRaceState.totalCount.toFloat()).coerceIn(0f, 1f)
-                        },
+                        progress = { progressFraction },
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(4.dp)
@@ -1490,42 +1505,56 @@ fun TunnelDashboardScreen(
                                         }
                                     }
                                     if (item.code.isNotBlank()) {
+                                        val isThisCountryTesting = countryRaceState.isTesting && (
+                                            countryRaceState.targetRegionCode.equals(item.code, ignoreCase = true) ||
+                                                (countryRaceState.targetRegionCode.isBlank() && probeResult == null)
+                                            )
                                         when {
-                                            probeResult != null && probeResult.reachable -> {
-                                                Surface(
-                                                    shape = RoundedCornerShape(8.dp),
-                                                    color = cs.tertiary.copy(alpha = 0.16f),
-                                                    border = BorderStroke(0.8.dp, cs.tertiary.copy(alpha = 0.42f)),
-                                                ) {
-                                                    Text(
-                                                        text = "${probeResult.latencyMs}ms",
-                                                        fontFamily = MonoFontFamily,
-                                                        fontSize = 11.sp,
-                                                        fontWeight = FontWeight.Bold,
-                                                        color = cs.tertiary,
-                                                        maxLines = 1,
-                                                        softWrap = false,
-                                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                                                    )
-                                                }
-                                            }
-                                            countryRaceState.isTesting && probeResult == null -> {
+                                            isThisCountryTesting -> {
                                                 CircularProgressIndicator(
                                                     modifier = Modifier.size(16.dp),
                                                     strokeWidth = 2.dp,
                                                     color = cs.primary,
                                                 )
                                             }
+                                            probeResult != null && probeResult.reachable -> {
+                                                val badgeLabel = if (probeResult.serverCount > 0) {
+                                                    "${probeResult.latencyMs}ms • ${probeResult.reachableServerCount}/${probeResult.serverCount}"
+                                                } else {
+                                                    "${probeResult.latencyMs}ms"
+                                                }
+                                                Surface(
+                                                    shape = RoundedCornerShape(8.dp),
+                                                    color = cs.tertiary.copy(alpha = 0.16f),
+                                                    border = BorderStroke(0.8.dp, cs.tertiary.copy(alpha = 0.42f)),
+                                                ) {
+                                                    Text(
+                                                        text = badgeLabel,
+                                                        fontFamily = MonoFontFamily,
+                                                        fontSize = 10.5.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = cs.tertiary,
+                                                        maxLines = 1,
+                                                        softWrap = false,
+                                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                                                    )
+                                                }
+                                            }
                                             probeResult != null && !probeResult.reachable -> {
+                                                val blockedLabel = if (probeResult.serverCount > 0) {
+                                                    "${strings.countryUnreachableLabel} 0/${probeResult.serverCount}"
+                                                } else {
+                                                    strings.countryUnreachableLabel
+                                                }
                                                 Surface(
                                                     shape = RoundedCornerShape(8.dp),
                                                     color = cs.error.copy(alpha = 0.12f),
                                                     border = BorderStroke(0.8.dp, cs.error.copy(alpha = 0.35f)),
                                                 ) {
                                                     Text(
-                                                        text = strings.countryUnreachableLabel,
+                                                        text = blockedLabel,
                                                         fontFamily = MonoFontFamily,
-                                                        fontSize = 10.5.sp,
+                                                        fontSize = 10.sp,
                                                         fontWeight = FontWeight.SemiBold,
                                                         color = cs.error,
                                                         maxLines = 1,
@@ -1534,6 +1563,18 @@ fun TunnelDashboardScreen(
                                                     )
                                                 }
                                             }
+                                        }
+                                        IconButton(
+                                            onClick = { onTestCountryServers(item.code) },
+                                            enabled = !countryRaceState.isTesting,
+                                            modifier = Modifier.testTag("test_country_servers_${item.code.lowercase()}"),
+                                        ) {
+                                            Icon(
+                                                imageVector = PhoenixIcons.Bolt,
+                                                contentDescription = strings.testCountryServersDesc,
+                                                tint = if (!countryRaceState.isTesting) cs.primary else cs.onSurfaceVariant.copy(alpha = 0.4f),
+                                                modifier = Modifier.size(18.dp),
+                                            )
                                         }
                                     }
                                     if (isSelected) {
@@ -1927,16 +1968,32 @@ private fun ConnectionStageBanner(
             if (stage.bgScoutThreads > 0) "$base • +${stage.bgScoutThreads}T" else base
         }
         is ConnectionStage.TestingCountries -> {
-            val base = String.format(
-                strings.stageTestingCountries,
-                stage.completed,
-                stage.total,
-                stage.reachableCount,
-            )
-            if (stage.fastestRegion.isNotBlank() && stage.fastestLatencyMs > 0L) {
-                "$base • ${EgressRegions.flagForCode(stage.fastestRegion)} ${stage.fastestLatencyMs}ms"
+            if (stage.targetRegionCode.isNotBlank() && stage.totalServers > 0) {
+                val base = String.format(
+                    strings.stageTestingCountryServers,
+                    stage.testedServers,
+                    stage.totalServers,
+                    formatRegionLabel(stage.targetRegionCode),
+                    stage.reachableServers,
+                )
+                if (stage.fastestLatencyMs > 0L) "$base • ${stage.fastestLatencyMs}ms" else base
             } else {
-                base
+                val base = String.format(
+                    strings.stageTestingCountries,
+                    stage.completed,
+                    stage.total,
+                    stage.reachableCount,
+                )
+                val withServers = if (stage.totalServers > 0) {
+                    "$base • ${stage.testedServers}/${stage.totalServers}"
+                } else {
+                    base
+                }
+                if (stage.fastestRegion.isNotBlank() && stage.fastestLatencyMs > 0L) {
+                    "$withServers • ${EgressRegions.flagForCode(stage.fastestRegion)} ${stage.fastestLatencyMs}ms"
+                } else {
+                    withServers
+                }
             }
         }
         is ConnectionStage.ConnectingCached -> {
@@ -2085,8 +2142,12 @@ private fun ConnectionStageBanner(
                     color = bannerTint,
                     trackColor = bannerTint.copy(alpha = 0.18f),
                 )
-            } else if (stage is ConnectionStage.TestingCountries && stage.total > 0) {
-                val fraction = (stage.completed.toFloat() / stage.total.toFloat()).coerceIn(0f, 1f)
+            } else if (stage is ConnectionStage.TestingCountries && (stage.totalServers > 0 || stage.total > 0)) {
+                val fraction = if (stage.totalServers > 0) {
+                    (stage.testedServers.toFloat() / stage.totalServers.toFloat()).coerceIn(0f, 1f)
+                } else {
+                    (stage.completed.toFloat() / stage.total.toFloat()).coerceIn(0f, 1f)
+                }
                 LinearProgressIndicator(
                     progress = { fraction },
                     modifier = Modifier

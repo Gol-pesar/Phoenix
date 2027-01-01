@@ -281,7 +281,9 @@ internal object EnglishStrings : PhoenixStrings {
     override val confirmChangeCountryMessage = "Switch server country to \"%s\"? If connected, Psiphon will stop and reconnect from scratch to the new country."
     override val confirmActionBtn = "Confirm"
     override val stageTestingCountries = "Testing %d/%d countries in parallel (%d reachable)"
+    override val stageTestingCountryServers = "Testing %d/%d servers in %s (%d reachable)"
     override val testAllCountriesBtn = "Test All"
+    override val testCountryServersDesc = "Test all servers"
     override val testingCountriesProgress = "%d/%d…"
     override val countryUnreachableLabel = "Blocked"
 }

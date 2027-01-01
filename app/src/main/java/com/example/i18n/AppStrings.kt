@@ -303,7 +303,9 @@ interface PhoenixStrings {
     val confirmChangeCountryMessage: String
     val confirmActionBtn: String
     val stageTestingCountries: String
+    val stageTestingCountryServers: String
     val testAllCountriesBtn: String
+    val testCountryServersDesc: String
     val testingCountriesProgress: String
     val countryUnreachableLabel: String
 

@@ -256,6 +256,16 @@ data class IpScanProgress(
     val lastError: String? = null,
 )
 
+data class ServerProbeResult(
+    val ip: String,
+    val regionCode: String,
+    val port: Int,
+    val transportLabel: String,
+    val reachable: Boolean,
+    val latencyMs: Long,
+    val isFronted: Boolean = false,
+)
+
 data class CountryProbeResult(
     val regionCode: String,
     val reachable: Boolean,
@@ -263,14 +273,21 @@ data class CountryProbeResult(
     val transportLabel: String = "",
     val bestServerIp: String = "",
     val serverCount: Int = 0,
+    val reachableServerCount: Int = 0,
+    val reachableServerIps: List<String> = emptyList(),
+    val serverResults: List<ServerProbeResult> = emptyList(),
     val hasFrontedEntries: Boolean = false,
 )
 
 data class CountryRaceState(
     val isTesting: Boolean = false,
+    val targetRegionCode: String = "",
     val completedCount: Int = 0,
     val totalCount: Int = 0,
     val reachableCount: Int = 0,
+    val testedServersCount: Int = 0,
+    val totalServersCount: Int = 0,
+    val reachableServersCount: Int = 0,
     val fastestRegionCode: String = "",
     val fastestLatencyMs: Long = 0L,
     val resultsByRegion: Map<String, CountryProbeResult> = emptyMap(),
@@ -625,6 +642,10 @@ sealed class ConnectionStage {
         val reachableCount: Int,
         val fastestRegion: String = "",
         val fastestLatencyMs: Long = 0L,
+        val targetRegionCode: String = "",
+        val testedServers: Int = 0,
+        val totalServers: Int = 0,
+        val reachableServers: Int = 0,
     ) : ConnectionStage()
     data class ConnectingRegion(
         val regionCode: String,

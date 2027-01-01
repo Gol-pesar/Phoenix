@@ -281,7 +281,9 @@ internal object RussianStrings : PhoenixStrings {
     override val confirmChangeCountryMessage = "Переключить страну сервера на «%s»? Если туннель активен, Psiphon остановится и переподключится заново к новой стране."
     override val confirmActionBtn = "Подтвердить"
     override val stageTestingCountries = "Параллельный тест стран %d/%d (%d доступно)"
+    override val stageTestingCountryServers = "Тест %d/%d серверов %s (%d доступно)"
     override val testAllCountriesBtn = "Тест всех"
+    override val testCountryServersDesc = "Тест всех серверов страны"
     override val testingCountriesProgress = "%d/%d…"
     override val countryUnreachableLabel = "Недоступен"
 }

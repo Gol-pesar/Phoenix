@@ -70,6 +70,7 @@ object PsiphonConfigBuilder {
     private data class ParsedServerLine(
         val rawLine: String,
         val isFrontedCapable: Boolean,
+        val isAkamaiFronted: Boolean,
         val prefix: String,
         val jsonText: String,
         val region: String = "",
@@ -137,7 +138,7 @@ object PsiphonConfigBuilder {
         context: Context,
         settings: PhoenixSettings,
         prioritizedRegions: List<String> = emptyList(),
-        prioritizedServerIps: Set<String> = emptySet(),
+        prioritizedServerIps: List<String> = emptyList(),
     ): String {
         val combined = resolveRawUnfrontedServerEntries(context, settings)
         return applyFrontingToServerEntries(
@@ -283,9 +284,9 @@ object PsiphonConfigBuilder {
         }
         root.put("TunnelPoolSize", effectivePoolSize)
         val workerPoolSize = if (effectivePoolSize > 1) {
-            (effectivePoolSize * 10).coerceIn(20, 28)
+            (effectivePoolSize * 10).coerceIn(24, 32)
         } else {
-            16
+            24
         }
         root.put("ConnectionWorkerPoolSize", workerPoolSize)
 
@@ -567,24 +568,41 @@ object PsiphonConfigBuilder {
         rawEntries: String,
         settings: PhoenixSettings,
         prioritizedRegions: List<String> = emptyList(),
-        prioritizedServerIps: Set<String> = emptySet(),
+        prioritizedServerIps: List<String> = emptyList(),
     ): String {
         val trimmed = rawEntries.trim()
         if (trimmed.isBlank()) return ""
 
-        val regionRankMap = LinkedHashMap<String, Int>(prioritizedRegions.size)
-        prioritizedRegions.forEachIndexed { idx, code ->
+        val explicitRegion = if (settings.isDoubleHopActive) "" else settings.egressRegion.trim().uppercase(Locale.US)
+        val regionRankMap = LinkedHashMap<String, Int>(prioritizedRegions.size + 1)
+        if (explicitRegion.length == 2) {
+            regionRankMap[explicitRegion] = 0
+        }
+        prioritizedRegions.forEach { code ->
             val clean = code.trim().uppercase(Locale.US)
             if (clean.length == 2 && clean !in regionRankMap) {
-                regionRankMap[clean] = idx
+                regionRankMap[clean] = regionRankMap.size
             }
         }
-        val hasPriorityOrder = regionRankMap.isNotEmpty() || prioritizedServerIps.isNotEmpty()
+        val ipRankMap = LinkedHashMap<String, Int>(prioritizedServerIps.size)
+        prioritizedServerIps.forEach { rawIp ->
+            val cleanIp = rawIp.trim()
+            if (cleanIp.isNotEmpty() && cleanIp !in ipRankMap) {
+                ipRankMap[cleanIp] = ipRankMap.size
+            }
+        }
+        val hasPriorityOrder = regionRankMap.isNotEmpty() || ipRankMap.isNotEmpty()
 
         fun priorityScore(region: String, ip: String): Int {
-            val ipBoost = if (ip.isNotEmpty() && ip in prioritizedServerIps) 0 else 10_000
-            val regRank = regionRankMap[region] ?: 5_000
-            return ipBoost + regRank
+            val ipRank = ipRankMap[ip]
+            val regRank = regionRankMap[region]
+            return when {
+                explicitRegion.length == 2 && region == explicitRegion && ipRank != null -> ipRank
+                explicitRegion.length == 2 && region == explicitRegion -> 1_000
+                ipRank != null -> 2_000 + ipRank
+                regRank != null -> 10_000 + regRank
+                else -> 50_000
+            }
         }
 
         val cleanIps = settings.parsedCleanFrontingIps()
@@ -639,12 +657,13 @@ object PsiphonConfigBuilder {
         var frontedEntryIndex = 0
 
         for (entry in parsed) {
-            if (!entry.isFrontedCapable) {
+            // Only patch Akamai-backed fronted entries with Akamai IPs/SNIs; leave BunnyCDN/other
+            // fronted entries untouched so we never corrupt their Host/CDN routing!
+            if (!entry.isAkamaiFronted) {
                 otherLines.add(entry.rawLine)
                 continue
             }
             val entryIps = if (cleanIps.size > 1) {
-                // Keep every fronted entry locked onto the top 6 lowest-ping confirmed IPs first
                 val fastWindow = cleanIps.size.coerceAtMost(6)
                 val shift = frontedEntryIndex % fastWindow
                 cleanIps.drop(shift) + cleanIps.take(shift)
@@ -677,30 +696,12 @@ object PsiphonConfigBuilder {
             frontedLines.add(encodeHexFast(entry.prefix + patched.toString()))
         }
 
-        // When FRONTED_MEEK is explicitly selected and fronted entries exist, pass ONLY the patched fronted entries.
-        // When AUTO is selected, place verified reachable countries' unfronted entries FIRST (then strided rest)
-        // alongside the patched fronted entries so Psiphon races the proven fastest countries immediately!
+        // CRITICAL: NEVER drop/truncate unfronted server entries! All ~405 embedded entries must stay
+        // intact so countries without Akamai fronted entries (e.g., FR, CA, NL, SE, IT, JP) always retain
+        // 100% of their servers — with verified lowest-latency servers ordered FIRST!
         val onlyFrontedNeeded = settings.tunnelProtocolPreset == com.example.model.TunnelProtocolPreset.FRONTED_MEEK &&
             frontedLines.isNotEmpty()
-        val trailingUnfronted = when {
-            onlyFrontedNeeded -> emptyList()
-            frontedLines.isNotEmpty() -> {
-                if (otherLines.size <= 220) {
-                    otherLines
-                } else if (hasPriorityOrder) {
-                    // Keep the top 140 highest-ranked reachable-country entries verbatim + 80 strided diversity entries
-                    val topBlock = otherLines.take(140)
-                    val rest = otherLines.drop(140)
-                    val step = rest.size.toDouble() / 80.0
-                    val diverse = List(80) { i -> rest[(i * step).toInt().coerceAtMost(rest.lastIndex)] }
-                    topBlock + diverse
-                } else {
-                    val step = otherLines.size.toDouble() / 220.0
-                    List(220) { i -> otherLines[(i * step).toInt().coerceAtMost(otherLines.lastIndex)] }
-                }
-            }
-            else -> otherLines
-        }
+        val trailingUnfronted = if (onlyFrontedNeeded) emptyList() else otherLines
 
         val sb = StringBuilder(
             (frontedLines.sumOf { it.length + 1 } + trailingUnfronted.sumOf { it.length + 1 }).coerceAtLeast(4096),
@@ -764,7 +765,7 @@ object PsiphonConfigBuilder {
         for (cleanLine in lines) {
             val decoded = decodeServerEntryLine(cleanLine)
             if (decoded == null) {
-                out.add(ParsedServerLine(cleanLine, false, "", ""))
+                out.add(ParsedServerLine(cleanLine, false, false, "", ""))
                 continue
             }
             val capabilities = decoded.json.optJSONArray("capabilities")
@@ -773,14 +774,21 @@ object PsiphonConfigBuilder {
                 (capabilities != null && (0 until capabilities.length()).any { idx ->
                     capabilities.optString(idx).startsWith("FRONTED-", ignoreCase = true)
                 })
+            val domLower = decoded.json.optString("meekFrontingDomain").trim().lowercase(Locale.US)
+            val hostLower = decoded.json.optString("meekFrontingHost").trim().lowercase(Locale.US)
+            val isOtherCdn = domLower.contains("b-cdn.net") || hostLower.contains("b-cdn.net") ||
+                domLower.contains("cloudfront") || domLower.contains("fastly")
+            val isAkamaiFronted = isFrontedCapable && !isOtherCdn &&
+                (domLower.contains("akamai") || hostLower.endsWith(".psiphon3.com") || domLower.isEmpty())
             val region = decoded.json.optString("region").trim().uppercase(Locale.US)
             val ipAddress = decoded.json.optString("ipAddress").trim()
             out.add(
                 ParsedServerLine(
                     rawLine = cleanLine,
                     isFrontedCapable = isFrontedCapable,
-                    prefix = if (isFrontedCapable) decoded.prefix else "",
-                    jsonText = if (isFrontedCapable) decoded.json.toString() else "",
+                    isAkamaiFronted = isAkamaiFronted,
+                    prefix = if (isAkamaiFronted) decoded.prefix else "",
+                    jsonText = if (isAkamaiFronted) decoded.json.toString() else "",
                     region = region,
                     ipAddress = ipAddress,
                 ),

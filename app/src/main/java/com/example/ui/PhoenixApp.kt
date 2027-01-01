@@ -523,6 +523,7 @@ fun PhoenixApp(
                                         onKillServer = { viewModel.killVpnServer() },
                                         onTestRealDelay = { viewModel.testRealDelay() },
                                         onTestAllCountries = { viewModel.testAllCountriesNow() },
+                                        onTestCountryServers = { code -> viewModel.testCountryServersNow(code) },
                                         onToggleAutoMode = { enabled -> viewModel.setAutoModeEnabled(enabled) },
                                         onTogglePsiphonInPsiphon = { enabled -> viewModel.setPsiphonInPsiphonEnabled(enabled) },
                                         onTogglePsiphonCloudflare = { enabled -> viewModel.setPsiphonCloudflareEnabled(enabled) },
