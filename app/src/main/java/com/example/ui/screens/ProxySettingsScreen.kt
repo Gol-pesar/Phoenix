@@ -165,6 +165,7 @@ fun ProxySettingsScreen(
         emptySni: Boolean,
         meekHost: String,
         customCidr: String,
+        ipv6Only: Boolean,
     ) -> Unit,
     onStopFrontingScan: () -> Unit,
     onToggleScannedIp: (ip: String, provider: FrontingCdnProvider) -> Unit,
@@ -175,6 +176,8 @@ fun ProxySettingsScreen(
     onSaveIpScanConcurrency: (Int) -> Unit,
     onSaveIpScanTimeoutMs: (Int) -> Unit,
     onResetIpScanDefaults: () -> Unit,
+    onSetUseIpv6: (Boolean) -> Unit,
+    onSetPrioritizeIpv6: (Boolean) -> Unit,
     onSaveTunnelTuning: (
         protocolPreset: TunnelProtocolPreset,
         tlsProfile: TlsProfilePreset,
@@ -424,6 +427,8 @@ fun ProxySettingsScreen(
                             onSaveIpScanConcurrency = onSaveIpScanConcurrency,
                             onSaveIpScanTimeoutMs = onSaveIpScanTimeoutMs,
                             onResetIpScanDefaults = onResetIpScanDefaults,
+                            onSetUseIpv6 = onSetUseIpv6,
+                            onSetPrioritizeIpv6 = onSetPrioritizeIpv6,
                         )
                     }
 

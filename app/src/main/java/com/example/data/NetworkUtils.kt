@@ -12,6 +12,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.net.HttpURLConnection
 import java.net.Inet4Address
+import java.net.Inet6Address
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.Proxy
@@ -78,6 +79,61 @@ object NetworkUtils {
                         caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))
             }
         }.getOrNull()
+    }
+
+    fun isIpv6Literal(ip: String): Boolean {
+        val clean = normalizeIpLiteral(ip)
+        return clean.contains(':')
+    }
+
+    fun normalizeIpLiteral(raw: String): String =
+        raw.trim().removePrefix("[").removeSuffix("]").substringBefore('%').trim()
+
+    private fun isGlobalUnicastIpv6(addr: Inet6Address): Boolean {
+        if (addr.isAnyLocalAddress || addr.isLoopbackAddress || addr.isLinkLocalAddress ||
+            addr.isSiteLocalAddress || addr.isMulticastAddress
+        ) {
+            return false
+        }
+        val bytes = addr.address
+        if (bytes.size != 16) return false
+        val b0 = bytes[0].toInt() and 0xFF
+        // Global Unicast IPv6 is 2000::/3 (first byte 0x20..0x3F); excludes ULA fc00::/7 (including fd00:10:10::2)
+        return (b0 and 0xE0) == 0x20
+    }
+
+    /**
+     * Sub-millisecond local OS check for whether the device's physical non-VPN network currently
+     * holds a routable global IPv6 address (2000::/3). Prevents IPv4-only links from wasting time
+     * probing or dialing IPv6 Akamai endpoints.
+     */
+    fun hasGlobalIpv6Connectivity(context: Context): Boolean {
+        return runCatching {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            if (cm != null) {
+                val physicalNet = findDirectPhysicalNetwork(context) ?: cm.activeNetwork
+                val caps = physicalNet?.let { cm.getNetworkCapabilities(it) }
+                if (physicalNet != null && caps != null && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                    val lp = cm.getLinkProperties(physicalNet)
+                    if (lp != null) {
+                        val hasGlobalAddr = lp.linkAddresses.any { la ->
+                            val a = la.address
+                            a is Inet6Address && isGlobalUnicastIpv6(a)
+                        }
+                        if (hasGlobalAddr) return true
+                    }
+                }
+            }
+            val interfaces = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+            interfaces.any { iface ->
+                if (!iface.isUp || iface.isLoopback || iface.isVirtual) return@any false
+                val name = iface.name.lowercase(Locale.US)
+                if (name.startsWith("tun") || name.startsWith("dummy")) return@any false
+                iface.inetAddresses.toList().any { a ->
+                    a is Inet6Address && isGlobalUnicastIpv6(a)
+                }
+            }
+        }.getOrDefault(false)
     }
 
     suspend fun testProxyReachability(host: String, port: Int, timeoutMs: Int = 3500): ProxyTestResult =

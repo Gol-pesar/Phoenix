@@ -52,7 +52,7 @@ class PhoenixDpiEvasionProxy(
     private val onLog: (LogLevel, String) -> Unit,
 ) {
     companion object {
-        private const val CONNECT_TIMEOUT_MS = 5_000
+        private const val CONNECT_TIMEOUT_MS = 6_500
         private const val NOISE_CONNECT_TIMEOUT_MS = 3_500
         private const val RELAY_BUFFER_SIZE = 32 * 1024
         private const val IPTOS_LOWDELAY = 0x10

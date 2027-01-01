@@ -87,6 +87,7 @@ fun FrontingSectionCard(
         emptySni: Boolean,
         meekHost: String,
         customCidr: String,
+        ipv6Only: Boolean,
     ) -> Unit,
     onStopScan: () -> Unit,
     onToggleScannedIp: (ip: String, provider: FrontingCdnProvider) -> Unit,
@@ -97,6 +98,8 @@ fun FrontingSectionCard(
     onSaveIpScanConcurrency: (Int) -> Unit,
     onSaveIpScanTimeoutMs: (Int) -> Unit,
     onResetIpScanDefaults: () -> Unit,
+    onSetUseIpv6: (Boolean) -> Unit,
+    onSetPrioritizeIpv6: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val strings = LocalAppStrings.current
@@ -104,6 +107,9 @@ fun FrontingSectionCard(
     val context = androidx.compose.ui.platform.LocalContext.current
     val deviceMaxTunnels = remember(context) {
         com.example.data.AutoModeOptimizer.detectDeviceProfile(context).maxParallelTunnels.coerceIn(4, 24)
+    }
+    val deviceHasIpv6 = remember(context) {
+        com.example.data.NetworkUtils.hasGlobalIpv6Connectivity(context)
     }
 
     val importIpsLauncher = rememberLauncherForActivityResult(
@@ -152,6 +158,107 @@ fun FrontingSectionCard(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
+        // 0. Akamai IPv6 Controls (Use IPv6 + Prioritize IPv6)
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = MaterialTheme.shapes.large,
+            color = cs.surfaceContainer,
+            border = BorderStroke(
+                1.dp,
+                if (settings.useIpv6Enabled) cs.tertiary.copy(alpha = 0.6f) else cs.outline.copy(alpha = 0.4f),
+            ),
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(if (settings.useIpv6Enabled) cs.tertiary.copy(alpha = 0.18f) else cs.surfaceContainerHigh),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "v6",
+                            fontFamily = MonoFontFamily,
+                            fontWeight = FontWeight.ExtraBold,
+                            fontSize = 14.sp,
+                            color = if (settings.useIpv6Enabled) cs.tertiary else cs.onSurfaceVariant,
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = strings.useIpv6Title,
+                                style = MaterialTheme.typography.titleMedium,
+                                color = cs.onSurface,
+                            )
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = if (deviceHasIpv6) cs.tertiaryContainer else cs.surfaceContainerHigh,
+                            ) {
+                                Text(
+                                    text = if (deviceHasIpv6) strings.ipv6StatusActive else strings.ipv6StatusUnavailable,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (deviceHasIpv6) cs.onTertiaryContainer else cs.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
+                        Text(
+                            text = strings.useIpv6Subtitle,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = cs.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = settings.useIpv6Enabled,
+                        onCheckedChange = { checked -> onSetUseIpv6(checked) },
+                        modifier = Modifier.testTag("use_ipv6_switch"),
+                    )
+                }
+
+                AnimatedVisibility(visible = settings.useIpv6Enabled) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        HorizontalDivider(color = cs.outline.copy(alpha = 0.25f))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = strings.prioritizeIpv6Title,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = cs.onSurface,
+                                )
+                                Text(
+                                    text = strings.prioritizeIpv6Subtitle,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = cs.onSurfaceVariant,
+                                )
+                            }
+                            Switch(
+                                checked = settings.prioritizeIpv6Enabled,
+                                onCheckedChange = { checked -> onSetPrioritizeIpv6(checked) },
+                                modifier = Modifier.testTag("prioritize_ipv6_switch"),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         // 1. Dedicated Multi-Connection Booster Card
         Surface(
             modifier = Modifier.fillMaxWidth(),
@@ -610,6 +717,61 @@ fun FrontingSectionCard(
                                 }
                             }
 
+                            // Akamai IPv6 Ranges for testing & scanning
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = strings.akamaiIpv6RangesTitle,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = cs.tertiary,
+                                    )
+                                    Surface(
+                                        shape = RoundedCornerShape(6.dp),
+                                        color = cs.tertiaryContainer,
+                                    ) {
+                                        Text(
+                                            text = "IPv6 • ${provider.ipv6Cidrs.size}",
+                                            fontFamily = MonoFontFamily,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 10.sp,
+                                            color = cs.onTertiaryContainer,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                        )
+                                    }
+                                }
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    provider.ipv6Cidrs.forEachIndexed { idx, ipv6Cidr ->
+                                        val isChosen = customCidr.trim().equals(ipv6Cidr, ignoreCase = true)
+                                        FilterChip(
+                                            selected = isChosen,
+                                            onClick = {
+                                                val next = if (isChosen) "" else ipv6Cidr
+                                                customCidr = next
+                                                persist(cidr = next)
+                                            },
+                                            label = {
+                                                Text(
+                                                    text = ipv6Cidr,
+                                                    fontFamily = MonoFontFamily,
+                                                    fontSize = 11.sp,
+                                                )
+                                            },
+                                            modifier = Modifier.testTag("ipv6_cidr_chip_$idx"),
+                                        )
+                                    }
+                                }
+                            }
+
                             // Configurable IP Scan Count (20..1000, default 200) & Timeout (0ms..10s, default 1000ms)
                             Surface(
                                 shape = MaterialTheme.shapes.medium,
@@ -813,42 +975,69 @@ fun FrontingSectionCard(
                                     Text(strings.stopScanBtn)
                                 }
                             } else {
-                                Row(
+                                Column(
                                     modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
-                                    Button(
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Button(
+                                            onClick = {
+                                                onStartScan(provider, false, sniDomain, emptySni, meekHost, customCidr, false)
+                                            },
+                                            modifier = Modifier
+                                                .weight(1.2f)
+                                                .testTag("scan_priority_button"),
+                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = PhoenixIcons.Radar,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                            Spacer(Modifier.width(6.dp))
+                                            Text(
+                                                text = strings.scanPriorityRangesBtn,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                        OutlinedButton(
+                                            onClick = {
+                                                onStartScan(provider, true, sniDomain, emptySni, meekHost, customCidr, false)
+                                            },
+                                            modifier = Modifier
+                                                .weight(0.9f)
+                                                .testTag("scan_all_button"),
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 12.dp),
+                                        ) {
+                                            Text(
+                                                text = strings.scanAllRangesBtn,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+
+                                    FilledTonalButton(
                                         onClick = {
-                                            onStartScan(provider, false, sniDomain, emptySni, meekHost, customCidr)
+                                            onStartScan(provider, false, sniDomain, emptySni, meekHost, customCidr, true)
                                         },
                                         modifier = Modifier
-                                            .weight(1.2f)
-                                            .testTag("scan_priority_button"),
-                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
+                                            .fillMaxWidth()
+                                            .testTag("scan_ipv6_button"),
+                                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
                                     ) {
                                         Icon(
                                             imageVector = PhoenixIcons.Radar,
-                                            contentDescription = null,
+                                            contentDescription = strings.scanIpv6RangesBtn,
                                             modifier = Modifier.size(18.dp),
                                         )
                                         Spacer(Modifier.width(6.dp))
                                         Text(
-                                            text = strings.scanPriorityRangesBtn,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
-                                    OutlinedButton(
-                                        onClick = {
-                                            onStartScan(provider, true, sniDomain, emptySni, meekHost, customCidr)
-                                        },
-                                        modifier = Modifier
-                                            .weight(0.9f)
-                                            .testTag("scan_all_button"),
-                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 12.dp),
-                                    ) {
-                                        Text(
-                                            text = strings.scanAllRangesBtn,
+                                            text = strings.scanIpv6RangesBtn,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                         )
@@ -1001,7 +1190,25 @@ private fun ScannedIpRow(
                             fontWeight = FontWeight.Bold,
                             fontSize = 13.sp,
                             color = cs.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
                         )
+                        if (result.ip.contains(':')) {
+                            Surface(
+                                shape = RoundedCornerShape(5.dp),
+                                color = cs.tertiaryContainer,
+                            ) {
+                                Text(
+                                    text = "IPv6",
+                                    fontFamily = MonoFontFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 9.5.sp,
+                                    color = cs.onTertiaryContainer,
+                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
                         Surface(
                             shape = RoundedCornerShape(5.dp),
                             color = latencyColor.copy(alpha = 0.16f),

@@ -90,9 +90,11 @@ data class NetworkQualityReport(
     val recommendedJitterMs: Int,
     val recommendedProtocolPreset: TunnelProtocolPreset,
     val recommendedLatencyMultiplier: Float = 3.0f,
+    val hasIpv6: Boolean = false,
 ) {
     fun summaryLine(): String = buildString {
         append(transportLabel)
+        if (hasIpv6) append(" [IPv4+IPv6]")
         append(" • ")
         append(grade.label)
         if (edgeRttMs in 1L..9_999L) append(" (RTT=${edgeRttMs}ms, Jitter=${jitterMs}ms)")
@@ -136,11 +138,11 @@ data class DeviceCapabilityProfile(
 object AutoModeOptimizer {
 
     private const val PROBE_TIMEOUT_MS = 1_200
-    private const val AKAMAI_SWEEP_BUDGET_MS = 1_800L
-    private const val AKAMAI_EARLY_EXIT_MIN_MS = 220L
-    private const val AKAMAI_SNI_FALLBACK_AT_MS = 650L
-    private const val IRAN_SNI_SWEEP_BUDGET_MS = 1_900L
-    private const val CACHE_VERIFY_TIMEOUT_MS = 950
+    private const val AKAMAI_SWEEP_BUDGET_MS = 1_650L
+    private const val AKAMAI_EARLY_EXIT_MIN_MS = 180L
+    private const val AKAMAI_SNI_FALLBACK_AT_MS = 520L
+    private const val IRAN_SNI_SWEEP_BUDGET_MS = 1_800L
+    private const val CACHE_VERIFY_TIMEOUT_MS = 850
     private const val PRESCAN_FRESH_TTL_MS = 90_000L
     const val MAX_LATENCY_MULTIPLIER = 3.0f
 
@@ -257,22 +259,25 @@ object AutoModeOptimizer {
         val profile = detectDeviceProfile(context)
         val dispatcher = getCacheVerifyDispatcher()
         val directNetwork = NetworkUtils.findDirectPhysicalNetwork(context)
+        val hasIpv6 = NetworkUtils.hasGlobalIpv6Connectivity(context)
         val sslFactory = FrontingIpScanner.createPermissiveSslSocketFactory()
 
         val transportLabelRef = AtomicReference("Unknown")
         val isMeteredRef = AtomicBoolean(false)
         val hasInternetRef = AtomicBoolean(true)
         val downKbpsRef = AtomicInteger(0)
+        val transportDone = AtomicBoolean(false)
 
         val dnsLatencyRef = AtomicLong(-1L)
         val edgeRtts = ConcurrentLinkedQueue<Long>()
         val edgeAttempts = AtomicInteger(0)
         val dpiInterferenceRef = AtomicBoolean(false)
+        val dpiDone = AtomicBoolean(false)
 
-        withTimeoutOrNull(550L) {
+        withTimeoutOrNull(340L) {
             coroutineScope {
                 // Thread 1: Inspect Android network transport, bandwidth & offline status
-                launch(dispatcher) {
+                val t1 = launch(dispatcher) {
                     runCatching {
                         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
                         val net = directNetwork ?: cm?.activeNetwork
@@ -295,10 +300,11 @@ object AutoModeOptimizer {
                             transportLabelRef.set(label)
                         }
                     }
+                    transportDone.set(true)
                 }
 
                 // Thread 2: Measure real DNS responsiveness across major CDN hosts
-                launch(dispatcher) {
+                val t2 = launch(dispatcher) {
                     val hosts = listOf("www.apple.com", "www.adobe.com", "www.cloudflare.com")
                     var bestDns = Long.MAX_VALUE
                     for (host in hosts) {
@@ -323,7 +329,7 @@ object AutoModeOptimizer {
                 }
 
                 // Thread 3: Measure TCP edge RTT, jitter & packet loss across 3 fast edge probes
-                launch(dispatcher) {
+                val t3 = launch(dispatcher) {
                     val probes = listOf(
                         "1.1.1.1" to 443,
                         "8.8.8.8" to 443,
@@ -338,7 +344,7 @@ object AutoModeOptimizer {
                                     val sock = directNetwork?.socketFactory?.createSocket() ?: Socket()
                                     sock.use { s ->
                                         s.tcpNoDelay = true
-                                        s.connect(InetSocketAddress(host, port), 480)
+                                        s.connect(InetSocketAddress(host, port), 300)
                                     }
                                     true
                                 }.getOrDefault(false)
@@ -351,18 +357,17 @@ object AutoModeOptimizer {
                 }
 
                 // Thread 4: Measure benign CDN TLS reachability using non-censored Akamai SNI
-                // (NEVER send censored SNIs like www.google.com which immediately trip ISP DPI RST/throttling!)
-                launch(dispatcher) {
+                val t4 = launch(dispatcher) {
                     val cdnTlsBlocked = runCatching {
                         val sock = directNetwork?.socketFactory?.createSocket() ?: Socket()
                         sock.use { tcp ->
                             tcp.tcpNoDelay = true
-                            tcp.connect(InetSocketAddress("23.212.248.10", 443), 480)
-                            tcp.soTimeout = 480
+                            tcp.connect(InetSocketAddress("23.212.248.10", 443), 300)
+                            tcp.soTimeout = 300
                             val probeSni = "a248.e.akamai.net"
                             val ssl = sslFactory.createSocket(tcp, probeSni, 443, true) as SSLSocket
                             ssl.use { s ->
-                                s.soTimeout = 480
+                                s.soTimeout = 300
                                 val p = s.sslParameters
                                 p.serverNames = listOf(SNIHostName(probeSni))
                                 s.sslParameters = p
@@ -372,7 +377,26 @@ object AutoModeOptimizer {
                         false
                     }.getOrDefault(true)
                     dpiInterferenceRef.set(cdnTlsBlocked)
+                    dpiDone.set(true)
                 }
+
+                // Early-exit watcher: return immediately (~90–160ms) once core link signals are in!
+                val watcher = launch {
+                    var waited = 0L
+                    while (waited < 320L) {
+                        delay(20L)
+                        waited += 20L
+                        if (transportDone.get() && dnsLatencyRef.get() > 0L && edgeRtts.isNotEmpty() && (dpiDone.get() || waited >= 180L)) {
+                            t1.cancel()
+                            t2.cancel()
+                            t3.cancel()
+                            t4.cancel()
+                            break
+                        }
+                    }
+                }
+                listOf(t1, t2, t3, t4).forEach { it.join() }
+                watcher.cancel()
             }
         }
 
@@ -451,6 +475,7 @@ object AutoModeOptimizer {
             recommendedJitterMs = recJitterMs,
             recommendedProtocolPreset = recommendedProtocol,
             recommendedLatencyMultiplier = MAX_LATENCY_MULTIPLIER,
+            hasIpv6 = hasIpv6,
         )
     }
 
@@ -529,8 +554,24 @@ object AutoModeOptimizer {
         sniDomain: String,
         emptySni: Boolean,
         context: Context? = null,
+        allowIpv6: Boolean = true,
+        prioritizeIpv6: Boolean = false,
     ): List<ScannedIpResult> {
-        val distinctIps = ips.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(64)
+        val deviceHasIpv6 = context?.let { NetworkUtils.hasGlobalIpv6Connectivity(it) } ?: false
+        val effectiveIpv6 = allowIpv6 && deviceHasIpv6
+        val effectivePrioritizeIpv6 = effectiveIpv6 && prioritizeIpv6
+        val distinctIps = ips
+            .map { NetworkUtils.normalizeIpLiteral(it) }
+            .filter { it.isNotEmpty() && (effectiveIpv6 || !NetworkUtils.isIpv6Literal(it)) }
+            .distinct()
+            .let { list ->
+                if (effectivePrioritizeIpv6) {
+                    list.sortedByDescending { NetworkUtils.isIpv6Literal(it) }
+                } else {
+                    list
+                }
+            }
+            .take(64)
         if (distinctIps.isEmpty()) return emptyList()
 
         val dispatcher = getCacheVerifyDispatcher()
@@ -555,14 +596,14 @@ object AutoModeOptimizer {
 
         val activeSockets = ConcurrentHashMap.newKeySet<Socket>()
         try {
-            withTimeoutOrNull(CACHE_VERIFY_TIMEOUT_MS.toLong() + 120L) {
+            withTimeoutOrNull(CACHE_VERIFY_TIMEOUT_MS.toLong() + 100L) {
                 coroutineScope {
                     val jobs = distinctIps.map { ip ->
                         launch(dispatcher) {
                             coroutineContext.ensureActive()
                             val hit = FrontingIpScanner.probeFrontingIp(
                                 ip = ip,
-                                cidr = "cached",
+                                cidr = if (NetworkUtils.isIpv6Literal(ip)) "cached-v6" else "cached",
                                 config = config,
                                 sslFactory = sslFactory,
                                 activeSockets = activeSockets,
@@ -575,10 +616,10 @@ object AutoModeOptimizer {
                     }
                     val watcher = launch {
                         while (completed.get() < distinctIps.size) {
-                            delay(25L)
+                            delay(20L)
                             val found = liveHits.size
                             val elapsed = System.currentTimeMillis() - startMs
-                            if (found >= fastTarget || (elapsed >= 250L && found >= 3) || (elapsed >= 450L && found >= 1)) {
+                            if (found >= fastTarget || (elapsed >= 200L && found >= 3) || (elapsed >= 380L && found >= 1)) {
                                 jobs.forEach { it.cancel() }
                                 activeSockets.forEach { sock -> runCatching { sock.close() } }
                                 break
@@ -597,7 +638,10 @@ object AutoModeOptimizer {
         return liveHits
             .distinctBy { it.ip }
             .sortedWith(
-                compareByDescending<ScannedIpResult> { it.isClusterMatch }
+                compareByDescending<ScannedIpResult> {
+                    effectivePrioritizeIpv6 && NetworkUtils.isIpv6Literal(it.ip)
+                }
+                    .thenByDescending { it.isClusterMatch }
                     .thenBy { it.latencyMs },
             )
     }
@@ -654,17 +698,49 @@ object AutoModeOptimizer {
         var finalScanned = 0
         var totalTargets = targetSampleCount
 
-        // Scan diverse Akamai edge ranges across 12+ prefix families (2.x, 23.x, 72.x, 88.x, 92.x,
-        // 95.x, 96.x, 104.64-127.x, 172.224.x, 173.222.x, 184.x) via stratified random sampling.
+        // Scan diverse Akamai IPv4 ranges AND (when IPv6 is enabled & active on the network) live Akamai IPv6 edge VIPs!
+        val deviceHasIpv6 = networkReport?.hasIpv6 ?: NetworkUtils.hasGlobalIpv6Connectivity(context)
+        val effectiveIpv6 = baseSettings.useIpv6Enabled && deviceHasIpv6
+        val prioritizeIpv6 = effectiveIpv6 && baseSettings.prioritizeIpv6Enabled
+        val ipv6Samples = if (effectiveIpv6) {
+            val ipv6Quota = if (prioritizeIpv6) {
+                (targetSampleCount * 2 / 5).coerceIn(16, 64)
+            } else {
+                (targetSampleCount / 5).coerceIn(8, 24)
+            }
+            FrontingIpScanner.discoverAkamaiIpv6Candidates(
+                directNetwork = directNetwork,
+                maxCount = ipv6Quota,
+                timeoutMs = if (prioritizeIpv6) 450L else 300L,
+                expandNeighbors = true,
+            )
+        } else {
+            emptyList()
+        }
         val akamaiCidrsToScan = if (preferAlternateCdns) {
             (AkamaiIpRanges.DIVERSE_CIDRS.shuffled() + AkamaiIpRanges.ALL_CIDRS.shuffled().take(24)).distinct()
         } else {
             AkamaiIpRanges.DIVERSE_CIDRS.shuffled()
         }
-        val akamaiSamples = FrontingIpScanner.sampleIpsPer24(
+        val ipv4Samples = FrontingIpScanner.sampleIpsPer24(
             cidrs = akamaiCidrsToScan,
-            maxTargets = targetSampleCount,
+            maxTargets = (targetSampleCount - ipv6Samples.size).coerceAtLeast(1),
         )
+        // Put Akamai IPv6 edge nodes strictly FIRST when Prioritize IPv6 is enabled, else interleave cleanly
+        val akamaiSamples = when {
+            ipv6Samples.isEmpty() -> ipv4Samples
+            prioritizeIpv6 -> ipv6Samples + ipv4Samples
+            else -> buildList(ipv6Samples.size + ipv4Samples.size) {
+                var i6 = 0
+                var i4 = 0
+                while (i6 < ipv6Samples.size || i4 < ipv4Samples.size) {
+                    if (i6 < ipv6Samples.size) add(ipv6Samples[i6++])
+                    repeat(2) {
+                        if (i4 < ipv4Samples.size) add(ipv4Samples[i4++])
+                    }
+                }
+            }
+        }
         totalTargets = akamaiSamples.size
 
         // Interleave BuiltWith Akamai Iran SNIs, EMPTY SNI, and proven global Akamai SNIs on Round 1 itself
@@ -755,16 +831,25 @@ object AutoModeOptimizer {
                             val found = liveAkamaiHits.size
                             val best = bestLatencyAtomic.get().let { if (it == Long.MAX_VALUE) 0L else it }
                             val snapshot = if (found > 0) {
-                                liveAkamaiHits.distinctBy { it.ip }.sortedBy { it.latencyMs }
+                                liveAkamaiHits.distinctBy { it.ip }.sortedWith(
+                                    compareByDescending<ScannedIpResult> {
+                                        prioritizeIpv6 && NetworkUtils.isIpv6Literal(it.ip)
+                                    }.thenBy { it.latencyMs },
+                                )
                             } else {
                                 emptyList()
                             }
                             onScanProgress?.invoke(done, totalTargets, found, workerCount, best, snapshot)
 
                             val elapsed = System.currentTimeMillis() - sweepStartMs
-                            // Fast multi-cylinder early-exit: stops the instant 16+ clean IPs respond,
-                            // or 8+ after 850ms, or 4+ after 1.4s — fires Psiphon seconds sooner!
-                            if (found >= 16 || (elapsed >= 850L && found >= 8) || (elapsed >= 1_400L && found >= 4)) {
+                            // Aggressive progressive early-exit for poor/degraded networks:
+                            // fires Psiphon immediately once 12+ IPs reply, or 6+ after 650ms,
+                            // or 3+ after 1.1s, or even 1+ clean IP after 1.65s (no multi-second stall!).
+                            if (found >= 12 ||
+                                (elapsed >= 650L && found >= 6) ||
+                                (elapsed >= 1_100L && found >= 3) ||
+                                (elapsed >= 1_650L && found >= 1)
+                            ) {
                                 workerJobs.forEach { it.cancel() }
                                 sweepActiveSockets.forEach { sock -> runCatching { sock.close() } }
                                 break
@@ -811,7 +896,10 @@ object AutoModeOptimizer {
         val akamaiHitsRaw = liveAkamaiHits
             .distinctBy { it.ip }
             .sortedWith(
-                compareByDescending<ScannedIpResult> { it.isClusterMatch }
+                compareByDescending<ScannedIpResult> {
+                    prioritizeIpv6 && NetworkUtils.isIpv6Literal(it.ip)
+                }
+                    .thenByDescending { it.isClusterMatch }
                     .thenBy { it.latencyMs },
             )
         finalScanned = completedAkamaiProbes.get().coerceAtMost(totalTargets)
@@ -824,28 +912,40 @@ object AutoModeOptimizer {
                 ?: FrontingCdnProvider.AKAMAI.defaultSni
             val benchEmptySni = topCandidate.matchedSni.equals("EMPTY", ignoreCase = true)
 
-            val (akamaiHits, optimalDpi) = coroutineScope {
-                val confirmDeferred = async {
-                    if (akamaiHitsRaw.size > 1) {
-                        confirmLowestPingIps(
-                            candidates = akamaiHitsRaw,
-                            config = baseAkamaiConfig,
+            // On degraded/trash networks or retry rounds, skip the extra 650ms 8-way loopback DPI
+            // benchmark & double-confirm pass so Psiphon starts dialing ~1 second sooner with zero extra SYN bursts!
+            val (akamaiHits, optimalDpi) = if (isTrashNet || retryRound >= 2) {
+                akamaiHitsRaw to OptimalDpiProfile(
+                    mode = networkReport?.recommendedDpiMode?.takeIf { it != DpiEvasionMode.OFF } ?: DpiEvasionMode.ANF,
+                    fragmentSize = (networkReport?.recommendedFragmentSize ?: 4).coerceIn(2, 12),
+                    jitterMs = (networkReport?.recommendedJitterMs ?: 3).coerceIn(2, 5),
+                    latencyMs = topCandidate.latencyMs,
+                )
+            } else {
+                coroutineScope {
+                    val confirmDeferred = async {
+                        if (akamaiHitsRaw.size > 1) {
+                            confirmLowestPingIps(
+                                candidates = akamaiHitsRaw,
+                                config = baseAkamaiConfig,
+                                sslFactory = sslFactory,
+                                prioritizeIpv6 = prioritizeIpv6,
+                            )
+                        } else {
+                            akamaiHitsRaw
+                        }
+                    }
+                    val dpiBenchDeferred = async {
+                        benchmarkOptimalDpiFragment(
+                            targetIp = topCandidate.ip,
+                            sniDomain = benchSni,
+                            emptySni = benchEmptySni,
+                            directNetwork = directNetwork,
                             sslFactory = sslFactory,
                         )
-                    } else {
-                        akamaiHitsRaw
                     }
+                    confirmDeferred.await() to dpiBenchDeferred.await()
                 }
-                val dpiBenchDeferred = async {
-                    benchmarkOptimalDpiFragment(
-                        targetIp = topCandidate.ip,
-                        sniDomain = benchSni,
-                        emptySni = benchEmptySni,
-                        directNetwork = directNetwork,
-                        sslFactory = sslFactory,
-                    )
-                }
-                confirmDeferred.await() to dpiBenchDeferred.await()
             }
 
             val finalBestMs = akamaiHits.firstOrNull()?.latencyMs ?: 0L
@@ -906,17 +1006,18 @@ object AutoModeOptimizer {
         candidates: List<ScannedIpResult>,
         config: FrontingScanConfig,
         sslFactory: SSLSocketFactory,
+        prioritizeIpv6: Boolean = false,
     ): List<ScannedIpResult> {
         val topSlice = candidates.take(10)
         val remainder = candidates.drop(10)
         val dispatcher = getCacheVerifyDispatcher()
-        val confirmConfig = config.copy(timeoutMs = 700)
+        val confirmConfig = config.copy(timeoutMs = 550)
         val confirmed = ConcurrentLinkedQueue<Pair<ScannedIpResult, Long>>()
         val confirmSockets = ConcurrentHashMap.newKeySet<Socket>()
         val targetConfirmCount = topSlice.size.coerceAtMost(4)
 
         try {
-            withTimeoutOrNull(480L) {
+            withTimeoutOrNull(320L) {
                 coroutineScope {
                     val jobs = topSlice.map { firstHit ->
                         launch(dispatcher) {
@@ -968,7 +1069,10 @@ object AutoModeOptimizer {
         if (confirmed.isEmpty()) return candidates
         val verifiedSorted = confirmed
             .sortedWith(
-                compareByDescending<Pair<ScannedIpResult, Long>> { it.first.isClusterMatch }
+                compareByDescending<Pair<ScannedIpResult, Long>> {
+                    prioritizeIpv6 && NetworkUtils.isIpv6Literal(it.first.ip)
+                }
+                    .thenByDescending { it.first.isClusterMatch }
                     .thenBy { it.second },
             )
             .map { it.first }
@@ -996,15 +1100,27 @@ object AutoModeOptimizer {
         optimalDpi: OptimalDpiProfile? = null,
         networkReport: NetworkQualityReport? = null,
     ): List<AutoModeStrategy> {
+        val prioritizeIpv6 = baseSettings.useIpv6Enabled && baseSettings.prioritizeIpv6Enabled
         val clusterHits = akamaiHits.filter { it.isClusterMatch }
         val nonClusterHits = akamaiHits.filter { !it.isClusterMatch }
-        // Keep cluster-verified Akamai IPs first, followed by all other responsive Akamai IPs — NEVER discard clean cylinders!
-        val rankedPool = (clusterHits + nonClusterHits).distinctBy { it.ip }
+        // Keep cluster-verified Akamai IPs first (and IPv6 first when prioritized) — NEVER discard clean cylinders!
+        val rankedPool = (clusterHits + nonClusterHits)
+            .distinctBy { it.ip }
+            .let { list ->
+                if (prioritizeIpv6) {
+                    list.sortedByDescending { NetworkUtils.isIpv6Literal(it.ip) }
+                } else {
+                    list
+                }
+            }
 
         val selectedIps = selectLowPingCleanPool(rankedPool, profile)
         val bestMs = rankedPool.first().latencyMs
         val isTrashNet = networkReport?.grade == NetworkQualityGrade.POOR ||
-            (networkReport?.packetLossPercent ?: 0) >= 30
+            (networkReport?.packetLossPercent ?: 0) >= 25
+        val isSlowLink = isTrashNet ||
+            networkReport?.grade == NetworkQualityGrade.MODERATE ||
+            (networkReport?.edgeRttMs ?: 0L) >= 380L
         val cylinderCount = selectedIps.size.coerceIn(1, if (isTrashNet) 4 else 8)
         val useMultiCylinder = selectedIps.size >= 2
         val benchDpi = optimalDpi?.mode?.takeIf { it != DpiEvasionMode.OFF }
@@ -1050,7 +1166,7 @@ object AutoModeOptimizer {
                 dpiFragmentSize = primaryFrag,
                 dpiFragmentJitterMs = primaryJitter,
                 networkLatencyMultiplier = MAX_LATENCY_MULTIPLIER,
-                disableTimeouts = isTrashNet,
+                disableTimeouts = isSlowLink,
             ),
         )
 
@@ -1072,7 +1188,7 @@ object AutoModeOptimizer {
                 dpiFragmentSize = primaryFrag,
                 dpiFragmentJitterMs = primaryJitter,
                 networkLatencyMultiplier = MAX_LATENCY_MULTIPLIER,
-                disableTimeouts = isTrashNet,
+                disableTimeouts = isSlowLink,
             ),
         )
 
@@ -1224,7 +1340,7 @@ object AutoModeOptimizer {
         val completed = AtomicInteger(0)
         val startMs = System.currentTimeMillis()
 
-        withTimeoutOrNull(650L) {
+        withTimeoutOrNull(420L) {
             coroutineScope {
                 val jobs = candidates.map { (mode, fragSize, jitterMs) ->
                     launch(dispatcher) {
@@ -1257,8 +1373,8 @@ object AutoModeOptimizer {
                         delay(20L)
                         val elapsed = System.currentTimeMillis() - startMs
                         val snap = results.toList()
-                        val hasActiveDpi = snap.any { it.mode != DpiEvasionMode.OFF }
-                        if (elapsed >= 220L && snap.size >= 3 && hasActiveDpi) {
+                        val activeDpiCount = snap.count { it.mode != DpiEvasionMode.OFF }
+                        if (elapsed >= 160L && activeDpiCount >= 2) {
                             jobs.forEach { it.cancel() }
                             break
                         }

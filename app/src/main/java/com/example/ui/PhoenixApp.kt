@@ -747,8 +747,8 @@ fun PhoenixApp(
                                         onSaveMultiConnection = { enabled, count ->
                                             viewModel.updateMultiConnection(enabled, count)
                                         },
-                                        onStartFrontingScan = { cdn, full, sni, emptySni, meek, cidr ->
-                                            viewModel.startFrontingIpScan(cdn, full, sni, emptySni, meek, cidr)
+                                        onStartFrontingScan = { cdn, full, sni, emptySni, meek, cidr, ipv6Only ->
+                                            viewModel.startFrontingIpScan(cdn, full, sni, emptySni, meek, cidr, ipv6Only)
                                         },
                                         onStopFrontingScan = { viewModel.stopFrontingIpScan() },
                                         onToggleScannedIp = { ip, cdn ->
@@ -780,6 +780,12 @@ fun PhoenixApp(
                                         },
                                         onResetIpScanDefaults = {
                                             viewModel.resetIpScanDefaults()
+                                        },
+                                        onSetUseIpv6 = { enabled ->
+                                            viewModel.updateUseIpv6(enabled)
+                                        },
+                                        onSetPrioritizeIpv6 = { enabled ->
+                                            viewModel.updatePrioritizeIpv6(enabled)
                                         },
                                         onSaveTunnelTuning = { proto, tls, latency, disableTimeouts ->
                                             viewModel.updateTunnelTuning(proto, tls, latency, disableTimeouts)

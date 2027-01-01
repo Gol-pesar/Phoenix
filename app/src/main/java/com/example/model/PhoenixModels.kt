@@ -187,6 +187,7 @@ enum class FrontingCdnProvider(
     val iranSniPresets: List<String>,
     val priorityCidrs: List<String>,
     val allCidrs: List<String>,
+    val ipv6Cidrs: List<String>,
 ) {
     AKAMAI(
         label = "Akamai",
@@ -222,6 +223,7 @@ enum class FrontingCdnProvider(
         ),
         priorityCidrs = AkamaiIpRanges.PRIORITY_CIDRS,
         allCidrs = AkamaiIpRanges.ALL_CIDRS,
+        ipv6Cidrs = AkamaiIpRanges.IPV6_CIDRS,
     );
 
     val allScanSnis: List<String>
@@ -441,6 +443,8 @@ data class PhoenixSettings(
     val ipScanConcurrency: Int = 200,
     val ipScanTimeoutMs: Int = 1000,
     val ipScanCustomized: Boolean = false,
+    val useIpv6Enabled: Boolean = true,
+    val prioritizeIpv6Enabled: Boolean = false,
     val frontingCdnProvider: FrontingCdnProvider = FrontingCdnProvider.AKAMAI,
     val frontingSniDomain: String = "www.apple.com",
     val frontingEmptySni: Boolean = false,
@@ -469,7 +473,7 @@ data class PhoenixSettings(
 
     fun parsedCleanFrontingIps(): List<String> = frontingCleanIp
         .split(',', '\n', ';', ' ')
-        .map { it.trim() }
+        .map { it.trim().removePrefix("[").removeSuffix("]").substringBefore('%').trim() }
         .filter { it.isNotEmpty() }
         .distinct()
 
@@ -509,6 +513,12 @@ data class CachedAutoStrategy(
     val dpiEvasionMode: DpiEvasionMode = DpiEvasionMode.STEALTH,
     val dpiFragmentSize: Int = 6,
     val dpiFragmentJitterMs: Int = 2,
+    val frontingMeekHost: String = "",
+    val muxEnabled: Boolean = true,
+    val muxConcurrency: Int = 8,
+    val dpiAutoTlsRotate: Boolean = true,
+    val preferredIpv6: Boolean = false,
+    val savedAtMs: Long = 0L,
 ) {
     fun applyTo(
         baseSettings: PhoenixSettings,
@@ -518,10 +528,13 @@ data class CachedAutoStrategy(
         domainFrontingEnabled = domainFrontingEnabled,
         ipFrontingEnabled = ipFrontingEnabled,
         multiConnectionEnabled = multiConnectionEnabled,
-        multiConnectionCount = multiConnectionCount.coerceIn(2, 24),
+        multiConnectionCount = multiConnectionCount.coerceIn(1, 24),
+        muxEnabled = muxEnabled,
+        muxConcurrency = muxConcurrency.coerceIn(2, 32),
         frontingCdnProvider = frontingCdnProvider,
         frontingSniDomain = frontingSniDomain,
         frontingEmptySni = frontingEmptySni,
+        frontingMeekHost = frontingMeekHost,
         frontingCleanIp = frontingCleanIp,
         tunnelProtocolPreset = tunnelProtocolPreset,
         tlsProfilePreset = tlsProfilePreset,
@@ -530,6 +543,7 @@ data class CachedAutoStrategy(
         dpiEvasionMode = dpiEvasionMode,
         dpiFragmentSize = dpiFragmentSize.coerceIn(2, 32),
         dpiFragmentJitterMs = dpiFragmentJitterMs.coerceIn(0, 10),
+        dpiAutoTlsRotate = dpiAutoTlsRotate,
     )
 
     fun toJsonString(): String = org.json.JSONObject().apply {
@@ -541,6 +555,7 @@ data class CachedAutoStrategy(
         put("frontingCdnProvider", frontingCdnProvider.name)
         put("frontingSniDomain", frontingSniDomain)
         put("frontingEmptySni", frontingEmptySni)
+        put("frontingMeekHost", frontingMeekHost)
         put("frontingCleanIp", frontingCleanIp)
         put("tunnelProtocolPreset", tunnelProtocolPreset.name)
         put("tlsProfilePreset", tlsProfilePreset.name)
@@ -550,6 +565,11 @@ data class CachedAutoStrategy(
         put("dpiEvasionMode", dpiEvasionMode.key)
         put("dpiFragmentSize", dpiFragmentSize)
         put("dpiFragmentJitterMs", dpiFragmentJitterMs)
+        put("dpiAutoTlsRotate", dpiAutoTlsRotate)
+        put("muxEnabled", muxEnabled)
+        put("muxConcurrency", muxConcurrency)
+        put("preferredIpv6", preferredIpv6)
+        put("savedAtMs", savedAtMs)
     }.toString()
 
     companion object {
@@ -557,49 +577,65 @@ data class CachedAutoStrategy(
             name: String,
             s: PhoenixSettings,
             connectedRegion: String = "",
-        ): CachedAutoStrategy = CachedAutoStrategy(
-            name = name,
-            domainFrontingEnabled = s.domainFrontingEnabled,
-            ipFrontingEnabled = s.ipFrontingEnabled,
-            multiConnectionEnabled = s.multiConnectionEnabled,
-            multiConnectionCount = s.multiConnectionCount.coerceIn(2, 24),
-            frontingCdnProvider = s.frontingCdnProvider,
-            frontingSniDomain = s.frontingSniDomain,
-            frontingEmptySni = s.frontingEmptySni,
-            frontingCleanIp = s.frontingCleanIp,
-            tunnelProtocolPreset = s.tunnelProtocolPreset,
-            tlsProfilePreset = s.tlsProfilePreset,
-            networkLatencyMultiplier = s.networkLatencyMultiplier,
-            disableTimeouts = s.disableTimeouts,
-            lastConnectedRegion = connectedRegion.trim().uppercase(),
-            dpiEvasionMode = s.dpiEvasionMode,
-            dpiFragmentSize = s.dpiFragmentSize.coerceIn(4, 32),
-            dpiFragmentJitterMs = s.dpiFragmentJitterMs.coerceIn(0, 10),
-        )
+        ): CachedAutoStrategy {
+            val cleanIps = s.parsedCleanFrontingIps()
+            return CachedAutoStrategy(
+                name = name,
+                domainFrontingEnabled = s.domainFrontingEnabled,
+                ipFrontingEnabled = s.ipFrontingEnabled,
+                multiConnectionEnabled = s.multiConnectionEnabled,
+                multiConnectionCount = s.multiConnectionCount.coerceIn(1, 24),
+                frontingCdnProvider = s.frontingCdnProvider,
+                frontingSniDomain = s.frontingSniDomain,
+                frontingEmptySni = s.frontingEmptySni,
+                frontingCleanIp = cleanIps.joinToString("\n"),
+                tunnelProtocolPreset = s.tunnelProtocolPreset,
+                tlsProfilePreset = s.tlsProfilePreset,
+                networkLatencyMultiplier = s.networkLatencyMultiplier,
+                disableTimeouts = s.disableTimeouts,
+                lastConnectedRegion = connectedRegion.trim().uppercase(),
+                dpiEvasionMode = s.dpiEvasionMode,
+                dpiFragmentSize = s.dpiFragmentSize.coerceIn(2, 32),
+                dpiFragmentJitterMs = s.dpiFragmentJitterMs.coerceIn(0, 10),
+                frontingMeekHost = s.frontingMeekHost.trim(),
+                muxEnabled = s.muxEnabled,
+                muxConcurrency = s.muxConcurrency.coerceIn(2, 32),
+                dpiAutoTlsRotate = s.dpiAutoTlsRotate,
+                preferredIpv6 = cleanIps.any { it.contains(':') },
+                savedAtMs = System.currentTimeMillis(),
+            )
+        }
 
         fun fromJsonString(raw: String?): CachedAutoStrategy? {
             if (raw.isNullOrBlank()) return null
             return runCatching {
                 val obj = org.json.JSONObject(raw)
                 val cdn = FrontingCdnProvider.fromName(obj.optString("frontingCdnProvider"))
+                val cleanIpRaw = obj.optString("frontingCleanIp", "")
                 CachedAutoStrategy(
                     name = obj.optString("name", "Cached Route"),
                     domainFrontingEnabled = obj.optBoolean("domainFrontingEnabled", true),
                     ipFrontingEnabled = obj.optBoolean("ipFrontingEnabled", true),
                     multiConnectionEnabled = obj.optBoolean("multiConnectionEnabled", true),
-                    multiConnectionCount = obj.optInt("multiConnectionCount", 12).coerceIn(2, 24),
+                    multiConnectionCount = obj.optInt("multiConnectionCount", 8).coerceIn(1, 24),
                     frontingCdnProvider = cdn,
                     frontingSniDomain = obj.optString("frontingSniDomain", cdn.defaultSni),
                     frontingEmptySni = obj.optBoolean("frontingEmptySni", false),
-                    frontingCleanIp = obj.optString("frontingCleanIp", ""),
+                    frontingCleanIp = cleanIpRaw,
                     tunnelProtocolPreset = TunnelProtocolPreset.fromName(obj.optString("tunnelProtocolPreset")),
                     tlsProfilePreset = TlsProfilePreset.fromName(obj.optString("tlsProfilePreset")),
                     networkLatencyMultiplier = obj.optDouble("networkLatencyMultiplier", 3.0).toFloat().coerceIn(1.0f, 3.0f),
                     disableTimeouts = obj.optBoolean("disableTimeouts", false),
                     lastConnectedRegion = obj.optString("lastConnectedRegion", "").trim().uppercase(),
-                    dpiEvasionMode = DpiEvasionMode.fromKey(obj.optString("dpiEvasionMode", DpiEvasionMode.FRAGMENT.key)),
-                    dpiFragmentSize = obj.optInt("dpiFragmentSize", 12).coerceIn(4, 32),
-                    dpiFragmentJitterMs = obj.optInt("dpiFragmentJitterMs", 1).coerceIn(0, 10),
+                    dpiEvasionMode = DpiEvasionMode.fromKey(obj.optString("dpiEvasionMode", DpiEvasionMode.STEALTH.key)),
+                    dpiFragmentSize = obj.optInt("dpiFragmentSize", 4).coerceIn(2, 32),
+                    dpiFragmentJitterMs = obj.optInt("dpiFragmentJitterMs", 3).coerceIn(0, 10),
+                    frontingMeekHost = obj.optString("frontingMeekHost", "").trim(),
+                    muxEnabled = obj.optBoolean("muxEnabled", true),
+                    muxConcurrency = obj.optInt("muxConcurrency", 8).coerceIn(2, 32),
+                    dpiAutoTlsRotate = obj.optBoolean("dpiAutoTlsRotate", true),
+                    preferredIpv6 = obj.optBoolean("preferredIpv6", cleanIpRaw.contains(':')),
+                    savedAtMs = obj.optLong("savedAtMs", 0L),
                 )
             }.getOrNull()
         }

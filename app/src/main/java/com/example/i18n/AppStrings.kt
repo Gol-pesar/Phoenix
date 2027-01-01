@@ -93,6 +93,14 @@ interface PhoenixStrings {
     val ipScanTimeoutUnlimited: String
     val ipScanAutoDefaultHint: String
     val ipScanResetDefaultsBtn: String
+    val useIpv6Title: String
+    val useIpv6Subtitle: String
+    val prioritizeIpv6Title: String
+    val prioritizeIpv6Subtitle: String
+    val akamaiIpv6RangesTitle: String
+    val scanIpv6RangesBtn: String
+    val ipv6StatusActive: String
+    val ipv6StatusUnavailable: String
     val selfBypassBadge: String
     val ghostModeTitle: String
     val ghostModeSubtitle: String

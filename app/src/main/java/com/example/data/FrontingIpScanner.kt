@@ -1,9 +1,11 @@
 package com.example.data
 
 import android.net.Network
+import com.example.model.AkamaiIpRanges
 import com.example.model.FrontingCdnProvider
 import com.example.model.IpScanProgress
 import com.example.model.ScannedIpResult
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -11,11 +13,15 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.BufferedReader
 import java.io.InputStreamReader
+import java.net.Inet6Address
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.SNIHostName
@@ -35,6 +41,9 @@ data class FrontingScanConfig(
     val concurrency: Int = 200,
     val directNetwork: Network? = null,
     val sniCandidates: List<String> = emptyList(),
+    val includeIpv6: Boolean = false,
+    val prioritizeIpv6: Boolean = false,
+    val ipv6Only: Boolean = false,
 )
 
 object FrontingIpScanner {
@@ -154,10 +163,188 @@ object FrontingIpScanner {
     fun firstValidSni(raw: String, fallback: String = FrontingCdnProvider.AKAMAI.defaultSni): String =
         parseSniCandidates(raw, fallback).first()
 
-    fun isValidCidr(raw: String): Boolean = parseCidr(raw) != null
+    fun isValidCidr(raw: String): Boolean = parseCidr(raw) != null || parseIpv6Cidr(raw) != null
+
+    /**
+     * Resolves live AAAA records for Akamai dual-stack edge hostnames in parallel (≤ 350ms) and
+     * validates each address against Akamai's official IPv6 allocations (AS20940 / AS16625).
+     * Because IPv6 /32 space is too sparse for blind random guessing, AAAA discovery immediately
+     * yields real, ISP-local Akamai IPv6 edge VIPs on IPv6-capable networks.
+     */
+    suspend fun discoverAkamaiIpv6Candidates(
+        directNetwork: Network? = null,
+        maxCount: Int = 24,
+        timeoutMs: Long = 350L,
+        filterCidrs: List<String> = emptyList(),
+        expandNeighbors: Boolean = true,
+    ): List<Pair<String, String>> {
+        val hosts = (
+            AkamaiIpRanges.IPV6_DISCOVERY_HOSTS +
+                FrontingCdnProvider.AKAMAI.iranSniPresets.take(10)
+            ).distinct().shuffled()
+        val found = ConcurrentLinkedQueue<Pair<String, String>>()
+        withTimeoutOrNull(timeoutMs.coerceIn(150L, 1_100L)) {
+            coroutineScope {
+                hosts.forEach { host ->
+                    launch(Dispatchers.IO) {
+                        val addrs = runCatching {
+                            if (directNetwork != null) {
+                                directNetwork.getAllByName(host)
+                            } else {
+                                InetAddress.getAllByName(host)
+                            }
+                        }.getOrNull() ?: return@launch
+                        for (addr in addrs) {
+                            if (addr is Inet6Address) {
+                                val literal = NetworkUtils.normalizeIpLiteral(addr.hostAddress.orEmpty())
+                                if (literal.isNotEmpty() && AkamaiIpRanges.isKnownAkamaiIpv6(literal)) {
+                                    val cidrLabel = AkamaiIpRanges.matchingIpv6CidrLabel(literal)
+                                    found.add(literal to cidrLabel)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        val parsedFilters = filterCidrs.mapNotNull { parseIpv6Cidr(it) }
+        val distinctSeeds = found.distinctBy { it.first }
+        val orderedSeeds = if (parsedFilters.isNotEmpty()) {
+            val matching = distinctSeeds.filter { (ip, _) ->
+                parsedFilters.any { (_, base, prefix) -> ipv6MatchesCidr(ip, base, prefix) }
+            }
+            if (matching.isNotEmpty()) {
+                matching + distinctSeeds.filter { seed -> matching.none { it.first == seed.first } }
+            } else {
+                distinctSeeds
+            }
+        } else {
+            distinctSeeds
+        }
+
+        val expanded = LinkedHashMap<String, String>(maxCount.coerceAtLeast(16))
+        for (seed in orderedSeeds) {
+            if (expanded.size >= maxCount) break
+            expanded.putIfAbsent(seed.first, seed.second)
+        }
+        if (expandNeighbors && expanded.size < maxCount && orderedSeeds.isNotEmpty()) {
+            val perSeed = ((maxCount - expanded.size) / orderedSeeds.size).coerceIn(2, 8)
+            for (seed in orderedSeeds) {
+                if (expanded.size >= maxCount) break
+                for (neighbor in expandIpv6ClusterNeighbors(seed, perSeed)) {
+                    if (expanded.size >= maxCount) break
+                    expanded.putIfAbsent(neighbor.first, neighbor.second)
+                }
+            }
+        }
+        return expanded.entries
+            .map { it.key to it.value }
+            .take(maxCount.coerceAtLeast(1))
+    }
+
+    private fun ipv6MatchesCidr(ipLiteral: String, baseBytes: ByteArray, prefix: Int): Boolean {
+        val addr = runCatching { InetAddress.getByName(ipLiteral) as? Inet6Address }.getOrNull() ?: return false
+        val bytes = addr.address
+        if (bytes.size != 16 || baseBytes.size != 16) return false
+        val fullBytes = prefix / 8
+        for (i in 0 until fullBytes) {
+            if (bytes[i] != baseBytes[i]) return false
+        }
+        val remBits = prefix % 8
+        if (remBits > 0) {
+            val mask = (0xFF shl (8 - remBits)) and 0xFF
+            if ((bytes[fullBytes].toInt() and mask) != (baseBytes[fullBytes].toInt() and mask)) return false
+        }
+        return true
+    }
+
+    private fun expandIpv6ClusterNeighbors(
+        seed: Pair<String, String>,
+        maxNeighbors: Int,
+    ): List<Pair<String, String>> {
+        val addr = runCatching { InetAddress.getByName(seed.first) as? Inet6Address }.getOrNull() ?: return emptyList()
+        val raw = addr.address
+        if (raw.size != 16) return emptyList()
+        val lastWord = ((raw[14].toInt() and 0xFF) shl 8) or (raw[15].toInt() and 0xFF)
+        val out = ArrayList<Pair<String, String>>(maxNeighbors)
+        val offsets = listOf(1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 8, -8)
+        for (delta in offsets) {
+            if (out.size >= maxNeighbors) break
+            val nextWord = lastWord + delta
+            if (nextWord !in 1..0xFFFE) continue
+            val copy = raw.copyOf()
+            copy[14] = ((nextWord ushr 8) and 0xFF).toByte()
+            copy[15] = (nextWord and 0xFF).toByte()
+            val literal = runCatching {
+                NetworkUtils.normalizeIpLiteral(InetAddress.getByAddress(copy).hostAddress.orEmpty())
+            }.getOrNull()
+            if (!literal.isNullOrEmpty() && literal != seed.first) {
+                out.add(literal to seed.second)
+            }
+        }
+        return out
+    }
 
     fun scan(config: FrontingScanConfig): Flow<IpScanProgress> = channelFlow {
-        val candidates = sampleIpsPer24(config.cidrs, config.maxTargets)
+        val ipv6Cidrs = config.cidrs.filter { parseIpv6Cidr(it) != null }
+        val ipv4Cidrs = config.cidrs.filter { parseCidr(it) != null }
+        val enableIpv6 = config.ipv6Only || config.includeIpv6
+        val discoveredIpv6 = if (enableIpv6) {
+            val discoveryCap = when {
+                config.ipv6Only -> (config.maxTargets * 2 / 3).coerceIn(24, 160)
+                config.prioritizeIpv6 -> (config.maxTargets / 3).coerceIn(16, 64)
+                else -> (config.maxTargets / 5).coerceIn(8, 28)
+            }
+            discoverAkamaiIpv6Candidates(
+                directNetwork = config.directNetwork,
+                maxCount = discoveryCap,
+                timeoutMs = if (config.ipv6Only || config.prioritizeIpv6) 550L else 350L,
+                filterCidrs = ipv6Cidrs,
+                expandNeighbors = true,
+            )
+        } else {
+            emptyList()
+        }
+        val sampledIpv6 = if (enableIpv6) {
+            val targetV6Cidrs = when {
+                ipv6Cidrs.isNotEmpty() -> ipv6Cidrs
+                config.ipv6Only -> AkamaiIpRanges.IPV6_CIDRS
+                else -> emptyList()
+            }
+            if (targetV6Cidrs.isNotEmpty()) {
+                val sampleCount = if (config.ipv6Only) {
+                    (config.maxTargets - discoveredIpv6.size).coerceAtLeast(16)
+                } else {
+                    (config.maxTargets / 4).coerceIn(8, 48)
+                }
+                sampleIpv6Cidrs(targetV6Cidrs, sampleCount)
+            } else {
+                emptyList()
+            }
+        } else {
+            emptyList()
+        }
+        val allIpv6 = (discoveredIpv6 + sampledIpv6).distinctBy { it.first }
+        val ipv4Candidates = if (!config.ipv6Only && ipv4Cidrs.isNotEmpty()) {
+            val ipv4Quota = (config.maxTargets - allIpv6.size).coerceAtLeast(1)
+            sampleIpsPer24(ipv4Cidrs, ipv4Quota)
+        } else {
+            emptyList()
+        }
+        val candidates = when {
+            config.ipv6Only -> allIpv6.take(config.maxTargets.coerceAtLeast(1))
+            config.prioritizeIpv6 && allIpv6.isNotEmpty() -> allIpv6 + ipv4Candidates
+            else -> buildList(allIpv6.size + ipv4Candidates.size) {
+                var i6 = 0
+                var i4 = 0
+                while (i6 < allIpv6.size || i4 < ipv4Candidates.size) {
+                    if (i6 < allIpv6.size) add(allIpv6[i6++])
+                    repeat(2) {
+                        if (i4 < ipv4Candidates.size) add(ipv4Candidates[i4++])
+                    }
+                }
+            }
+        }
         if (candidates.isEmpty()) {
             send(IpScanProgress(isScanning = false, lastError = "No valid CIDR ranges selected"))
             return@channelFlow
@@ -233,7 +420,10 @@ object FrontingIpScanner {
                                 if (probed != null) {
                                     foundList.add(probed)
                                     foundList.sortWith(
-                                        compareByDescending<ScannedIpResult> { it.isClusterMatch }
+                                        compareByDescending<ScannedIpResult> {
+                                            config.prioritizeIpv6 && NetworkUtils.isIpv6Literal(it.ip)
+                                        }
+                                            .thenByDescending { it.isClusterMatch }
                                             .thenBy { it.latencyMs },
                                     )
                                 }
@@ -290,6 +480,8 @@ object FrontingIpScanner {
         sslFactory: SSLSocketFactory = createPermissiveSslSocketFactory(),
         activeSockets: MutableSet<Socket>? = null,
     ): ScannedIpResult? {
+        val cleanIp = NetworkUtils.normalizeIpLiteral(ip)
+        if (cleanIp.isEmpty()) return null
         val rawTimeout = config.timeoutMs.coerceIn(0, UNLIMITED_TIMEOUT_SAFETY_CAP_MS)
         val isUnlimited = rawTimeout == 0
         val totalBudgetMs = if (isUnlimited) UNLIMITED_TIMEOUT_SAFETY_CAP_MS else rawTimeout
@@ -298,7 +490,8 @@ object FrontingIpScanner {
         var tcpSocket: Socket? = null
         var sslSocket: SSLSocket? = null
         return try {
-            // Stage 1: Rapid TCP port-443 connect filter
+            // Stage 1: Rapid TCP port-443 connect filter (supports both IPv4 & IPv6 literals)
+            val resolvedAddr = InetAddress.getByName(cleanIp)
             tcpSocket = Socket()
             activeSockets?.add(tcpSocket)
             config.directNetwork?.let { net -> runCatching { net.bindSocket(tcpSocket) } }
@@ -311,7 +504,7 @@ object FrontingIpScanner {
             }
             val connectBudget = (deadlineMs - System.currentTimeMillis()).toInt().coerceAtMost(tcpCap)
             if (connectBudget <= 0) return null
-            tcpSocket.connect(InetSocketAddress(ip, 443), connectBudget)
+            tcpSocket.connect(InetSocketAddress(resolvedAddr, 443), connectBudget)
 
             // Stage 2: Permissive TLS SNI handshake over the established TCP socket
             val tlsBudget = (deadlineMs - System.currentTimeMillis()).toInt()
@@ -319,7 +512,7 @@ object FrontingIpScanner {
             tcpSocket.soTimeout = tlsBudget
 
             val sniHost = if (config.emptySni) "" else firstValidSni(config.sniDomain, config.provider.defaultSni)
-            sslSocket = sslFactory.createSocket(tcpSocket, sniHost.ifBlank { ip }, 443, true) as SSLSocket
+            sslSocket = sslFactory.createSocket(tcpSocket, sniHost.ifBlank { cleanIp }, 443, true) as SSLSocket
             sslSocket.soTimeout = tlsBudget
 
             val params = sslSocket.sslParameters
@@ -399,7 +592,7 @@ object FrontingIpScanner {
                 (isAkamaiServer && statusCode != 400)
 
             ScannedIpResult(
-                ip = ip,
+                ip = cleanIp,
                 cidr = cidr,
                 provider = FrontingCdnProvider.AKAMAI,
                 latencyMs = latencyMs,
@@ -474,16 +667,18 @@ object FrontingIpScanner {
         var tcpSocket: Socket? = null
         var sslSocket: SSLSocket? = null
         return try {
+            val cleanIp = NetworkUtils.normalizeIpLiteral(ip)
+            val resolvedAddr = InetAddress.getByName(cleanIp)
             val sslFactory = createPermissiveSslSocketFactory()
             tcpSocket = Socket()
             directNetwork?.let { net -> runCatching { net.bindSocket(tcpSocket) } }
-            tcpSocket.connect(InetSocketAddress(ip, 443), timeoutMs)
+            tcpSocket.connect(InetSocketAddress(resolvedAddr, 443), timeoutMs)
             tcpSocket.soTimeout = timeoutMs
             tcpSocket.sendBufferSize = 16_384
             tcpSocket.tcpNoDelay = true
 
             val sniHost = if (emptySni) "" else firstValidSni(sniDomain, provider.defaultSni)
-            sslSocket = sslFactory.createSocket(tcpSocket, sniHost.ifBlank { ip }, 443, true) as SSLSocket
+            sslSocket = sslFactory.createSocket(tcpSocket, sniHost.ifBlank { cleanIp }, 443, true) as SSLSocket
             sslSocket.soTimeout = timeoutMs
 
             val params = sslSocket.sslParameters
@@ -559,15 +754,17 @@ object FrontingIpScanner {
         var tcpSocket: Socket? = null
         var sslSocket: SSLSocket? = null
         return try {
+            val cleanIp = NetworkUtils.normalizeIpLiteral(ip)
+            val resolvedAddr = InetAddress.getByName(cleanIp)
             val sslFactory = createPermissiveSslSocketFactory()
             tcpSocket = Socket()
             directNetwork?.let { net -> runCatching { net.bindSocket(tcpSocket) } }
-            tcpSocket.connect(InetSocketAddress(ip, 443), timeoutMs)
+            tcpSocket.connect(InetSocketAddress(resolvedAddr, 443), timeoutMs)
             tcpSocket.soTimeout = timeoutMs
             tcpSocket.tcpNoDelay = true
 
             val sniHost = if (emptySni) "" else firstValidSni(sniDomain, provider.defaultSni)
-            sslSocket = sslFactory.createSocket(tcpSocket, sniHost.ifBlank { ip }, 443, true) as SSLSocket
+            sslSocket = sslFactory.createSocket(tcpSocket, sniHost.ifBlank { cleanIp }, 443, true) as SSLSocket
             sslSocket.soTimeout = timeoutMs
 
             val params = sslSocket.sslParameters
@@ -656,6 +853,55 @@ object FrontingIpScanner {
         }
         val mask = if (prefix == 0) 0L else (0xFFFFFFFFL shl (32 - prefix)) and 0xFFFFFFFFL
         return Triple(clean, ip and mask, prefix)
+    }
+
+    private fun parseIpv6Cidr(raw: String): Triple<String, ByteArray, Int>? {
+        val clean = raw.trim()
+        if (!clean.contains(':')) return null
+        val parts = clean.split("/")
+        if (parts.size != 2) return null
+        val prefix = parts[1].toIntOrNull() ?: return null
+        if (prefix !in 16..128) return null
+        val hostPart = NetworkUtils.normalizeIpLiteral(parts[0])
+        if (hostPart.isEmpty()) return null
+        val addr = runCatching { InetAddress.getByName(hostPart) as? Inet6Address }.getOrNull() ?: return null
+        val bytes = addr.address.copyOf()
+        for (bit in prefix until 128) {
+            val byteIdx = bit / 8
+            val bitInByte = 7 - (bit % 8)
+            bytes[byteIdx] = (bytes[byteIdx].toInt() and (1 shl bitInByte).inv()).toByte()
+        }
+        return Triple(clean, bytes, prefix)
+    }
+
+    private fun sampleIpv6Cidrs(cidrs: List<String>, maxTargets: Int): List<Pair<String, String>> {
+        val parsed = cidrs.mapNotNull { parseIpv6Cidr(it) }
+        if (parsed.isEmpty()) return emptyList()
+        val rng = Random(System.nanoTime())
+        val out = LinkedHashMap<String, String>(maxTargets)
+        var attempts = 0
+        val cap = maxTargets * 6
+        while (out.size < maxTargets && attempts < cap) {
+            val (label, baseBytes, prefix) = parsed[attempts % parsed.size]
+            attempts++
+            val candidate = baseBytes.copyOf()
+            if (prefix < 128) {
+                for (bit in prefix until 128) {
+                    if (rng.nextBoolean()) {
+                        val byteIdx = bit / 8
+                        val bitInByte = 7 - (bit % 8)
+                        candidate[byteIdx] = (candidate[byteIdx].toInt() or (1 shl bitInByte)).toByte()
+                    }
+                }
+            }
+            val literal = runCatching {
+                NetworkUtils.normalizeIpLiteral(InetAddress.getByAddress(candidate).hostAddress.orEmpty())
+            }.getOrNull()
+            if (!literal.isNullOrEmpty()) {
+                out.putIfAbsent(literal, label)
+            }
+        }
+        return out.entries.map { it.key to it.value }
     }
 
     private fun longToIpv4(ip: Long): String {

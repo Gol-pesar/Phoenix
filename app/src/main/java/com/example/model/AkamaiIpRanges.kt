@@ -56,6 +56,99 @@ object AkamaiIpRanges {
 
     val PRIORITY_CIDRS: List<String> = DIVERSE_CIDRS
 
+    /**
+     * Official Akamai dual-stack IPv6 CIDR allocations (AS20940 / AS16625).
+     * Note: Because IPv6 /32 space is sparse, live discovery resolves AAAA records of
+     * [IPV6_DISCOVERY_HOSTS] and validates them against these Akamai IPv6 prefixes.
+     */
+    val IPV6_CIDRS: List<String> = listOf(
+        "2600:1400::/24",
+        "2600:1406::/32",
+        "2600:1406:bc00::/48",
+        "2600:1408::/32",
+        "2600:1409::/32",
+        "2600:140f::/32",
+        "2600:1417::/32",
+        "2600:141b::/32",
+        "2a02:26f0::/32",
+        "2a02:26f0:fe00::/48",
+        "2a02:26f0:b200::/48",
+        "2a02:26f0:9100::/48",
+        "2a02:26f1::/32",
+        "2a02:26f7::/32",
+    )
+
+    /**
+     * Dual-stack Akamai edge hostnames whose live AAAA DNS records resolve directly to
+     * real, ISP-local Akamai IPv6 edge VIPs on IPv6-capable mobile/Wi-Fi networks.
+     */
+    val IPV6_DISCOVERY_HOSTS: List<String> = listOf(
+        "a248.e.akamai.net",
+        "www.apple.com",
+        "www.adobe.com",
+        "www.microsoft.com",
+        "www.nvidia.com",
+        "www.akamai.com",
+        "www.ibm.com",
+        "www.oracle.com",
+        "www.intel.com",
+        "www.cisco.com",
+        "www.dell.com",
+        "www.hp.com",
+        "www.sony.com",
+        "www.amd.com",
+        "www.paypal.com",
+        "www.xbox.com",
+        "www.ea.com",
+        "www.nike.com",
+        "e673.dsce9.akamaiedge.net",
+        "e6858.dsce9.akamaiedge.net",
+        "e28578.dsca.akamaiedge.net",
+        "www.apple.com.edgekey.net",
+        "www.adobe.com.edgekey.net",
+        "www.microsoft.com.edgekey.net",
+    )
+
+    /**
+     * Verifies whether an IPv6 literal belongs to Akamai's official global IPv6 allocations
+     * (AS20940 / AS16625), preventing poisoned/non-Akamai DNS answers from polluting the pool.
+     */
+    fun isKnownAkamaiIpv6(ip: String): Boolean {
+        val clean = ip.trim().removePrefix("[").removeSuffix("]").substringBefore('%').lowercase()
+        return clean.startsWith("2600:140") ||
+            clean.startsWith("2600:141") ||
+            clean.startsWith("2600:142") ||
+            clean.startsWith("2600:148") ||
+            clean.startsWith("2600:149") ||
+            clean.startsWith("2a02:26f0:") ||
+            clean.startsWith("2a02:26f7:") ||
+            clean.startsWith("2a02:26f1:")
+    }
+
+    /**
+     * Returns the most specific official Akamai IPv6 CIDR prefix matching [ip], or "Akamai-IPv6".
+     */
+    fun matchingIpv6CidrLabel(ip: String): String {
+        val clean = ip.trim().removePrefix("[").removeSuffix("]").substringBefore('%').lowercase()
+        return when {
+            clean.startsWith("2600:1406:bc00:") -> "2600:1406:bc00::/48"
+            clean.startsWith("2600:1406:") -> "2600:1406::/32"
+            clean.startsWith("2600:1408:") -> "2600:1408::/32"
+            clean.startsWith("2600:1409:") -> "2600:1409::/32"
+            clean.startsWith("2600:140f:") -> "2600:140f::/32"
+            clean.startsWith("2600:1417:") -> "2600:1417::/32"
+            clean.startsWith("2600:141b:") -> "2600:141b::/32"
+            clean.startsWith("2600:14") -> "2600:1400::/24"
+            clean.startsWith("2a02:26f0:fe00:") -> "2a02:26f0:fe00::/48"
+            clean.startsWith("2a02:26f0:b200:") -> "2a02:26f0:b200::/48"
+            clean.startsWith("2a02:26f0:9100:") -> "2a02:26f0:9100::/48"
+            clean.startsWith("2a02:26f0:") -> "2a02:26f0::/32"
+            clean.startsWith("2a02:26f1:") -> "2a02:26f1::/32"
+            clean.startsWith("2a02:26f7:") -> "2a02:26f7::/32"
+            else -> "Akamai-IPv6"
+        }
+    }
+
     val ALL_CIDRS: List<String> = (DIVERSE_CIDRS + listOf(
         "2.16.0.0/13",
         "2.16.0.0/24",

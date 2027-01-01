@@ -81,6 +81,8 @@ class SettingsRepository(private val context: Context) {
         val IP_SCAN_CONCURRENCY = intPreferencesKey("ip_scan_concurrency")
         val IP_SCAN_TIMEOUT_MS = intPreferencesKey("ip_scan_timeout_ms")
         val IP_SCAN_CUSTOMIZED = booleanPreferencesKey("ip_scan_customized")
+        val USE_IPV6_ENABLED = booleanPreferencesKey("use_ipv6_enabled")
+        val PRIORITIZE_IPV6_ENABLED = booleanPreferencesKey("prioritize_ipv6_enabled")
         val FRONTING_CDN_PROVIDER = stringPreferencesKey("fronting_cdn_provider")
         val FRONTING_SNI_DOMAIN = stringPreferencesKey("fronting_sni_domain")
         val FRONTING_EMPTY_SNI = booleanPreferencesKey("fronting_empty_sni")
@@ -172,6 +174,9 @@ class SettingsRepository(private val context: Context) {
             ipScanConcurrency = (prefs[Keys.IP_SCAN_CONCURRENCY] ?: 200).coerceIn(20, 1000),
             ipScanTimeoutMs = (prefs[Keys.IP_SCAN_TIMEOUT_MS] ?: 1000).coerceIn(0, 10_000),
             ipScanCustomized = prefs[Keys.IP_SCAN_CUSTOMIZED] ?: false,
+            useIpv6Enabled = prefs[Keys.USE_IPV6_ENABLED] ?: true,
+            prioritizeIpv6Enabled = (prefs[Keys.USE_IPV6_ENABLED] ?: true) &&
+                (prefs[Keys.PRIORITIZE_IPV6_ENABLED] ?: false),
             frontingCdnProvider = cdn,
             frontingSniDomain = (prefs[Keys.FRONTING_SNI_DOMAIN] ?: cdn.defaultSni).let { savedSni ->
                 if (cdn == FrontingCdnProvider.AKAMAI && savedSni.equals("a248.e.akamai.net", ignoreCase = true)) {
@@ -337,10 +342,15 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.DOMAIN_FRONTING_ENABLED] = strategy.domainFrontingEnabled
             prefs[Keys.IP_FRONTING_ENABLED] = strategy.ipFrontingEnabled
             prefs[Keys.MULTI_CONNECTION_ENABLED] = strategy.multiConnectionEnabled
-            prefs[Keys.MULTI_CONNECTION_COUNT] = strategy.multiConnectionCount.coerceIn(2, 24)
+            prefs[Keys.MULTI_CONNECTION_COUNT] = strategy.multiConnectionCount.coerceIn(1, 24)
+            prefs[Keys.MUX_ENABLED] = strategy.muxEnabled
+            prefs[Keys.MUX_CONCURRENCY] = strategy.muxConcurrency.coerceIn(2, 32)
             prefs[Keys.FRONTING_CDN_PROVIDER] = strategy.frontingCdnProvider.name
             prefs[Keys.FRONTING_SNI_DOMAIN] = strategy.frontingSniDomain
             prefs[Keys.FRONTING_EMPTY_SNI] = strategy.frontingEmptySni
+            if (strategy.frontingMeekHost.isNotBlank()) {
+                prefs[Keys.FRONTING_MEEK_HOST] = strategy.frontingMeekHost.trim()
+            }
             if (strategy.frontingCleanIp.isNotBlank()) {
                 prefs[Keys.FRONTING_CLEAN_IP] = strategy.frontingCleanIp
             }
@@ -349,8 +359,9 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.NETWORK_LATENCY_MULTIPLIER] = strategy.networkLatencyMultiplier.coerceIn(1.0f, 3.0f)
             prefs[Keys.DISABLE_TIMEOUTS] = strategy.disableTimeouts
             prefs[Keys.DPI_EVASION_MODE] = strategy.dpiEvasionMode.key
-            prefs[Keys.DPI_FRAGMENT_SIZE] = strategy.dpiFragmentSize.coerceIn(4, 32)
+            prefs[Keys.DPI_FRAGMENT_SIZE] = strategy.dpiFragmentSize.coerceIn(2, 32)
             prefs[Keys.DPI_FRAGMENT_JITTER_MS] = strategy.dpiFragmentJitterMs.coerceIn(0, 10)
+            prefs[Keys.DPI_AUTO_TLS_ROTATE] = strategy.dpiAutoTlsRotate
             if (strategy.lastConnectedRegion.isNotBlank()) {
                 prefs[Keys.LAST_CONNECTED_REGION] = strategy.lastConnectedRegion.trim().uppercase()
             }
@@ -381,16 +392,16 @@ class SettingsRepository(private val context: Context) {
         return context.phoenixDataStore.data.map { prefs ->
             val raw = prefs[Keys.SAVED_SUCCESSFUL_IPS].orEmpty()
             raw.split(',', '\n', ';', ' ')
-                .map { it.trim() }
+                .map { NetworkUtils.normalizeIpLiteral(it) }
                 .filter { it.isNotEmpty() }
                 .distinct()
         }.first()
     }
 
     /**
-     * Persists scanned clean IPs from a successful connection into durable storage, promoting the
-     * newly proven IPs to the front of the list while retaining previously proven IPs up to [maxStored].
-     * Never overwrites existing saved IPs with an empty list.
+     * Persists scanned clean IPs (IPv4 & IPv6) from a successful connection into durable storage,
+     * promoting the newly proven IPs to the front of the list while retaining previously proven IPs
+     * up to [maxStored]. Never overwrites existing saved IPs with an empty list.
      */
     suspend fun recordSuccessfulScannedIps(
         winningIps: List<String>,
@@ -398,17 +409,17 @@ class SettingsRepository(private val context: Context) {
         syncFrontingEnabled: Boolean = true,
         maxStored: Int = 80,
     ): List<String> {
-        val fresh = winningIps.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        val fresh = winningIps.map { NetworkUtils.normalizeIpLiteral(it) }.filter { it.isNotEmpty() }.distinct()
         if (fresh.isEmpty()) return getSavedSuccessfulIps()
         var mergedResult: List<String> = fresh
         context.phoenixDataStore.edit { prefs ->
             val existingBank = prefs[Keys.SAVED_SUCCESSFUL_IPS].orEmpty()
                 .split(',', '\n', ';', ' ')
-                .map { it.trim() }
+                .map { NetworkUtils.normalizeIpLiteral(it) }
                 .filter { it.isNotEmpty() }
             val existingFronting = prefs[Keys.FRONTING_CLEAN_IP].orEmpty()
                 .split(',', '\n', ';', ' ')
-                .map { it.trim() }
+                .map { NetworkUtils.normalizeIpLiteral(it) }
                 .filter { it.isNotEmpty() }
             val merged = (fresh + existingBank + existingFronting)
                 .distinct()
@@ -561,6 +572,24 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.IP_SCAN_CONCURRENCY] = 200
             prefs[Keys.IP_SCAN_TIMEOUT_MS] = 1000
             prefs[Keys.IP_SCAN_CUSTOMIZED] = false
+        }
+    }
+
+    suspend fun setUseIpv6Enabled(enabled: Boolean) {
+        context.phoenixDataStore.edit { prefs ->
+            prefs[Keys.USE_IPV6_ENABLED] = enabled
+            if (!enabled) {
+                prefs[Keys.PRIORITIZE_IPV6_ENABLED] = false
+            }
+        }
+    }
+
+    suspend fun setPrioritizeIpv6Enabled(enabled: Boolean) {
+        context.phoenixDataStore.edit { prefs ->
+            prefs[Keys.PRIORITIZE_IPV6_ENABLED] = enabled
+            if (enabled) {
+                prefs[Keys.USE_IPV6_ENABLED] = true
+            }
         }
     }
 

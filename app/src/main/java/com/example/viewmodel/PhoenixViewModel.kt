@@ -558,10 +558,19 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                             FrontingIpScanner.parseSniCandidates(trimmedSni, akamai.defaultSni)
                         }
                         val directNetwork = NetworkUtils.findDirectPhysicalNetwork(ctx)
+                        val deviceHasIpv6 = NetworkUtils.hasGlobalIpv6Connectivity(ctx)
+                        val effectiveIpv6 = currentSettings.useIpv6Enabled && deviceHasIpv6
+                        val prioritizeIpv6 = effectiveIpv6 && currentSettings.prioritizeIpv6Enabled
 
-                        // First check durable memory of previously successful scanned IPs on Round 1!
+                        // First check durable memory of previously successful scanned IPs (IPv4 + IPv6 when enabled & available) on Round 1!
                         val savedSuccessfulIps = settingsRepository.getSavedSuccessfulIps()
-                        val existingSavedIps = (savedSuccessfulIps + currentSettings.parsedCleanFrontingIps()).distinct()
+                        val existingSavedIps = (savedSuccessfulIps + currentSettings.parsedCleanFrontingIps())
+                            .map { NetworkUtils.normalizeIpLiteral(it) }
+                            .filter { it.isNotEmpty() && (effectiveIpv6 || !NetworkUtils.isIpv6Literal(it)) }
+                            .distinct()
+                            .let { list ->
+                                if (prioritizeIpv6) list.sortedByDescending { NetworkUtils.isIpv6Literal(it) } else list
+                            }
                         val liveSavedHits = if (round == 1 && !bypassAutoCache && existingSavedIps.isNotEmpty()) {
                             _connectionStage.value = ConnectionStage.CheckingCacheIps(
                                 ipCount = existingSavedIps.size,
@@ -569,7 +578,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                             )
                             TunnelStateHolder.appendLog(
                                 LogLevel.INFO,
-                                "Manual Mode [R$round]: testing ${existingSavedIps.size} saved successful IPs from memory…",
+                                "Manual Mode [R$round]: testing ${existingSavedIps.size} saved successful IPs from memory${if (effectiveIpv6) if (prioritizeIpv6) " (IPv6-Priority)" else " (IPv4+IPv6)" else ""}…",
                             )
                             AutoModeOptimizer.probeCachedIpsFast(
                                 ips = existingSavedIps,
@@ -577,6 +586,8 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                                 sniDomain = manualSnis.firstOrNull() ?: akamai.defaultSni,
                                 emptySni = currentSettings.frontingEmptySni,
                                 context = ctx,
+                                allowIpv6 = currentSettings.useIpv6Enabled,
+                                prioritizeIpv6 = prioritizeIpv6,
                             )
                         } else {
                             emptyList()
@@ -584,7 +595,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                         if (!isActive || userCancelledConnect) return@launch
 
                         val liveSavedIpList = liveSavedHits.map { it.ip }.distinct()
-                        val skipFreshScan = liveSavedIpList.size >= 4 ||
+                        val skipFreshScan = liveSavedIpList.size >= 3 ||
                             (liveSavedIpList.isNotEmpty() && liveSavedIpList.size == existingSavedIps.size)
 
                         val scannedResults = mutableListOf<ScannedIpResult>()
@@ -613,7 +624,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                             )
                             TunnelStateHolder.appendLog(
                                 LogLevel.INFO,
-                                "Manual Mode [R$round]: scanning $manualScanCount diverse Akamai IPs (${if (effectiveManualTimeout == 0) "0ms ∞" else "${effectiveManualTimeout}ms"}) for multi-cylinder power…",
+                                "Manual Mode [R$round]: scanning $manualScanCount diverse Akamai IPs${if (effectiveIpv6) if (prioritizeIpv6) " [IPv6 Priority]" else " + IPv6" else ""} (${if (effectiveManualTimeout == 0) "0ms ∞" else "${effectiveManualTimeout}ms"}) for multi-cylinder power…",
                             )
 
                             val manualScanStartMs = SystemClock.elapsedRealtime()
@@ -621,7 +632,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                                 10_000L
                             } else {
                                 val waves = ((manualScanCount + manualWorkers - 1) / manualWorkers).coerceIn(1, 4)
-                                (effectiveManualTimeout.toLong() * waves.toLong() + 900L).coerceIn(2_600L, 14_000L)
+                                (effectiveManualTimeout.toLong() * waves.toLong() + 900L).coerceIn(2_400L, 14_000L)
                             }
                             kotlinx.coroutines.withTimeoutOrNull(manualScanBudgetMs) {
                                 kotlinx.coroutines.coroutineScope {
@@ -638,6 +649,8 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                                                 concurrency = manualWorkers,
                                                 directNetwork = directNetwork,
                                                 sniCandidates = manualSnis,
+                                                includeIpv6 = effectiveIpv6,
+                                                prioritizeIpv6 = prioritizeIpv6,
                                             ),
                                         ).collect { prog ->
                                             if (scanJob?.isActive != true) {
@@ -653,12 +666,13 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                                                 bestLatencyMs = prog.results.firstOrNull()?.latencyMs
                                                     ?: liveSavedHits.firstOrNull()?.latencyMs ?: 0L,
                                             )
-                                            // Fast multi-cylinder early-exit in Manual Mode so Psiphon starts seconds sooner!
+                                            // Progressive poor-network early-exit in Manual Mode so Psiphon starts seconds sooner!
                                             val elapsedScan = SystemClock.elapsedRealtime() - manualScanStartMs
                                             val totalFoundNow = prog.cleanCount + liveSavedIpList.size
-                                            if (totalFoundNow >= 16 ||
-                                                (elapsedScan >= 1_000L && totalFoundNow >= 8) ||
-                                                (elapsedScan >= 1_600L && totalFoundNow >= 4)
+                                            if (totalFoundNow >= 12 ||
+                                                (elapsedScan >= 700L && totalFoundNow >= 6) ||
+                                                (elapsedScan >= 1_200L && totalFoundNow >= 3) ||
+                                                (elapsedScan >= 1_800L && totalFoundNow >= 1)
                                             ) {
                                                 throw CancellationException("Manual fast-harvest reached")
                                             }
@@ -672,10 +686,14 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
 
                         // Combine live verified saved IPs + freshly discovered clean IPs (fastest first) + remaining saved IPs
                         val freshIps = scannedResults.map { it.ip }.distinct()
-                        val allCylinderIps = if (skipFreshScan) {
-                            liveSavedIpList
-                        } else {
-                            (liveSavedIpList + freshIps + existingSavedIps).distinct()
+                        val allCylinderIps = (
+                            if (skipFreshScan) {
+                                liveSavedIpList
+                            } else {
+                                (liveSavedIpList + freshIps + existingSavedIps).distinct()
+                            }
+                        ).let { list ->
+                            if (prioritizeIpv6) list.sortedByDescending { NetworkUtils.isIpv6Literal(it) } else list
                         }
                         val cylinderCount = when {
                             allCylinderIps.size >= 2 -> allCylinderIps.size.coerceIn(2, 8)
@@ -739,7 +757,13 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                             AutoAttemptOutcome.CONNECTED -> {
                                 val winningIpsToSave = (liveSavedIpList + freshIps).distinct().ifEmpty { allCylinderIps }
                                 val actualRegion = telemetry.value.connectedRegion.trim().uppercase()
+                                val winningManualStrategy = CachedAutoStrategy.fromSettings(
+                                    name = "Manual Winning Route",
+                                    s = effectiveManual,
+                                    connectedRegion = actualRegion,
+                                )
                                 viewModelScope.launch(Dispatchers.IO) {
+                                    settingsRepository.saveLastSuccessfulAutoStrategy(winningManualStrategy)
                                     if (winningIpsToSave.isNotEmpty()) {
                                         val totalSaved = settingsRepository.recordSuccessfulScannedIps(
                                             winningIps = winningIpsToSave,
@@ -748,7 +772,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                                         )
                                         TunnelStateHolder.appendLog(
                                             LogLevel.TUNNEL,
-                                            "Manual Mode: saved ${winningIpsToSave.size} winning Akamai IPs to memory (${totalSaved.size} total stored for next connections).",
+                                            "Manual Mode: saved ${winningIpsToSave.size} winning IPs + full connection profile to memory (${totalSaved.size} total IPs stored).",
                                         )
                                     }
                                     if (actualRegion.isNotBlank()) {
@@ -801,6 +825,9 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                         .ifBlank { cached?.lastConnectedRegion.orEmpty().trim().uppercase() }
                         .ifBlank { storedLastRegion }
 
+                    val deviceHasIpv6 = NetworkUtils.hasGlobalIpv6Connectivity(ctx)
+                    val effectiveIpv6 = currentSettings.useIpv6Enabled && deviceHasIpv6
+                    val prioritizeIpv6 = effectiveIpv6 && currentSettings.prioritizeIpv6Enabled
                     val savedSuccessfulIps = settingsRepository.getSavedSuccessfulIps()
                     val savedManualIps = currentSettings.parsedCleanFrontingIps()
                     val cachedIps = (
@@ -808,23 +835,29 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                             savedManualIps +
                             cached?.frontingCleanIp
                                 ?.split(',', '\n', ';', ' ')
-                                ?.map { it.trim() }
+                                ?.map { NetworkUtils.normalizeIpLiteral(it) }
                                 ?.filter { it.isNotEmpty() }
                                 .orEmpty()
-                        ).distinct()
+                        )
+                        .filter { effectiveIpv6 || !NetworkUtils.isIpv6Literal(it) }
+                        .distinct()
+                        .let { list ->
+                            if (prioritizeIpv6) list.sortedByDescending { NetworkUtils.isIpv6Literal(it) } else list
+                        }
 
+                    val hasCachedDirectWin = cached != null && !cached.ipFrontingEnabled
                     val initialScanThreads = profile.probeThreads.coerceIn(16, 32)
                     val bgScoutScanned = AtomicInteger(0)
                     val bgScoutTotal = AtomicInteger(profile.akamaiSampleCount.coerceIn(64, 96))
                     val bgScoutFound = AtomicInteger(0)
                     val bgScoutBestMs = java.util.concurrent.atomic.AtomicLong(0L)
-                    val useCacheThisRound = round == 1 && !bypassAutoCache && cachedIps.isNotEmpty()
+                    val useCacheThisRound = round == 1 && !bypassAutoCache && (cachedIps.isNotEmpty() || hasCachedDirectWin)
                     val showingFreshScan = java.util.concurrent.atomic.AtomicBoolean(!useCacheThisRound)
 
                     // Staged, carrier-friendly connect sequence (NO simultaneous 4-engine TCP flood at t=0ms):
-                    // 1) Lightweight 4-thread live Network Quality Check (non-censored Akamai SNI)
-                    // 2) Pool A: Verify saved clean IPs (if any) cleanly without competing country-wide probes
-                    // 3) Pool B: Run fresh Akamai scout ONLY if no saved IPs exist or Pool A misses
+                    // 1) Fast 340ms Network Quality Check (with instant early exit) + IPv6 detection
+                    // 2) Pool A: Instant replay of the FULL saved winning profile (IPs + SNI + DPI + Protocol + TLS + Mux + Region)
+                    // 3) Pool B: Run fresh Akamai IPv4+IPv6 scout ONLY if no saved profile/IPs exist or Pool A misses
                     _connectionStage.value = if (useCacheThisRound) {
                         ConnectionStage.CheckingCacheIps(
                             ipCount = cachedIps.size,
@@ -838,7 +871,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                         AutoModeOptimizer.assessNetworkQuality(ctx, currentSettings)
                     }
 
-                    val upgradedSni = (
+                    val fallbackSni = (
                         FrontingCdnProvider.AKAMAI.iranSniPresets.take(4) +
                             listOf("EMPTY", "www.adobe.com", "www.apple.com", "www.microsoft.com")
                         ).distinct().joinToString(",")
@@ -847,10 +880,10 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                         FrontingCdnProvider.AKAMAI.defaultSni,
                     )
 
-                    if (useCacheThisRound) {
+                    if (useCacheThisRound && cachedIps.isNotEmpty() && !hasCachedDirectWin) {
                         TunnelStateHolder.appendLog(
                             LogLevel.INFO,
-                            "Auto Mode [Fast-Track R$round]: checking ${cachedIps.size} saved Akamai IPs cleanly (no scan flood)…",
+                            "Auto Mode [Fast-Track R$round]: checking ${cachedIps.size} saved Akamai IPs${if (effectiveIpv6) if (prioritizeIpv6) " (IPv6-Priority)" else " (IPv4+IPv6)" else ""} with winning SNI ($probeSniForCache)…",
                         )
                         liveCachedHitsDeferred = async(Dispatchers.IO) {
                             AutoModeOptimizer.probeCachedIpsFast(
@@ -859,6 +892,8 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                                 sniDomain = probeSniForCache,
                                 emptySni = cached?.frontingEmptySni ?: false,
                                 context = ctx,
+                                allowIpv6 = currentSettings.useIpv6Enabled,
+                                prioritizeIpv6 = prioritizeIpv6,
                             )
                         }
                     }
@@ -874,13 +909,18 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                     // On Round 2+, await NetCheck first so slow/throttled links use longer timeouts & calmer threads.
                     fun launchFreshScout(reportForScan: com.example.data.NetworkQualityReport?) = async(Dispatchers.IO) {
                         if (freshPrescan != null && freshPrescan.discoveredHits.isNotEmpty()) {
-                            val topIps = freshPrescan.discoveredHits.take(20).map { it.ip }
+                            val topIps = freshPrescan.discoveredHits
+                                .map { it.ip }
+                                .filter { effectiveIpv6 || !NetworkUtils.isIpv6Literal(it) }
+                                .take(20)
                             val liveHits = AutoModeOptimizer.probeCachedIpsFast(
                                 ips = topIps,
                                 provider = FrontingCdnProvider.AKAMAI,
                                 sniDomain = FrontingCdnProvider.AKAMAI.defaultSni,
                                 emptySni = false,
                                 context = ctx,
+                                allowIpv6 = currentSettings.useIpv6Enabled,
+                                prioritizeIpv6 = prioritizeIpv6,
                             )
                             if (liveHits.size >= 4) {
                                 val bestMs = liveHits.first().latencyMs
@@ -1029,16 +1069,17 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
 
                     var liveSavedIpsForPoolB: List<String> = emptyList()
 
-                    // Step 1 (Pool A): Ultra-fast saved/cached IP verification (already ran in parallel!)
+                    // Step 1 (Pool A): Ultra-fast FULL winning-profile replay (exact SNI, DPI, protocol, TLS, mux, region + live saved IPs!)
                     if (useCacheThisRound && isActive && !userCancelledConnect) {
                         val liveCachedHits = liveCachedHitsDeferred?.await().orEmpty()
                         if (!isActive || userCancelledConnect) return@launch
 
-                        if (liveCachedHits.isNotEmpty()) {
+                        val canReplayDirect = hasCachedDirectWin && cached != null
+                        if (liveCachedHits.isNotEmpty() || canReplayDirect) {
                             val liveIpList = liveCachedHits.map { it.ip }.distinct()
                             liveSavedIpsForPoolB = liveIpList
-                            val bestCachedMs = liveCachedHits.first().latencyMs
-                            if (scanJob?.isActive != true) {
+                            val bestCachedMs = liveCachedHits.firstOrNull()?.latencyMs ?: 0L
+                            if (scanJob?.isActive != true && liveCachedHits.isNotEmpty()) {
                                 _scanProgress.value = IpScanProgress(
                                     isScanning = false,
                                     scannedCount = cachedIps.size,
@@ -1048,35 +1089,46 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                                     results = liveCachedHits,
                                 )
                             }
-                            val cachedTunnels = netReport.recommendedTunnels.coerceIn(1, profile.maxParallelTunnels)
                             val baseCached = cached ?: CachedAutoStrategy.fromSettings(
                                 name = "Saved Akamai IPs",
                                 s = currentSettings,
                                 connectedRegion = preferredRegion,
                             )
-                            val cachedDpiMode = baseCached.dpiEvasionMode.takeIf { it != DpiEvasionMode.OFF }
-                                ?: DpiEvasionMode.STEALTH
-                            val cachedFrag = baseCached.dpiFragmentSize.takeIf { baseCached.dpiEvasionMode != DpiEvasionMode.OFF }
-                                ?.coerceIn(2, 12) ?: 4
-                            val cachedJitter = baseCached.dpiFragmentJitterMs.takeIf { baseCached.dpiEvasionMode != DpiEvasionMode.OFF }
-                                ?.coerceIn(2, 5) ?: 3
-                            val cachedCylinders = liveIpList.size.coerceIn(1, 8)
-                            val cachedMultiOn = liveIpList.size >= 2
-                            val cachedTrashNet = netReport.grade == NetworkQualityGrade.POOR || netReport.packetLossPercent >= 30
-                            val refinedCached = baseCached.copy(
-                                domainFrontingEnabled = true,
-                                ipFrontingEnabled = true,
-                                multiConnectionEnabled = cachedMultiOn,
-                                multiConnectionCount = if (cachedMultiOn) cachedCylinders else 1,
-                                frontingSniDomain = upgradedSni,
-                                frontingCleanIp = liveIpList.joinToString("\n"),
-                                tunnelProtocolPreset = TunnelProtocolPreset.AUTO,
-                                dpiEvasionMode = cachedDpiMode,
-                                dpiFragmentSize = cachedFrag,
-                                dpiFragmentJitterMs = cachedJitter,
-                                networkLatencyMultiplier = AutoModeOptimizer.MAX_LATENCY_MULTIPLIER,
-                                disableTimeouts = cachedTrashNet,
-                            )
+                            val cachedWeakNet = netReport.grade == NetworkQualityGrade.POOR ||
+                                netReport.grade == NetworkQualityGrade.MODERATE ||
+                                netReport.packetLossPercent >= 25
+                            val refinedCached = if (canReplayDirect) {
+                                // Preserve the EXACT winning non-IP Direct/Domain-Fronting strategy from last connection!
+                                baseCached.copy(
+                                    networkLatencyMultiplier = baseCached.networkLatencyMultiplier.coerceAtLeast(AutoModeOptimizer.MAX_LATENCY_MULTIPLIER),
+                                    disableTimeouts = baseCached.disableTimeouts || cachedWeakNet,
+                                )
+                            } else {
+                                val cachedCylinders = liveIpList.size.coerceIn(1, if (netReport.grade == NetworkQualityGrade.POOR) 4 else 8)
+                                val cachedMultiOn = liveIpList.size >= 2
+                                // Keep the EXACT winning SNI from last connection FIRST, with safe fallback SNIs behind it!
+                                val preservedSni = baseCached.frontingSniDomain.trim().ifBlank { fallbackSni }
+                                baseCached.copy(
+                                    domainFrontingEnabled = baseCached.domainFrontingEnabled,
+                                    ipFrontingEnabled = true,
+                                    multiConnectionEnabled = cachedMultiOn,
+                                    multiConnectionCount = if (cachedMultiOn) cachedCylinders else 1,
+                                    frontingSniDomain = preservedSni,
+                                    frontingEmptySni = baseCached.frontingEmptySni,
+                                    frontingMeekHost = baseCached.frontingMeekHost,
+                                    frontingCleanIp = liveIpList.joinToString("\n"),
+                                    tunnelProtocolPreset = baseCached.tunnelProtocolPreset,
+                                    tlsProfilePreset = baseCached.tlsProfilePreset,
+                                    dpiEvasionMode = baseCached.dpiEvasionMode,
+                                    dpiFragmentSize = baseCached.dpiFragmentSize.coerceIn(2, 32),
+                                    dpiFragmentJitterMs = baseCached.dpiFragmentJitterMs.coerceIn(0, 10),
+                                    dpiAutoTlsRotate = baseCached.dpiAutoTlsRotate,
+                                    muxEnabled = baseCached.muxEnabled,
+                                    muxConcurrency = baseCached.muxConcurrency.coerceIn(2, 32),
+                                    networkLatencyMultiplier = AutoModeOptimizer.MAX_LATENCY_MULTIPLIER,
+                                    disableTimeouts = baseCached.disableTimeouts || cachedWeakNet,
+                                )
+                            }
 
                             val cachedRace = resolveCountryRaceIfReady(maxWaitMs = 900L)
                             val cachedRankedRegions = buildList {
@@ -1086,7 +1138,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                                 cachedRace?.rankedReachableRegions?.forEach { r -> if (r !in this) add(r) }
                             }
                             val cachedVerifiedIps = cachedRace?.verifiedReachableServerIps.orEmpty()
-                            val cachedBaseTimeout = netReport.recommendedAttemptTimeoutMs.coerceIn(11_000L, 16_000L)
+                            val cachedBaseTimeout = netReport.recommendedAttemptTimeoutMs.coerceIn(10_500L, 15_000L)
                             val cachedPhases: List<Pair<String, Long>> = if (explicitUserRegion.isNotBlank() && !isDoubleHop) {
                                 listOf(explicitUserRegion to cachedBaseTimeout, "" to cachedBaseTimeout)
                             } else if (isDoubleHop) {
@@ -1105,10 +1157,11 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                                 }
                                 // Hop 1 UI stage shows AUTO ("") when double-hop is active
                                 val uiRegionCode = if (isDoubleHop) "" else targetRegion
+                                val replayTunnels = if (refinedCached.multiConnectionEnabled) refinedCached.multiConnectionCount.coerceIn(2, 8) else 1
                                 _connectionStage.value = ConnectionStage.ConnectingCached(
                                     regionCode = uiRegionCode,
                                     ipCount = liveIpList.size,
-                                    tunnels = if (cachedMultiOn) cachedCylinders else 1,
+                                    tunnels = replayTunnels,
                                     timeoutSec = remainingSec,
                                     bgScoutFound = bgScoutFound.get(),
                                     bgScoutThreads = effectiveScanThreads,
@@ -1121,15 +1174,11 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                                 val tagRegion = if (isDoubleHop) "Hop1:AUTO" else targetRegion.ifBlank { "ANY" }
                                 TunnelStateHolder.appendLog(
                                     LogLevel.INFO,
-                                    "Auto Mode [Pool A]: ${liveIpList.size}-Cylinder fast-track (${cachedCylinders}x • best ${bestCachedMs}ms | Anti-DPI=${refinedCached.dpiEvasionMode.name} ${cachedFrag}B/${cachedJitter}ms+RACE4x | $regionLogLabel)…",
+                                    "Auto Mode [Pool A]: replaying saved winning profile (${refinedCached.name} | ${liveIpList.size} IPs • ${replayTunnels}x • Proto=${refinedCached.tunnelProtocolPreset.name} • DPI=${refinedCached.dpiEvasionMode.name} ${refinedCached.dpiFragmentSize}B/${refinedCached.dpiFragmentJitterMs}ms | $regionLogLabel)…",
                                 )
                                 val cachedSettings = refinedCached.applyTo(
                                     baseSettings = currentSettings,
                                     regionOverride = targetRegion,
-                                ).copy(
-                                    multiConnectionEnabled = cachedMultiOn,
-                                    multiConnectionCount = if (cachedMultiOn) cachedCylinders else 1,
-                                    muxConcurrency = 8,
                                 )
                                 TunnelStateHolder.updateStatus(TunnelStatus.CONNECTING)
                                 launchVpnWithSettings(
@@ -1147,32 +1196,37 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                                         lastConnectedFromCache = true
                                         val liveRegion = telemetry.value.connectedRegion.trim().uppercase()
                                             .ifBlank { targetRegion }
-                                        val refreshedCache = refinedCached.copy(lastConnectedRegion = liveRegion)
+                                        val refreshedCache = refinedCached.copy(
+                                            lastConnectedRegion = liveRegion,
+                                            savedAtMs = System.currentTimeMillis(),
+                                        )
                                         viewModelScope.launch(Dispatchers.IO) {
                                             settingsRepository.saveLastSuccessfulAutoStrategy(refreshedCache)
                                             settingsRepository.syncWinningAutoStrategyToSettings(refreshedCache)
-                                            val totalSaved = settingsRepository.recordSuccessfulScannedIps(
-                                                winningIps = liveIpList,
-                                                provider = FrontingCdnProvider.AKAMAI,
-                                                syncFrontingEnabled = true,
-                                            )
+                                            if (liveIpList.isNotEmpty()) {
+                                                val totalSaved = settingsRepository.recordSuccessfulScannedIps(
+                                                    winningIps = liveIpList,
+                                                    provider = FrontingCdnProvider.AKAMAI,
+                                                    syncFrontingEnabled = refinedCached.ipFrontingEnabled,
+                                                )
+                                                TunnelStateHolder.appendLog(
+                                                    LogLevel.TUNNEL,
+                                                    "Auto Mode: promoted ${liveIpList.size} live winning IPs + full profile in memory (${totalSaved.size} total stored).",
+                                                )
+                                            }
                                             if (liveRegion.isNotBlank()) {
                                                 settingsRepository.saveLastConnectedRegion(liveRegion)
                                             }
-                                            TunnelStateHolder.appendLog(
-                                                LogLevel.TUNNEL,
-                                                "Auto Mode: promoted ${liveIpList.size} live winning IPs in memory (${totalSaved.size} total stored).",
-                                            )
                                         }
                                         _connectionStage.value = ConnectionStage.Connected(
                                             regionCode = liveRegion,
-                                            tunnels = if (cachedMultiOn) cachedCylinders else 1,
+                                            tunnels = replayTunnels,
                                             fromCache = true,
                                             hop1Region = telemetry.value.hop1Region.trim().uppercase(),
                                         )
                                         TunnelStateHolder.appendLog(
                                             LogLevel.TUNNEL,
-                                            "Auto Mode: instant cached connect (${liveIpList.size} IPs • ${bestCachedMs}ms | Country=${liveRegion.ifBlank { "AUTO" }}).",
+                                            "Auto Mode: instant cached connect (${liveIpList.size} IPs • ${bestCachedMs}ms | Proto=${refinedCached.tunnelProtocolPreset.name} | Country=${liveRegion.ifBlank { "AUTO" }}).",
                                         )
                                         return@launch
                                     }
@@ -1231,8 +1285,8 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
 
                     val discovery = scoutJob.await()
                     if (!isActive || userCancelledConnect) return@launch
-                    // Brief settle pause after scan sockets close so mobile NAT does not throttle Psiphon's first dial
-                    delay(100L)
+                    // Minimal settle pause after scan sockets close so mobile NAT does not throttle Psiphon's first dial
+                    delay(50L)
                     if (!isActive || userCancelledConnect) return@launch
 
                     // Preserve each strategy's multi-cylinder clean IP bank & DPI mode, and merge any
@@ -1411,9 +1465,9 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                     round++
                     val isThrottled = netReport.grade == NetworkQualityGrade.POOR || netReport.packetLossPercent >= 60
                     val cooldownMs = when {
-                        isThrottled -> 10_000L
-                        netReport.grade == NetworkQualityGrade.MODERATE -> 4_000L
-                        else -> 1_200L
+                        round <= 2 -> if (isThrottled) 1_500L else 900L
+                        round == 3 -> if (isThrottled) 2_500L else 1_500L
+                        else -> if (isThrottled) 4_500L else 2_500L
                     }
                     _connectionStage.value = ConnectionStage.Retrying(
                         round = round,
@@ -1484,9 +1538,9 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                 stage2BonusUsed = true
                 effectiveTimeout = maxOf(effectiveTimeout, waitedMs + 14_000L)
             }
-            // Fast fail-over in Auto Mode if completely silent after 11.5s (no ApplicationParameters at all)
+            // Fast fail-over in Auto Mode if completely silent after 8.5s (no handshake progress at all)
             // while live handshakes (handshakeProgress >= 1) keep full +12s/+14s protection.
-            if (waitedMs >= 11_500L && snap.handshakeProgress == 0 && !snap.hop2Connecting && effectiveTimeout != Long.MAX_VALUE) {
+            if (waitedMs >= 8_500L && snap.handshakeProgress == 0 && !snap.hop2Connecting && effectiveTimeout != Long.MAX_VALUE) {
                 return AutoAttemptOutcome.FAILED_OR_TIMEOUT
             }
             // When Hop 1 succeeds and Hop 2 starts chaining in Psiphon-in-Psiphon mode, grant Hop 2 a full 18s window
@@ -2154,6 +2208,26 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun updateUseIpv6(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsRepository.setUseIpv6Enabled(enabled)
+            TunnelStateHolder.appendLog(
+                LogLevel.INFO,
+                if (enabled) "Akamai IPv6 support enabled." else "Akamai IPv6 disabled (IPv4 only).",
+            )
+        }
+    }
+
+    fun updatePrioritizeIpv6(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsRepository.setPrioritizeIpv6Enabled(enabled)
+            TunnelStateHolder.appendLog(
+                LogLevel.INFO,
+                if (enabled) "Akamai IPv6 Priority enabled (IPv6 scanned & dialed before IPv4)." else "Akamai IPv6 Priority disabled (balanced IPv4/IPv6).",
+            )
+        }
+    }
+
     fun startFrontingIpScan(
         provider: FrontingCdnProvider,
         fullScan: Boolean,
@@ -2161,13 +2235,22 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
         emptySni: Boolean,
         meekHost: String,
         customCidr: String,
+        ipv6Only: Boolean = false,
     ) {
         scanJob?.cancel()
         uploadBatchJob?.cancel()
         val akamai = FrontingCdnProvider.AKAMAI
+        val custom = customCidr.trim()
+        val isCustomIpv6Cidr = custom.contains(':') && FrontingIpScanner.isValidCidr(custom)
+        val effectiveIpv6Only = ipv6Only || isCustomIpv6Cidr
         val cidrs = buildList {
-            val custom = customCidr.trim()
-            if (custom.isNotBlank() && FrontingIpScanner.isValidCidr(custom)) {
+            if (effectiveIpv6Only) {
+                if (isCustomIpv6Cidr) {
+                    add(custom)
+                } else {
+                    addAll(akamai.ipv6Cidrs)
+                }
+            } else if (custom.isNotBlank() && FrontingIpScanner.isValidCidr(custom)) {
                 add(custom)
             } else if (fullScan) {
                 addAll(akamai.allCidrs)
@@ -2175,9 +2258,14 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                 addAll(akamai.priorityCidrs)
             }
         }
-        val configuredCount = settings.value.ipScanConcurrency.coerceIn(20, 1000)
-        val configuredTimeoutMs = settings.value.ipScanTimeoutMs.coerceIn(0, 10_000)
-        val maxTargets = if (fullScan) maxOf(configuredCount * 2, 400).coerceAtMost(1000) else configuredCount
+        val currentSettingsSnapshot = settings.value
+        val configuredCount = currentSettingsSnapshot.ipScanConcurrency.coerceIn(20, 1000)
+        val configuredTimeoutMs = currentSettingsSnapshot.ipScanTimeoutMs.coerceIn(0, 10_000)
+        val maxTargets = when {
+            effectiveIpv6Only -> configuredCount.coerceIn(40, 240)
+            fullScan -> maxOf(configuredCount * 2, 400).coerceAtMost(1000)
+            else -> configuredCount
+        }
         val activeWorkers = maxTargets.coerceIn(20, 200)
         val timeoutLabel = if (configuredTimeoutMs == 0) "0ms (∞)" else "${configuredTimeoutMs}ms"
         val directNetwork = NetworkUtils.findDirectPhysicalNetwork(getApplication())
@@ -2186,7 +2274,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
         val trimmedSni = sniDomain.trim()
         val parsedSnis = if (emptySni) {
             emptyList()
-        } else if (trimmedSni.isBlank() || trimmedSni.equals("ALL", ignoreCase = true) || fullScan) {
+        } else if (trimmedSni.isBlank() || trimmedSni.equals("ALL", ignoreCase = true) || fullScan || effectiveIpv6Only) {
             val explicit = if (trimmedSni.isNotBlank() && !trimmedSni.equals("ALL", ignoreCase = true)) {
                 FrontingIpScanner.parseSniCandidates(trimmedSni, akamai.defaultSni)
             } else {
@@ -2202,9 +2290,18 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
             else -> parsedSnis.firstOrNull() ?: akamai.defaultSni
         }
 
+        val deviceHasIpv6 = NetworkUtils.hasGlobalIpv6Connectivity(getApplication())
+        val includeIpv6 = effectiveIpv6Only || (currentSettingsSnapshot.useIpv6Enabled && deviceHasIpv6)
+        val prioritizeIpv6 = effectiveIpv6Only || (includeIpv6 && currentSettingsSnapshot.prioritizeIpv6Enabled)
+        val modeTag = when {
+            effectiveIpv6Only -> "IPv6-Only"
+            prioritizeIpv6 -> "IPv6-Priority"
+            includeIpv6 -> "IPv4+IPv6"
+            else -> "IPv4"
+        }
         TunnelStateHolder.appendLog(
             LogLevel.INFO,
-            "Starting ${akamai.label} multi-range IP scan (${cidrs.size} CIDRs, $maxTargets IPs @ $activeWorkers workers, timeout=$timeoutLabel, SNI=$sniSummary)",
+            "Starting ${akamai.label} [$modeTag] scan (${cidrs.size} CIDRs, $maxTargets IPs @ $activeWorkers workers, timeout=$timeoutLabel, SNI=$sniSummary)",
         )
 
         scanJob = viewModelScope.launch {
@@ -2221,6 +2318,9 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                         concurrency = activeWorkers,
                         directNetwork = directNetwork,
                         sniCandidates = parsedSnis,
+                        includeIpv6 = includeIpv6,
+                        prioritizeIpv6 = prioritizeIpv6,
+                        ipv6Only = effectiveIpv6Only,
                     ),
                 ).collect { progress ->
                     _scanProgress.value = progress
@@ -2228,7 +2328,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                 val finalClean = _scanProgress.value.cleanCount
                 TunnelStateHolder.appendLog(
                     LogLevel.TUNNEL,
-                    "Finished ${akamai.label} IP scan: $finalClean clean Anycast IPs found.",
+                    "Finished ${akamai.label} [$modeTag] scan: $finalClean clean Anycast IPs found.",
                 )
             } catch (_: CancellationException) {
                 _scanProgress.value = _scanProgress.value.copy(isScanning = false)

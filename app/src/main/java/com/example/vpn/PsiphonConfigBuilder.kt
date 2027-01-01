@@ -203,9 +203,11 @@ object PsiphonConfigBuilder {
             root.put("SponsorId", DEFAULT_SPONSOR_ID)
         }
 
+        val effectiveFrontingIps = settings.parsedCleanFrontingIps()
+            .filter { settings.useIpv6Enabled || !it.contains(':') }
         val hasExplicitFrontingPatch = (settings.domainFrontingEnabled &&
             (settings.frontingEmptySni || settings.frontingSniDomain.isNotBlank() || settings.frontingMeekHost.isNotBlank())) ||
-            (settings.ipFrontingEnabled && settings.parsedCleanFrontingIps().isNotEmpty())
+            (settings.ipFrontingEnabled && effectiveFrontingIps.isNotEmpty())
 
         val dataDir = if (hasExplicitFrontingPatch) {
             prepareFrontedDataDirectory(context, settings)
@@ -308,9 +310,9 @@ object PsiphonConfigBuilder {
         }
         root.put("TunnelPoolSize", effectivePoolSize)
         val workerPoolSize = if (effectivePoolSize > 1) {
-            (effectivePoolSize * 8).coerceIn(36, 64)
+            (effectivePoolSize * 10).coerceIn(48, 64)
         } else {
-            36
+            48
         }
         root.put("ConnectionWorkerPoolSize", workerPoolSize)
 
@@ -639,6 +641,14 @@ object PsiphonConfigBuilder {
         }
 
         val cleanIps = settings.parsedCleanFrontingIps()
+            .filter { settings.useIpv6Enabled || !it.contains(':') }
+            .let { list ->
+                if (settings.useIpv6Enabled && settings.prioritizeIpv6Enabled) {
+                    list.sortedByDescending { it.contains(':') }
+                } else {
+                    list
+                }
+            }
         val sniList = if (settings.frontingEmptySni) {
             emptyList()
         } else {
@@ -859,13 +869,22 @@ object PsiphonConfigBuilder {
             }
         }
         if (ipFrontingEnabled && cleanIps.isNotEmpty()) {
-            json.put("meekFrontingAddresses", JSONArray(cleanIps))
-            if (!domainFrontingEnabled) {
-                if (emptySni) {
-                    json.put("meekFrontingDomain", "")
-                    json.put("meekFrontingDisableSNI", true)
-                } else {
-                    json.put("meekFrontingDomain", cleanIps.first())
+            // Go's net.JoinHostPort automatically brackets raw IPv6 literals, so strip any [ ]
+            val normalizedIps = cleanIps
+                .map { it.trim().removePrefix("[").removeSuffix("]").substringBefore('%').trim() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+            if (normalizedIps.isNotEmpty()) {
+                json.put("meekFrontingAddresses", JSONArray(normalizedIps))
+                if (!domainFrontingEnabled) {
+                    val firstAddr = normalizedIps.first()
+                    if (emptySni || firstAddr.contains(':')) {
+                        // Raw IPv6 literals are invalid in TLS SNI; disable SNI cleanly when Domain Fronting is off
+                        json.put("meekFrontingDomain", "")
+                        json.put("meekFrontingDisableSNI", true)
+                    } else {
+                        json.put("meekFrontingDomain", firstAddr)
+                    }
                 }
             }
         }
