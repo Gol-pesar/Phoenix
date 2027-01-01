@@ -418,14 +418,6 @@ fun TunnelDashboardScreen(
                 }
             }
 
-            // Real Delay Interactive Card right on the main screen
-            RealDelayDashboardCard(
-                realDelayState = realDelayState,
-                targetHost = settings.realDelayHost,
-                isCoreAlive = isCoreAlive,
-                onTestRealDelay = onTestRealDelay,
-            )
-
             // Error banner
             AnimatedVisibility(visible = !telemetry.lastError.isNullOrBlank()) {
                 Surface(
@@ -499,7 +491,7 @@ fun TunnelDashboardScreen(
                 }
             }
 
-            // Primary Country / Egress Region Selector Card — prominent right under Ping
+            // 1. Primary Country / Egress Region Selector Card — directly under the Connect button
             Surface(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -604,7 +596,7 @@ fun TunnelDashboardScreen(
                 }
             }
 
-            // Beginner-Friendly Auto Mode Card (Default ON)
+            // 2. Auto Mode Card (Default ON)
             Surface(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -674,7 +666,105 @@ fun TunnelDashboardScreen(
                 }
             }
 
-            // Glass-Layered Live Traffic Card + Glowing Sparkline (promoted above advanced tunnel modes)
+            // 3. Psiphon-in-Psiphon (Double-Hop Country Lock) Card — directly under Auto Mode
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("psiphon_in_psiphon_card")
+                    .clip(MaterialTheme.shapes.large)
+                    .clickable { onTogglePsiphonInPsiphon(!settings.psiphonInPsiphonEnabled) },
+                shape = MaterialTheme.shapes.large,
+                color = cs.surfaceContainer,
+                border = BorderStroke(
+                    1.dp,
+                    if (settings.psiphonInPsiphonEnabled) cs.secondary.copy(alpha = 0.50f) else cs.outline.copy(alpha = 0.38f),
+                ),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 13.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(42.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(if (settings.psiphonInPsiphonEnabled) cs.secondaryContainer else cs.surfaceContainerHigh),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = PhoenixIcons.DoubleHop,
+                            contentDescription = strings.psiphonInPsiphonTitle,
+                            tint = if (settings.psiphonInPsiphonEnabled) cs.onSecondaryContainer else cs.onSurfaceVariant,
+                            modifier = Modifier.size(21.dp),
+                        )
+                    }
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = strings.psiphonInPsiphonTitle,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = cs.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                            if (settings.psiphonInPsiphonEnabled) {
+                                Surface(
+                                    shape = RoundedCornerShape(50),
+                                    color = cs.secondaryContainer,
+                                ) {
+                                    Text(
+                                        text = strings.psiphonInPsiphonBadge,
+                                        fontFamily = MonoFontFamily,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 10.sp,
+                                        color = cs.onSecondaryContainer,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                                    )
+                                }
+                            }
+                        }
+                        Text(
+                            text = if (settings.psiphonInPsiphonEnabled) {
+                                strings.psiphonInPsiphonSubtitleOn
+                            } else {
+                                strings.psiphonInPsiphonSubtitleOff
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = cs.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Switch(
+                        checked = settings.psiphonInPsiphonEnabled,
+                        onCheckedChange = onTogglePsiphonInPsiphon,
+                        modifier = Modifier.testTag("psiphon_in_psiphon_switch"),
+                    )
+                }
+            }
+
+            // Real Delay Interactive Card
+            RealDelayDashboardCard(
+                realDelayState = realDelayState,
+                targetHost = settings.realDelayHost,
+                isCoreAlive = isCoreAlive,
+                onTestRealDelay = onTestRealDelay,
+            )
+
+            // Glass-Layered Live Traffic Card + Glowing Sparkline
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 shape = MaterialTheme.shapes.large,
@@ -717,9 +807,9 @@ fun TunnelDashboardScreen(
                 }
             }
 
-            // Collapsible Advanced Routing & Tunnel Modes (keeps Home Dashboard clean and uncluttered)
+            // Collapsible Advanced Routing & Tunnel Modes (Psiphon+CloudFlare & MUX)
             var showAdvancedModes by remember {
-                mutableStateOf(settings.psiphonInPsiphonEnabled || settings.psiphonCloudflareEnabled)
+                mutableStateOf(settings.psiphonCloudflareEnabled)
             }
             val advancedModesTitle = when (settings.language) {
                 AppLanguage.FA -> "حالت‌های پیشرفته تونل و مسیریابی"
@@ -728,15 +818,14 @@ fun TunnelDashboardScreen(
                 AppLanguage.EN -> "Advanced Tunnel Modes"
             }
             val activeModesSummary = buildList {
-                if (settings.psiphonInPsiphonEnabled) add(strings.psiphonInPsiphonBadge)
                 if (settings.psiphonCloudflareEnabled) add(strings.psiphonCloudflareBadge)
                 if (settings.muxEnabled) add("${strings.muxBadge} ${settings.muxConcurrency}x")
             }.joinToString(" • ").ifBlank {
                 when (settings.language) {
-                    AppLanguage.FA -> "استاندارد (تک‌پله)"
-                    AppLanguage.ZH -> "标准（单跳）"
+                    AppLanguage.FA -> "استاندارد"
+                    AppLanguage.ZH -> "标准"
                     AppLanguage.RU -> "Стандартный"
-                    AppLanguage.EN -> "Standard (Single-Hop)"
+                    AppLanguage.EN -> "Standard"
                 }
             }
 
@@ -746,7 +835,7 @@ fun TunnelDashboardScreen(
                 color = cs.surfaceContainer,
                 border = BorderStroke(
                     1.dp,
-                    if (settings.isDoubleHopActive) cs.secondary.copy(alpha = 0.45f) else cs.outline.copy(alpha = 0.36f),
+                    if (settings.psiphonCloudflareEnabled) cs.tertiary.copy(alpha = 0.45f) else cs.outline.copy(alpha = 0.36f),
                 ),
             ) {
                 Column(modifier = Modifier.fillMaxWidth()) {
@@ -786,7 +875,7 @@ fun TunnelDashboardScreen(
                                 text = activeModesSummary,
                                 fontFamily = MonoFontFamily,
                                 fontSize = 11.sp,
-                                color = if (settings.isDoubleHopActive) cs.secondary else cs.onSurfaceVariant,
+                                color = if (settings.psiphonCloudflareEnabled) cs.tertiary else cs.onSurfaceVariant,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -806,96 +895,6 @@ fun TunnelDashboardScreen(
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             HorizontalDivider(color = cs.outline.copy(alpha = 0.25f))
-
-                            // Psiphon in Psiphon (Country Lock on Hop 2)
-                            Surface(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("psiphon_in_psiphon_card")
-                                    .clip(MaterialTheme.shapes.medium)
-                                    .clickable { onTogglePsiphonInPsiphon(!settings.psiphonInPsiphonEnabled) },
-                                shape = MaterialTheme.shapes.medium,
-                                color = cs.surfaceContainerHigh.copy(alpha = 0.65f),
-                                border = BorderStroke(
-                                    1.dp,
-                                    if (settings.psiphonInPsiphonEnabled) cs.secondary.copy(alpha = 0.50f) else cs.outline.copy(alpha = 0.24f),
-                                ),
-                            ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 12.dp, vertical = 11.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(38.dp)
-                                            .clip(RoundedCornerShape(10.dp))
-                                            .background(if (settings.psiphonInPsiphonEnabled) cs.secondaryContainer else cs.surfaceContainer),
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        Icon(
-                                            imageVector = PhoenixIcons.DoubleHop,
-                                            contentDescription = strings.psiphonInPsiphonTitle,
-                                            tint = if (settings.psiphonInPsiphonEnabled) cs.onSecondaryContainer else cs.onSurfaceVariant,
-                                            modifier = Modifier.size(19.dp),
-                                        )
-                                    }
-                                    Column(
-                                        modifier = Modifier.weight(1f),
-                                        verticalArrangement = Arrangement.spacedBy(2.dp),
-                                    ) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                        ) {
-                                            Text(
-                                                text = strings.psiphonInPsiphonTitle,
-                                                style = MaterialTheme.typography.titleSmall,
-                                                fontWeight = FontWeight.Bold,
-                                                color = cs.onSurface,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                                modifier = Modifier.weight(1f, fill = false),
-                                            )
-                                            if (settings.psiphonInPsiphonEnabled) {
-                                                Surface(
-                                                    shape = RoundedCornerShape(50),
-                                                    color = cs.secondaryContainer,
-                                                ) {
-                                                    Text(
-                                                        text = strings.psiphonInPsiphonBadge,
-                                                        fontFamily = MonoFontFamily,
-                                                        fontWeight = FontWeight.Bold,
-                                                        fontSize = 10.sp,
-                                                        color = cs.onSecondaryContainer,
-                                                        maxLines = 1,
-                                                        softWrap = false,
-                                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
-                                                    )
-                                                }
-                                            }
-                                        }
-                                        Text(
-                                            text = if (settings.psiphonInPsiphonEnabled) {
-                                                strings.psiphonInPsiphonSubtitleOn
-                                            } else {
-                                                strings.psiphonInPsiphonSubtitleOff
-                                            },
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = cs.onSurfaceVariant,
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
-                                    Switch(
-                                        checked = settings.psiphonInPsiphonEnabled,
-                                        onCheckedChange = onTogglePsiphonInPsiphon,
-                                        modifier = Modifier.testTag("psiphon_in_psiphon_switch"),
-                                    )
-                                }
-                            }
 
                             // Psiphon + CloudFlare (Distinct Cloud Icon)
                             Surface(
@@ -1913,12 +1912,12 @@ private fun PhoenixConnectOrb(
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Box(
-            modifier = Modifier.size(196.dp),
+            modifier = Modifier.size(176.dp),
             contentAlignment = Alignment.Center,
         ) {
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val center = Offset(size.width / 2f, size.height / 2f)
-                val ringRadius = (size.minDimension / 2f) - 8.dp.toPx()
+                val ringRadius = (size.minDimension / 2f) - 7.dp.toPx()
 
                 // Subtle single outer track
                 drawCircle(
@@ -1948,10 +1947,10 @@ private fun PhoenixConnectOrb(
                 }
             }
 
-            // Calm, high-contrast center connect button
+            // Calm, high-contrast center connect button (10% more compact)
             Surface(
                 modifier = Modifier
-                    .size(152.dp)
+                    .size(137.dp)
                     .testTag("connect_toggle_button")
                     .clip(CircleShape)
                     .clickable(onClick = onClick),
@@ -1974,13 +1973,13 @@ private fun PhoenixConnectOrb(
                 ) {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         Icon(
                             imageVector = if (isGhost) PhoenixIcons.Ghost else PhoenixIcons.PowerSettingsNew,
                             contentDescription = actionHint,
                             tint = accentColor,
-                            modifier = Modifier.size(48.dp),
+                            modifier = Modifier.size(43.dp),
                         )
                         if ((isConnected || isGhost) && connectedRegionCode.isNotBlank()) {
                             val liveRegion = EgressRegions.findByCode(connectedRegionCode)

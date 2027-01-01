@@ -16,8 +16,8 @@ android {
     applicationId = "com.golpesar.phoenix"
     minSdk = 24
     targetSdk = 37
-    versionCode = System.getenv("APP_VERSION_CODE")?.toIntOrNull() ?: 200
-    versionName = System.getenv("APP_VERSION_NAME") ?: "1.2.0"
+    versionCode = System.getenv("APP_VERSION_CODE")?.toIntOrNull()?.coerceAtLeast(202) ?: 202
+    versionName = System.getenv("APP_VERSION_NAME") ?: "202.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 

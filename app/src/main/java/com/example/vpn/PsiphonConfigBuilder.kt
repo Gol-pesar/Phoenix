@@ -299,18 +299,16 @@ object PsiphonConfigBuilder {
             )
         }
 
-        // Calm, carrier-safe Go dialer concurrency:
-        // Strictly respect multiConnectionEnabled (do not let MUX inflate TunnelPoolSize >= 2)
-        // and keep ConnectionWorkerPoolSize at 28 so the 4-way Anti-DPI race gets 7 workers/profile
-        // without tripping Iranian mobile CGNAT SYN throttling.
+        // Multi-cylinder tunnel pool: when multiConnectionEnabled is ON, scale TunnelPoolSize
+        // cleanly up to 8 parallel cylinders so every discovered clean IP boosts speed & resilience.
         val effectivePoolSize = if (settings.multiConnectionEnabled) {
-            settings.multiConnectionCount.coerceIn(2, 4)
+            settings.multiConnectionCount.coerceIn(2, 8)
         } else {
             1
         }
         root.put("TunnelPoolSize", effectivePoolSize)
         val workerPoolSize = if (effectivePoolSize > 1) {
-            (effectivePoolSize * 10).coerceIn(28, 36)
+            (effectivePoolSize * 6).coerceIn(28, 48)
         } else {
             28
         }

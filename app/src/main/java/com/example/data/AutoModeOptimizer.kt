@@ -613,23 +613,32 @@ object AutoModeOptimizer {
         baseSettings: PhoenixSettings,
         networkReport: NetworkQualityReport? = null,
         preferAlternateCdns: Boolean = false,
+        retryRound: Int = 1,
         onScanProgress: ((scanned: Int, total: Int, cleanFound: Int, threads: Int, bestLatencyMs: Long, liveHits: List<ScannedIpResult>) -> Unit)? = null,
     ): AutoDiscoveryResult {
         val profile = detectDeviceProfile(context)
         // Auto Mode rule: when scan settings are untouched, default to 200 IPs & 1000ms (1s) timeout
-        // across diverse Akamai ranges; when customized by user, honor their exact count & timeout.
+        // on Round 1; on retry rounds or severely degraded/trash networks, adaptively stretch timeout
+        // so high-jitter/high-loss links still discover live Akamai cylinders.
         val targetSampleCount = if (baseSettings.ipScanCustomized) {
             baseSettings.ipScanConcurrency.coerceIn(20, 1000)
         } else {
             200
         }
+        val isTrashNet = networkReport?.grade == NetworkQualityGrade.POOR ||
+            (networkReport?.packetLossPercent ?: 0) >= 35
         val effectiveProbeTimeoutMs = if (baseSettings.ipScanCustomized) {
             baseSettings.ipScanTimeoutMs.coerceIn(0, 10_000)
         } else {
-            1_000
+            when {
+                retryRound >= 3 -> 4_500
+                retryRound == 2 -> 2_500
+                isTrashNet -> 2_200
+                else -> 1_000
+            }
         }
         val effectiveThreads = (networkReport?.recommendedScanThreads ?: profile.probeThreads)
-            .coerceIn(48, 96)
+            .coerceIn(if (isTrashNet) 32 else 48, if (isTrashNet) 64 else 96)
             .coerceAtMost(targetSampleCount)
         val probeCapMs = if (effectiveProbeTimeoutMs == 0) {
             FrontingIpScanner.UNLIMITED_TIMEOUT_SAFETY_CAP_MS.toLong()
@@ -754,9 +763,9 @@ object AutoModeOptimizer {
                             onScanProgress?.invoke(done, totalTargets, found, workerCount, best, snapshot)
 
                             val elapsed = System.currentTimeMillis() - sweepStartMs
-                            if ((elapsed >= AKAMAI_EARLY_EXIT_MIN_MS && found >= 5) ||
-                                (elapsed >= 650L && found >= 3)
-                            ) {
+                            // Harvest a full multi-cylinder bank of clean IPs (every found IP acts as a cylinder!):
+                            // only early-exit once 24+ clean IPs have been captured, or 12+ after 1.3s.
+                            if (found >= 24 || (elapsed >= 1_300L && found >= 12)) {
                                 workerJobs.forEach { it.cancel() }
                                 sweepActiveSockets.forEach { sock -> runCatching { sock.close() } }
                                 break
@@ -970,23 +979,15 @@ object AutoModeOptimizer {
     }
 
     /**
-     * Selects an ultra-tight low-ping IP band so slow-tail IPs NEVER drag down the active tunnel pool.
+     * Multi-cylinder pool selector: preserves ALL discovered clean Akamai IPs (sorted fastest-first)
+     * so every single found IP works together as an active cylinder in Psiphon's fronted pool.
      */
     private fun selectLowPingCleanPool(
         rankedHits: List<ScannedIpResult>,
         profile: DeviceCapabilityProfile,
     ): List<String> {
         if (rankedHits.isEmpty()) return emptyList()
-        val bestMs = rankedHits.first().latencyMs
-        val maxBandMs = minOf((bestMs * 1.35).toLong(), bestMs + 45L).coerceAtLeast(bestMs + 15L)
-        val fastBand = rankedHits.filter { it.latencyMs <= maxBandMs }
-        val minPoolTarget = maxOf(profile.maxParallelTunnels, 6)
-        val chosen = if (fastBand.size >= minPoolTarget) {
-            fastBand
-        } else {
-            rankedHits.take(minPoolTarget)
-        }
-        return chosen.take(profile.maxCleanIpsInPool).map { it.ip }
+        return rankedHits.map { it.ip }.distinct()
     }
 
     private fun buildAkamaiPriorityStrategies(
@@ -997,10 +998,16 @@ object AutoModeOptimizer {
         networkReport: NetworkQualityReport? = null,
     ): List<AutoModeStrategy> {
         val clusterHits = akamaiHits.filter { it.isClusterMatch }
-        val rankedPool = if (clusterHits.isNotEmpty()) clusterHits else akamaiHits
+        val nonClusterHits = akamaiHits.filter { !it.isClusterMatch }
+        // Keep cluster-verified Akamai IPs first, followed by all other responsive Akamai IPs — NEVER discard clean cylinders!
+        val rankedPool = (clusterHits + nonClusterHits).distinctBy { it.ip }
 
         val selectedIps = selectLowPingCleanPool(rankedPool, profile)
         val bestMs = rankedPool.first().latencyMs
+        val isTrashNet = networkReport?.grade == NetworkQualityGrade.POOR ||
+            (networkReport?.packetLossPercent ?: 0) >= 30
+        val cylinderCount = selectedIps.size.coerceIn(1, if (isTrashNet) 4 else 8)
+        val useMultiCylinder = selectedIps.size >= 2
         val benchDpi = optimalDpi?.mode?.takeIf { it != DpiEvasionMode.OFF }
             ?: networkReport?.recommendedDpiMode?.takeIf { it != DpiEvasionMode.OFF }
             ?: DpiEvasionMode.STEALTH
@@ -1023,17 +1030,16 @@ object AutoModeOptimizer {
                 listOf("www.adobe.com", "www.apple.com", "www.microsoft.com")
             ).distinct().take(8).joinToString(",")
 
-        // Strategy 1 (Primary Iranian DPI-Buster: Akamai Clean IPs + Active Paced Anti-DPI + RACE4x):
-        // Races STEALTH(4B/3ms) + FRAGMENT(4B/3ms) + ANF(2B/2ms) + STEALTH(8B/2ms) across 28 TCP dialers!
+        // Strategy 1 (Primary Multi-Cylinder DPI-Buster: ALL discovered Akamai IPs + Active Paced Anti-DPI + RACE4x)
         val akamaiAntiDpiPrimary = AutoModeStrategy(
-            name = "Akamai ${benchDpi.name} ${primaryFrag}B/${primaryJitter}ms + RACE4x (${selectedIps.size} IPs)",
+            name = "Akamai ${selectedIps.size}-Cylinder ${benchDpi.name} ${primaryFrag}B/${primaryJitter}ms + RACE4x",
             scoreMs = bestMs,
             discoveredCleanIps = selectedIps.size,
             settings = baseSettings.copy(
                 domainFrontingEnabled = true,
                 ipFrontingEnabled = true,
-                multiConnectionEnabled = false,
-                multiConnectionCount = 1,
+                multiConnectionEnabled = useMultiCylinder,
+                multiConnectionCount = if (useMultiCylinder) cylinderCount else 1,
                 muxConcurrency = 8,
                 frontingCdnProvider = FrontingCdnProvider.AKAMAI,
                 frontingSniDomain = primarySniHeader,
@@ -1045,12 +1051,11 @@ object AutoModeOptimizer {
                 dpiFragmentSize = primaryFrag,
                 dpiFragmentJitterMs = primaryJitter,
                 networkLatencyMultiplier = MAX_LATENCY_MULTIPLIER,
-                disableTimeouts = false,
+                disableTimeouts = isTrashNet,
             ),
         )
 
-        // Strategy 2 (Native Direct Psiphon — Always-On Go UseFragmentor + QUIC-OSSH + INPROXY):
-        // No local HTTP proxy, preserves original ServerEntrySignaturePublicKey & unlocks UDP/QUIC/Inproxy!
+        // Strategy 2 (Native Direct Psiphon — Always-On Go UseFragmentor + QUIC-OSSH + INPROXY + DisableTimeouts on weak links)
         val nativeDirectSecondary = AutoModeStrategy(
             name = "Psiphon Native Direct (Go-Fragmentor + QUIC/Inproxy)",
             scoreMs = bestMs + 30L,
@@ -1068,13 +1073,13 @@ object AutoModeOptimizer {
                 dpiFragmentSize = primaryFrag,
                 dpiFragmentJitterMs = primaryJitter,
                 networkLatencyMultiplier = MAX_LATENCY_MULTIPLIER,
-                disableTimeouts = false,
+                disableTimeouts = isTrashNet,
             ),
         )
 
-        // Strategy 3 (Ultra-Strict Carrier DPI — Akamai Clean IPs + ANF Nested + FRONTED-MEEK + EMPTY SNI):
+        // Strategy 3 (Ultra-Strict Carrier DPI — ALL Clean IPs + ANF Nested + FRONTED-MEEK + EMPTY SNI + No-Timeout)
         val akamaiAnfFronted = AutoModeStrategy(
-            name = "Akamai ANF Nested + FRONTED-MEEK (${selectedIps.size} IPs)",
+            name = "Akamai ${selectedIps.size}-Cylinder ANF + FRONTED-MEEK (Weak-Net)",
             scoreMs = bestMs + 55L,
             discoveredCleanIps = selectedIps.size,
             settings = akamaiAntiDpiPrimary.settings.copy(
@@ -1084,11 +1089,29 @@ object AutoModeOptimizer {
                 dpiFragmentSize = 4,
                 dpiFragmentJitterMs = 3,
                 networkLatencyMultiplier = MAX_LATENCY_MULTIPLIER,
-                disableTimeouts = false,
+                disableTimeouts = true,
             ),
         )
 
-        return listOf(akamaiAntiDpiPrimary, nativeDirectSecondary, akamaiAnfFronted)
+        // Strategy 4 (Trash-Net Survival — ALL Clean IPs + ANF_TSFI Cover Traffic + DisableTimeouts=true + ALL TCP Protocols)
+        val trashNetSurvival = AutoModeStrategy(
+            name = "Trash-Net Survival (${selectedIps.size} IPs • ANF+TSFI • No-Timeout)",
+            scoreMs = bestMs + 80L,
+            discoveredCleanIps = selectedIps.size,
+            settings = akamaiAntiDpiPrimary.settings.copy(
+                frontingSniDomain = secondarySniHeader,
+                multiConnectionEnabled = useMultiCylinder,
+                multiConnectionCount = if (useMultiCylinder) selectedIps.size.coerceIn(2, 4) else 1,
+                tunnelProtocolPreset = TunnelProtocolPreset.AUTO,
+                dpiEvasionMode = DpiEvasionMode.ANF_TSFI,
+                dpiFragmentSize = 4,
+                dpiFragmentJitterMs = 3,
+                networkLatencyMultiplier = MAX_LATENCY_MULTIPLIER,
+                disableTimeouts = true,
+            ),
+        )
+
+        return listOf(akamaiAntiDpiPrimary, nativeDirectSecondary, akamaiAnfFronted, trashNetSurvival)
     }
 
     private fun buildAkamaiRescueStrategies(
@@ -1108,9 +1131,9 @@ object AutoModeOptimizer {
             .joinToString(",")
 
         return listOf(
-            // Rescue 1: Direct Psiphon servers with active paced Anti-DPI + RACE4x (breaks DPI on TLS-OSSH/OSSH/MEEK!)
+            // Rescue 1: Direct Psiphon servers with active paced Anti-DPI + RACE4x + DisableTimeouts (trash-net ready!)
             AutoModeStrategy(
-                name = "Direct Anti-DPI ${rescueDpi.name} ${dpiFrag}B/${dpiJitter}ms + RACE4x",
+                name = "Trash-Net Direct Anti-DPI ${rescueDpi.name} ${dpiFrag}B/${dpiJitter}ms + RACE4x",
                 scoreMs = if (directProbe.reachable) directProbe.latencyMs else 450L,
                 discoveredCleanIps = 0,
                 settings = baseSettings.copy(
@@ -1126,12 +1149,12 @@ object AutoModeOptimizer {
                     dpiFragmentSize = dpiFrag,
                     dpiFragmentJitterMs = dpiJitter,
                     networkLatencyMultiplier = MAX_LATENCY_MULTIPLIER,
-                    disableTimeouts = false,
+                    disableTimeouts = true,
                 ),
             ),
-            // Rescue 2: Pure Native Direct Psiphon (Go UseFragmentor + QUIC-OSSH + INPROXY)
+            // Rescue 2: Pure Native Direct Psiphon (Go UseFragmentor + QUIC-OSSH + INPROXY + No-Timeout)
             AutoModeStrategy(
-                name = "Psiphon Native Direct (Go-Fragmentor + QUIC/Inproxy)",
+                name = "Psiphon Native Direct (Go-Fragmentor + QUIC/Inproxy • No-Timeout)",
                 scoreMs = if (directProbe.reachable) directProbe.latencyMs + 30L else 600L,
                 discoveredCleanIps = 0,
                 settings = baseSettings.copy(
@@ -1147,12 +1170,12 @@ object AutoModeOptimizer {
                     dpiFragmentSize = dpiFrag,
                     dpiFragmentJitterMs = dpiJitter,
                     networkLatencyMultiplier = MAX_LATENCY_MULTIPLIER,
-                    disableTimeouts = false,
+                    disableTimeouts = true,
                 ),
             ),
-            // Rescue 3: Akamai Domain-Front + ANF Nested + EMPTY/Iran SNIs
+            // Rescue 3: Akamai Domain-Front + ANF Nested + EMPTY/Iran SNIs + No-Timeout
             AutoModeStrategy(
-                name = "Akamai Domain-Front ANF + RACE4x",
+                name = "Akamai Domain-Front ANF + RACE4x (Weak-Net)",
                 scoreMs = if (directProbe.reachable) directProbe.latencyMs + 60L else 750L,
                 discoveredCleanIps = 0,
                 settings = baseSettings.copy(

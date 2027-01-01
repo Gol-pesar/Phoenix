@@ -85,9 +85,7 @@ import com.example.model.FrontingCdnProvider
 import com.example.model.IpScanProgress
 import com.example.model.LanguagePreference
 import com.example.model.Nat64Preset
-import com.example.model.PhoenixColorPalette
 import com.example.model.PhoenixSettings
-import com.example.model.ThemeMode
 import com.example.model.TlsProfilePreset
 import com.example.model.TunnelProtocolPreset
 import com.example.model.UpstreamProxyProtocol
@@ -196,8 +194,6 @@ fun ProxySettingsScreen(
     onResetPsiphonCache: () -> Unit,
     onResetAllSettings: () -> Unit,
     onSelectLanguagePreference: (LanguagePreference) -> Unit,
-    onSelectThemeMode: (ThemeMode) -> Unit,
-    onSelectColorPalette: (PhoenixColorPalette) -> Unit,
     onCopyText: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -1410,7 +1406,7 @@ fun ProxySettingsScreen(
                     }
 
                     SettingsCategory.APPEARANCE -> {
-                        // Theme Mode & 6 Curated Color Palettes Card
+                        // Display & Flag Options Card (Theme Mode & Color Palette moved to Top Header)
                         Surface(
                             modifier = Modifier.fillMaxWidth(),
                             shape = MaterialTheme.shapes.large,
@@ -1421,154 +1417,7 @@ fun ProxySettingsScreen(
                                 modifier = Modifier.padding(16.dp),
                                 verticalArrangement = Arrangement.spacedBy(14.dp),
                             ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(40.dp)
-                                            .clip(RoundedCornerShape(12.dp))
-                                            .background(cs.primary.copy(alpha = 0.16f)),
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        Icon(
-                                            imageVector = PhoenixIcons.Palette,
-                                            contentDescription = strings.appearanceSectionTitle,
-                                            tint = cs.primary,
-                                            modifier = Modifier.size(22.dp),
-                                        )
-                                    }
-                                    Column {
-                                        Text(
-                                            text = strings.appearanceSectionTitle,
-                                            style = MaterialTheme.typography.titleMedium,
-                                            color = cs.onSurface,
-                                        )
-                                        Text(
-                                            text = strings.appearanceSectionSubtitle,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = cs.onSurfaceVariant,
-                                        )
-                                    }
-                                }
-
-                                // Theme Mode (Auto System / Dark / Light)
-                                Text(
-                                    text = strings.themeModeLabel,
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = cs.onSurfaceVariant,
-                                )
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    val modes = listOf(
-                                        Triple(ThemeMode.SYSTEM, strings.themeModeAuto, PhoenixIcons.BrightnessAuto),
-                                        Triple(ThemeMode.DARK, strings.themeModeDark, PhoenixIcons.DarkMode),
-                                        Triple(ThemeMode.LIGHT, strings.themeModeLight, PhoenixIcons.LightMode),
-                                    )
-                                    modes.forEach { (mode, label, icon) ->
-                                        val active = settings.themeMode == mode
-                                        Surface(
-                                            onClick = { onSelectThemeMode(mode) },
-                                            shape = RoundedCornerShape(14.dp),
-                                            color = if (active) cs.primaryContainer else cs.surfaceContainerHigh,
-                                            border = BorderStroke(
-                                                1.dp,
-                                                if (active) cs.primary else cs.outline.copy(alpha = 0.3f),
-                                            ),
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .testTag("theme_mode_${mode.key}"),
-                                        ) {
-                                            Column(
-                                                modifier = Modifier.padding(vertical = 12.dp, horizontal = 6.dp),
-                                                horizontalAlignment = Alignment.CenterHorizontally,
-                                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                                            ) {
-                                                Icon(
-                                                    imageVector = icon,
-                                                    contentDescription = label,
-                                                    tint = if (active) cs.primary else cs.onSurfaceVariant,
-                                                    modifier = Modifier.size(20.dp),
-                                                )
-                                                Text(
-                                                    text = label,
-                                                    style = MaterialTheme.typography.labelMedium,
-                                                    color = if (active) cs.onPrimaryContainer else cs.onSurface,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-
-                                HorizontalDivider(color = cs.outline.copy(alpha = 0.28f))
-
-                                // Color Palette Swatches Grid (2 columns x 3 rows)
-                                Text(
-                                    text = strings.colorPaletteLabel,
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = cs.onSurfaceVariant,
-                                )
-                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                    PhoenixColorPalette.entries.chunked(2).forEach { rowPalettes ->
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                        ) {
-                                            rowPalettes.forEach { palette ->
-                                                val selected = settings.colorPalette == palette
-                                                val pColor = Color(palette.swatchPrimaryHex)
-                                                val sColor = Color(palette.swatchSecondaryHex)
-                                                Surface(
-                                                    onClick = { onSelectColorPalette(palette) },
-                                                    shape = RoundedCornerShape(16.dp),
-                                                    color = if (selected) cs.primaryContainer.copy(alpha = 0.45f) else cs.surfaceContainerHigh,
-                                                    border = BorderStroke(
-                                                        width = if (selected) 1.5.dp else 1.dp,
-                                                        color = if (selected) pColor else cs.outline.copy(alpha = 0.35f),
-                                                    ),
-                                                    modifier = Modifier
-                                                        .weight(1f)
-                                                        .testTag("palette_${palette.key}"),
-                                                ) {
-                                                    Row(
-                                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
-                                                        verticalAlignment = Alignment.CenterVertically,
-                                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                                    ) {
-                                                        Box(
-                                                            modifier = Modifier
-                                                                .size(30.dp)
-                                                                .clip(CircleShape)
-                                                                .background(Brush.linearGradient(listOf(pColor, sColor)))
-                                                                .border(
-                                                                    width = if (selected) 2.dp else 0.dp,
-                                                                    color = if (selected) cs.onSurface else Color.Transparent,
-                                                                    shape = CircleShape,
-                                                                ),
-                                                        )
-                                                        Text(
-                                                            text = strings.paletteName(palette),
-                                                            style = MaterialTheme.typography.labelLarge,
-                                                            color = cs.onSurface,
-                                                            maxLines = 1,
-                                                            overflow = TextOverflow.Ellipsis,
-                                                            modifier = Modifier.weight(1f),
-                                                        )
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-
-                                HorizontalDivider(color = cs.outline.copy(alpha = 0.28f))
-
-                                // Waving Country Flag Background Switch inside Theme Settings
+                                // Waving Country Flag Background Switch
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()

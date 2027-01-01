@@ -1,5 +1,5 @@
 <resources>
-    <string name="app_name">PHOENIX</string>
+    <string name="app_name">Phoenix</string>
     <string name="vpn_notification_channel_name">Phoenix Tunnel Status</string>
     <string name="vpn_notification_channel_desc">Shows active Psiphon tunnel connection status and proxy endpoints</string>
     <string name="vpn_notification_connected">Phoenix Connected</string>

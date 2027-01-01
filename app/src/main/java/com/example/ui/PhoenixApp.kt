@@ -13,10 +13,12 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -26,6 +28,7 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -57,6 +60,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -77,6 +82,7 @@ import com.example.i18n.AppStringsProvider
 import com.example.i18n.LocalAppStrings
 import com.example.model.AppLanguage
 import com.example.model.LanguagePreference
+import com.example.model.PhoenixColorPalette
 import com.example.model.ThemeMode
 import com.example.model.TunnelStatus
 import com.example.ui.components.WavingFlagBackground
@@ -247,6 +253,8 @@ fun PhoenixApp(
             }
 
             var showLangMenu by remember { mutableStateOf(false) }
+            var showThemeModeMenu by remember { mutableStateOf(false) }
+            var showPaletteMenu by remember { mutableStateOf(false) }
             val isCoreAlive = telemetry.status == TunnelStatus.CONNECTED || telemetry.status == TunnelStatus.GHOST_STANDBY
             val showRootFlag = pagerState.currentPage == PAGE_TUNNEL &&
                 settings.wavingFlagBackgroundEnabled &&
@@ -279,39 +287,177 @@ fun PhoenixApp(
                                 titleContentColor = cs.onBackground,
                             ),
                             title = {
-                                Text(
-                                    text = "PHOENIX",
-                                    style = TextStyle(
-                                        fontFamily = BrandFontFamily,
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 21.sp,
-                                        letterSpacing = 2.8.sp,
-                                        color = cs.onBackground,
-                                    ),
-                                    modifier = Modifier.testTag("brand_wordmark"),
-                                )
+                                Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                                    Text(
+                                        text = "PHOENIX",
+                                        style = TextStyle(
+                                            fontFamily = BrandFontFamily,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 20.sp,
+                                            letterSpacing = 2.8.sp,
+                                            color = cs.onBackground,
+                                        ),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.testTag("brand_wordmark"),
+                                    )
+                                    Text(
+                                        text = "Silver Memories Edition",
+                                        style = TextStyle(
+                                            fontFamily = BrandFontFamily,
+                                            fontWeight = FontWeight.Medium,
+                                            fontSize = 9.5.sp,
+                                            letterSpacing = 1.0.sp,
+                                            color = cs.onSurfaceVariant,
+                                        ),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.testTag("brand_edition_subtitle"),
+                                    )
+                                }
                             },
                             actions = {
-                                // Instant Dark / Light Theme Toggle right in the transparent Top Header
-                                IconButton(
-                                    onClick = { viewModel.toggleDarkLightFromHeader(isDarkTheme) },
-                                    modifier = Modifier.testTag("top_theme_toggle_button"),
-                                ) {
-                                    Surface(
-                                        shape = RoundedCornerShape(12.dp),
-                                        color = cs.surfaceContainer.copy(alpha = 0.82f),
-                                        border = BorderStroke(1.dp, cs.outline.copy(alpha = 0.40f)),
+                                // Color Theme Palette Selector right next to Dark/Light mode
+                                Box {
+                                    IconButton(
+                                        onClick = { showPaletteMenu = true },
+                                        modifier = Modifier.testTag("top_palette_button"),
                                     ) {
-                                        Box(
-                                            modifier = Modifier.size(36.dp),
-                                            contentAlignment = Alignment.Center,
+                                        Surface(
+                                            shape = RoundedCornerShape(12.dp),
+                                            color = cs.surfaceContainer.copy(alpha = 0.82f),
+                                            border = BorderStroke(1.dp, cs.outline.copy(alpha = 0.40f)),
                                         ) {
-                                            Icon(
-                                                imageVector = if (isDarkTheme) PhoenixIcons.LightMode else PhoenixIcons.DarkMode,
-                                                contentDescription = if (isDarkTheme) strings.themeModeLight else strings.themeModeDark,
-                                                tint = cs.onSurface,
-                                                modifier = Modifier.size(18.dp),
+                                            Box(
+                                                modifier = Modifier.size(36.dp),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                Icon(
+                                                    imageVector = PhoenixIcons.Palette,
+                                                    contentDescription = strings.colorPaletteLabel,
+                                                    tint = cs.primary,
+                                                    modifier = Modifier.size(18.dp),
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    DropdownMenu(
+                                        expanded = showPaletteMenu,
+                                        onDismissRequest = { showPaletteMenu = false },
+                                    ) {
+                                        PhoenixColorPalette.entries.forEach { palette ->
+                                            val selected = settings.colorPalette == palette
+                                            val pColor = Color(palette.swatchPrimaryHex)
+                                            val sColor = Color(palette.swatchSecondaryHex)
+                                            DropdownMenuItem(
+                                                text = {
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                                    ) {
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .size(20.dp)
+                                                                .clip(CircleShape)
+                                                                .background(Brush.linearGradient(listOf(pColor, sColor)))
+                                                                .border(
+                                                                    width = if (selected) 2.dp else 0.5.dp,
+                                                                    color = if (selected) cs.onSurface else cs.outline.copy(alpha = 0.4f),
+                                                                    shape = CircleShape,
+                                                                ),
+                                                        )
+                                                        Text(
+                                                            text = strings.paletteName(palette),
+                                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                                            color = if (selected) cs.primary else cs.onSurface,
+                                                        )
+                                                    }
+                                                },
+                                                onClick = {
+                                                    viewModel.setColorPalette(palette)
+                                                    showPaletteMenu = false
+                                                },
+                                                modifier = Modifier.testTag("header_palette_${palette.key}"),
                                             )
+                                        }
+                                    }
+                                }
+
+                                // System / Dark / Light Theme Mode Selector (follows phone settings by default like Language)
+                                Box {
+                                    val themeModeIcon = when (settings.themeMode) {
+                                        ThemeMode.SYSTEM -> PhoenixIcons.BrightnessAuto
+                                        ThemeMode.DARK -> PhoenixIcons.DarkMode
+                                        ThemeMode.LIGHT -> PhoenixIcons.LightMode
+                                    }
+                                    val themeModeDesc = when (settings.themeMode) {
+                                        ThemeMode.SYSTEM -> strings.themeModeAuto
+                                        ThemeMode.DARK -> strings.themeModeDark
+                                        ThemeMode.LIGHT -> strings.themeModeLight
+                                    }
+                                    IconButton(
+                                        onClick = { showThemeModeMenu = true },
+                                        modifier = Modifier.testTag("top_theme_toggle_button"),
+                                    ) {
+                                        Surface(
+                                            shape = RoundedCornerShape(12.dp),
+                                            color = cs.surfaceContainer.copy(alpha = 0.82f),
+                                            border = BorderStroke(1.dp, cs.outline.copy(alpha = 0.40f)),
+                                        ) {
+                                            Box(
+                                                modifier = Modifier.size(36.dp),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                Icon(
+                                                    imageVector = themeModeIcon,
+                                                    contentDescription = themeModeDesc,
+                                                    tint = cs.onSurface,
+                                                    modifier = Modifier.size(18.dp),
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    DropdownMenu(
+                                        expanded = showThemeModeMenu,
+                                        onDismissRequest = { showThemeModeMenu = false },
+                                    ) {
+                                        val themeModes = listOf(
+                                            Triple(ThemeMode.SYSTEM, strings.themeModeAuto, PhoenixIcons.BrightnessAuto),
+                                            Triple(ThemeMode.DARK, strings.themeModeDark, PhoenixIcons.DarkMode),
+                                            Triple(ThemeMode.LIGHT, strings.themeModeLight, PhoenixIcons.LightMode),
+                                        )
+                                        themeModes.forEachIndexed { index, (mode, label, icon) ->
+                                            val selected = settings.themeMode == mode
+                                            DropdownMenuItem(
+                                                text = {
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = icon,
+                                                            contentDescription = label,
+                                                            tint = if (selected) cs.primary else cs.onSurfaceVariant,
+                                                            modifier = Modifier.size(18.dp),
+                                                        )
+                                                        Text(
+                                                            text = label,
+                                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                                            color = if (selected) cs.primary else cs.onSurface,
+                                                        )
+                                                    }
+                                                },
+                                                onClick = {
+                                                    viewModel.setThemeMode(mode)
+                                                    showThemeModeMenu = false
+                                                },
+                                                modifier = Modifier.testTag("header_theme_mode_${mode.key}"),
+                                            )
+                                            if (index == 0) {
+                                                HorizontalDivider(color = cs.outline.copy(alpha = 0.3f))
+                                            }
                                         }
                                     }
                                 }
@@ -663,8 +809,6 @@ fun PhoenixApp(
                                             }
                                         },
                                         onSelectLanguagePreference = { pref -> viewModel.setLanguagePreference(pref) },
-                                        onSelectThemeMode = { mode -> viewModel.setThemeMode(mode) },
-                                        onSelectColorPalette = { palette -> viewModel.setColorPalette(palette) },
                                         onCopyText = copyToClipboard,
                                     )
                                 }
