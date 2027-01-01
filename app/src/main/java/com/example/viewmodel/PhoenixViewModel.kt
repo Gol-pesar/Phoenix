@@ -155,13 +155,15 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
                 PhoenixVpnIpc.ACTION_TELEMETRY_UPDATE -> {
+                    val snap = PhoenixVpnIpc.readTelemetryExtras(intent)
                     val broadcastAttemptId = PhoenixVpnIpc.readAttemptId(intent)
                     val currentAttempt = activeAttemptId
-                    if (broadcastAttemptId > 0L && currentAttempt > 0L && broadcastAttemptId < currentAttempt) {
-                        // Ignore stale telemetry from superseded VPN strategy attempts
+                    val isLiveConnectWin = snap.status == TunnelStatus.CONNECTED && !userCancelledConnect
+                    if (!isLiveConnectWin && broadcastAttemptId > 0L && currentAttempt > 0L && broadcastAttemptId < currentAttempt) {
+                        // Ignore stale non-CONNECTED telemetry from superseded VPN strategy attempts
                         return
                     }
-                    TunnelStateHolder.applySnapshot(PhoenixVpnIpc.readTelemetryExtras(intent))
+                    TunnelStateHolder.applySnapshot(snap)
                 }
                 PhoenixVpnIpc.ACTION_LOG_APPEND -> {
                     val level = PhoenixVpnIpc.readLogLevel(intent)
@@ -205,11 +207,9 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
     private fun prewarmAutoModeEngine() {
         viewModelScope.launch(Dispatchers.IO) {
             val ctx = getApplication<Application>()
-            // Pre-warm thread pools & load bundled config/entries into RAM (ZERO unsolicited network
-            // scan traffic on app launch so mobile carriers NEVER throttle us before Connect is tapped!)
-            AutoModeOptimizer.prewarmPools(ctx, maxOf(settings.value.ipScanConcurrency, 128))
+            // Only load tiny (~2 KB) psiphon_config.json at startup; server entries stream from
+            // device storage on demand and scanner threads spawn lazily so RAM stays minimal!
             PsiphonConfigBuilder.loadBundledConfigJson(ctx)
-            PsiphonConfigBuilder.loadBundledServerEntries(ctx)
         }
     }
 
@@ -228,6 +228,8 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                         }
                     }
                     TunnelStatus.CONNECTED -> {
+                        // Release temporary scan/probe objects from RAM as soon as tunnel is live
+                        AutoModeOptimizer.trimScanMemory()
                         if (region.isNotBlank() && region != lastSavedRegion) {
                             lastSavedRegion = region
                             settingsRepository.saveLastConnectedRegion(region)
@@ -681,6 +683,10 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                 raceSessionId = raceSessionId,
             )
 
+            // Give Engine 1 (Direct Racer) a clean 400ms quiet head-start so its initial QUIC/OSSH/TLS
+            // handshake wave reaches the carrier without any competing scanner sockets!
+            delay(400L)
+
             // Helper: checks if Engine 1 (Non-Auto / Direct) ALREADY won while Auto Mode was scanning/preparing!
             fun finishIfDirectRacerWon(): Boolean {
                 if (telemetry.value.status == TunnelStatus.CONNECTED && !userCancelledConnect) {
@@ -734,9 +740,9 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                                 .orEmpty()
                         ).distinct()
 
-                    val initialScanThreads = profile.probeThreads.coerceIn(64, 128)
+                    val initialScanThreads = profile.probeThreads.coerceIn(16, 32)
                     val bgScoutScanned = AtomicInteger(0)
-                    val bgScoutTotal = AtomicInteger(profile.akamaiSampleCount.coerceIn(130, 180))
+                    val bgScoutTotal = AtomicInteger(profile.akamaiSampleCount.coerceIn(64, 96))
                     val bgScoutFound = AtomicInteger(0)
                     val bgScoutBestMs = java.util.concurrent.atomic.AtomicLong(0L)
                     val useCacheThisRound = round == 1 && !bypassAutoCache && cachedIps.isNotEmpty()
@@ -898,16 +904,21 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                     lastConnectedFromCache = false
                     showingFreshScan.set(true)
 
-                    // Assess network quality & run Pool B Akamai scan + real Psiphon cluster check + Anti-DPI benchmark
-                    _connectionStage.value = ConnectionStage.AssessingNetwork()
-                    netAssessDeferred = async(Dispatchers.IO) {
-                        AutoModeOptimizer.assessNetworkQuality(ctx, currentSettings)
+                    // Skip extra NetCheck probe burst on Round 1 so Engine 1 (Direct Racer) stays
+                    // uncontested on carrier CGNAT; only run NetCheck on Round 2+ if needed!
+                    val netReport = if (round >= 2) {
+                        _connectionStage.value = ConnectionStage.AssessingNetwork()
+                        netAssessDeferred = async(Dispatchers.IO) {
+                            AutoModeOptimizer.assessNetworkQuality(ctx, currentSettings)
+                        }
+                        runCatching { netAssessDeferred?.await() }.getOrNull()
+                    } else {
+                        null
                     }
-                    val netReport = runCatching { netAssessDeferred?.await() }.getOrNull()
                     if (finishIfDirectRacerWon()) return@launch
                     if (!isActive || userCancelledConnect) return@launch
 
-                    val effectiveScanThreads = (netReport?.recommendedScanThreads ?: profile.probeThreads).coerceIn(64, 128)
+                    val effectiveScanThreads = (netReport?.recommendedScanThreads ?: profile.probeThreads).coerceIn(16, 32)
                     if (netReport != null) {
                         TunnelStateHolder.appendLog(
                             LogLevel.INFO,
@@ -938,7 +949,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                     )
                     TunnelStateHolder.appendLog(
                         LogLevel.INFO,
-                        "Auto Mode [Pool B R$round]: scanning Akamai IPs, Psiphon cluster Host, BuiltWith Iran SNIs & Anti-DPI on ${effectiveScanThreads}T (Direct Racer live in parallel)…",
+                        "Auto Mode [Pool B R$round]: scanning Akamai edges, BuiltWith Iran SNIs & Anti-DPI on ${effectiveScanThreads}T (Direct Racer live in parallel)…",
                     )
 
                     freshScoutDeferred = async(Dispatchers.IO) {
@@ -1237,36 +1248,29 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
         raceSessionId: Long,
     ) {
         val (bootstrap, racerPaths, hop2IpcPaths) = kotlinx.coroutines.coroutineScope {
-            val bootstrapDef = async(Dispatchers.Default) {
+            val bootstrapDef = async(Dispatchers.IO) {
                 PsiphonConfigBuilder.analyzeBootstrapReadiness(ctx, directSettings)
             }
-            val configDef = async(Dispatchers.Default) {
-                PsiphonConfigBuilder.buildDirectRacerConfigJson(ctx, directSettings)
-            }
-            val entriesDef = async(Dispatchers.Default) {
-                PsiphonConfigBuilder.resolveEffectiveServerEntries(
+            val racerDef = async(Dispatchers.IO) {
+                val cfg = PsiphonConfigBuilder.buildDirectRacerConfigJson(ctx, directSettings)
+                PsiphonConfigBuilder.writeRacerIpcPayloadStreaming(
                     context = ctx,
+                    configJson = cfg,
                     settings = directSettings,
                 )
             }
             val hop2Def = if (directSettings.psiphonInPsiphonEnabled) {
-                async(Dispatchers.Default) {
+                async(Dispatchers.IO) {
                     val userSocks = directSettings.localSocksPort.takeIf { it in 1024..65535 } ?: 23080
                     val userHttp = directSettings.localHttpPort.takeIf { it in 1024..65535 && it != userSocks } ?: (userSocks + 1)
                     val (_, racerHttp) = PsiphonConfigBuilder.resolveRacerPorts(userSocks, userHttp)
                     val h2Config = PsiphonConfigBuilder.buildHop2ConfigJson(ctx, directSettings, racerHttp)
-                    val h2Entries = PsiphonConfigBuilder.resolveRawUnfrontedServerEntries(ctx, directSettings)
-                    PsiphonConfigBuilder.writeHop2IpcPayloadFiles(ctx, h2Config, h2Entries)
+                    PsiphonConfigBuilder.writeHop2IpcPayloadStreaming(ctx, h2Config, directSettings)
                 }
             } else {
                 null
             }
-            val rPaths = PsiphonConfigBuilder.writeRacerIpcPayloadFiles(
-                context = ctx,
-                configJson = configDef.await(),
-                serverEntries = entriesDef.await(),
-            )
-            Triple(bootstrapDef.await(), rPaths, hop2Def?.await())
+            Triple(bootstrapDef.await(), racerDef.await(), hop2Def?.await())
         }
         _bootstrapStatus.value = bootstrap
 
@@ -1327,40 +1331,38 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
         raceSessionId: Long = 0L,
         keepDirectRacerAlive: Boolean = false,
     ) {
-        // Build Hop 1 (and optional Hop 2 for Psiphon-in-Psiphon) config JSON & entries concurrently
+        // Stream Hop 1 (and optional Hop 2 for Psiphon-in-Psiphon) config JSON & entries via device storage
+        // instead of holding multi-MB server lists in JVM heap RAM!
         val (bootstrap, ipcPaths, hop2IpcPaths) = kotlinx.coroutines.coroutineScope {
-            val bootstrapDef = async(Dispatchers.Default) {
+            val bootstrapDef = async(Dispatchers.IO) {
                 PsiphonConfigBuilder.analyzeBootstrapReadiness(ctx, effectiveSettings)
             }
-            val configDef = async(Dispatchers.Default) {
-                PsiphonConfigBuilder.buildConfigJson(ctx, effectiveSettings)
-            }
-            val entriesDef = async(Dispatchers.Default) {
-                PsiphonConfigBuilder.resolveEffectiveServerEntries(
+            val primaryDef = async(Dispatchers.IO) {
+                val cfg = PsiphonConfigBuilder.buildConfigJson(
                     context = ctx,
+                    settings = effectiveSettings,
+                    isParallelRace = keepDirectRacerAlive,
+                )
+                PsiphonConfigBuilder.writeIpcPayloadStreaming(
+                    context = ctx,
+                    configJson = cfg,
                     settings = effectiveSettings,
                     prioritizedRegions = prioritizedRegions,
                     prioritizedServerIps = prioritizedServerIps,
                 )
             }
             val hop2Def = if (effectiveSettings.psiphonInPsiphonEnabled) {
-                async(Dispatchers.Default) {
+                async(Dispatchers.IO) {
                     val userSocks = effectiveSettings.localSocksPort.takeIf { it in 1024..65535 } ?: 23080
                     val userHttp = effectiveSettings.localHttpPort.takeIf { it in 1024..65535 && it != userSocks } ?: (userSocks + 1)
                     val (_, hop1Http) = PsiphonConfigBuilder.resolveHop1InternalPorts(userSocks, userHttp)
                     val h2Config = PsiphonConfigBuilder.buildHop2ConfigJson(ctx, effectiveSettings, hop1Http)
-                    val h2Entries = PsiphonConfigBuilder.resolveRawUnfrontedServerEntries(ctx, effectiveSettings)
-                    PsiphonConfigBuilder.writeHop2IpcPayloadFiles(ctx, h2Config, h2Entries)
+                    PsiphonConfigBuilder.writeHop2IpcPayloadStreaming(ctx, h2Config, effectiveSettings)
                 }
             } else {
                 null
             }
-            val paths = PsiphonConfigBuilder.writeIpcPayloadFiles(
-                context = ctx,
-                configJson = configDef.await(),
-                serverEntries = entriesDef.await(),
-            )
-            Triple(bootstrapDef.await(), paths, hop2Def?.await())
+            Triple(bootstrapDef.await(), primaryDef.await(), hop2Def?.await())
         }
         _bootstrapStatus.value = bootstrap
 
@@ -1496,6 +1498,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
         realDelayJob?.cancel()
         realDelayJob = null
         _realDelayState.value = RealDelayState.Idle
+        AutoModeOptimizer.trimScanMemory()
         if (wasAutoProbing && telemetry.value.status == TunnelStatus.CONNECTING) {
             TunnelStateHolder.updateStatus(TunnelStatus.DISCONNECTED)
             _connectionStage.value = ConnectionStage.Idle

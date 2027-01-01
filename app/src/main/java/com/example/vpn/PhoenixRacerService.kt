@@ -171,11 +171,10 @@ class PhoenixRacerService : Service(), PsiphonTunnel.HostService {
                     LogLevel.INFO,
                     "[Direct Racer] Starting Non-Auto Psiphon core in parallel (Anti-DPI=${dpiMode.name}, All Protocols)…",
                 )
-                val entries = readFileText(entriesPath)
                 val tunnel = PsiphonTunnel.newPsiphonTunnel(this@PhoenixRacerService)
                 tunnel.setVpnMode(false)
                 racerTunnel = tunnel
-                tunnel.startTunneling(entries)
+                tunnel.startTunneling(readFileText(entriesPath))
             } catch (e: Exception) {
                 val msg = e.message ?: e.javaClass.simpleName
                 sendRacerEvent(EVENT_ERROR) {
@@ -352,6 +351,10 @@ class PhoenixRacerService : Service(), PsiphonTunnel.HostService {
 
     override fun onConnected() {
         if (!running.get()) return
+        sendRacerLog(
+            LogLevel.TUNNEL,
+            "[Direct Racer] Connected (SOCKS :${socksPort.get()}, HTTP :${httpPort.get()})!",
+        )
         sendRacerEvent(EVENT_CONNECTED) {
             putExtra(PhoenixVpnIpc.EXTRA_ACTIVE_SOCKS_PORT, socksPort.get())
             putExtra(PhoenixVpnIpc.EXTRA_ACTIVE_HTTP_PORT, httpPort.get())

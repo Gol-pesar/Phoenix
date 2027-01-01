@@ -181,9 +181,9 @@ object AutoModeOptimizer {
             cacheVerifyDispatcherRef?.let { return it }
             val seq = AtomicInteger(0)
             val exec = ThreadPoolExecutor(
-                40,
-                56,
-                45L,
+                8,
+                12,
+                10L,
                 TimeUnit.SECONDS,
                 java.util.concurrent.LinkedBlockingQueue(),
             ) { runnable ->
@@ -201,7 +201,7 @@ object AutoModeOptimizer {
     }
 
     private fun getFreshScoutDispatcher(threads: Int): CoroutineDispatcher {
-        val targetSize = threads.coerceIn(64, 144)
+        val targetSize = threads.coerceIn(16, 36)
         val existing = freshScoutDispatcherRef
         if (existing != null && freshScoutThreadCount >= targetSize) return existing
         synchronized(poolLock) {
@@ -211,7 +211,7 @@ object AutoModeOptimizer {
             val exec = ThreadPoolExecutor(
                 targetSize,
                 targetSize,
-                60L,
+                10L,
                 TimeUnit.SECONDS,
                 java.util.concurrent.LinkedBlockingQueue(),
             ) { runnable ->
@@ -230,15 +230,11 @@ object AutoModeOptimizer {
     }
 
     /**
-     * Pre-warms high-concurrency scanner & Anti-DPI benchmark thread pools at app startup
-     * so tapping Connect launches Dual-Track discovery with 0 ms thread startup delay.
+     * Intentionally lazy: never pre-spawn idle thread pools at app launch so RAM stays minimal
+     * and the phone never lags.
      */
-    fun prewarmPools(context: Context, requestedThreads: Int = 128) {
-        val profile = detectDeviceProfile(context)
-        val effective = requestedThreads.coerceIn(64, 128).coerceAtMost(profile.probeThreads)
-        getCacheVerifyDispatcher()
-        getFreshScoutDispatcher(effective)
-        ParallelCountryTester.prewarmPool()
+    fun prewarmPools(context: Context, requestedThreads: Int = 24) {
+        // Lazy on-demand thread creation with 10s idle expiry
     }
 
     fun getFreshPrescanResult(maxAgeMs: Long = PRESCAN_FRESH_TTL_MS): AutoDiscoveryResult? {
@@ -250,6 +246,12 @@ object AutoModeOptimizer {
     fun clearPrescanCache() {
         lastPrescanResult = null
         lastPrescanTimestampMs = 0L
+    }
+
+    fun trimScanMemory() {
+        lastPrescanResult = null
+        lastPrescanTimestampMs = 0L
+        ParallelCountryTester.trimMemory()
     }
 
     /**
@@ -398,7 +400,7 @@ object AutoModeOptimizer {
         val isMetered = isMeteredRef.get()
 
         val grade = when {
-            !hasNet -> NetworkQualityGrade.OFFLINE
+            !hasNet && transportLabelRef.get() == "Offline" -> NetworkQualityGrade.OFFLINE
             avgRtt in 1L..160L && lossPct == 0 && jitter <= 60L -> NetworkQualityGrade.EXCELLENT
             avgRtt in 1L..340L && lossPct <= 35 -> NetworkQualityGrade.GOOD
             avgRtt in 1L..650L || (dnsMs in 1L..600L && lossPct <= 67) -> NetworkQualityGrade.MODERATE
@@ -406,12 +408,12 @@ object AutoModeOptimizer {
         }
 
         val recommendedScanThreads = when (grade) {
-            NetworkQualityGrade.EXCELLENT -> 128.coerceAtMost(profile.probeThreads)
-            NetworkQualityGrade.GOOD -> 112.coerceAtMost(profile.probeThreads)
-            NetworkQualityGrade.MODERATE -> 96.coerceAtMost(profile.probeThreads)
-            NetworkQualityGrade.POOR -> 80.coerceAtMost(profile.probeThreads)
-            NetworkQualityGrade.OFFLINE -> 64
-        }.coerceIn(64, 128)
+            NetworkQualityGrade.EXCELLENT -> 32.coerceAtMost(profile.probeThreads)
+            NetworkQualityGrade.GOOD -> 28.coerceAtMost(profile.probeThreads)
+            NetworkQualityGrade.MODERATE -> 24.coerceAtMost(profile.probeThreads)
+            NetworkQualityGrade.POOR -> 20.coerceAtMost(profile.probeThreads)
+            NetworkQualityGrade.OFFLINE -> 16
+        }.coerceIn(16, 32)
 
         // Low-footprint 1x tunnel by default in Auto Mode to prevent carrier SYN-flood throttling
         val recommendedTunnels = 1
@@ -484,41 +486,41 @@ object AutoModeOptimizer {
         }.getOrDefault(4_096L).coerceAtLeast(1_024L)
         val fdCeiling = detectSafeSocketConcurrencyCeiling()
 
-        // High-throughput Dual-Track worker pool (80-128 concurrent threads) so BOTH Track A
-        // (Anti-DPI -> IPs) and Track B (IPs -> Anti-DPI) race at full speed without thread reduction,
-        // while ALL 1..100+ discovered clean IPs are activated!
+        // Phone-smooth, carrier-safe worker pool (20–32 concurrent threads):
+        // Keeps mobile CGNAT completely free of SYN-flood packet drops AND prevents CPU/RAM hangs
+        // while Engine 1 (Direct Racer) & Engine 2 (Auto Mode) race simultaneously!
         return when {
             cpuCores >= 8 && totalRamMb >= 5_500L -> {
-                val threads = 128.coerceAtMost(fdCeiling)
+                val threads = 32.coerceAtMost(fdCeiling)
                 DeviceCapabilityProfile(
                     cpuCores = cpuCores,
                     totalRamMb = totalRamMb,
                     probeThreads = threads,
-                    akamaiSampleCount = 180,
+                    akamaiSampleCount = 96,
                     maxParallelTunnels = 2,
-                    maxCleanIpsInPool = 200,
+                    maxCleanIpsInPool = 120,
                 )
             }
             cpuCores >= 6 || totalRamMb >= 3_500L -> {
-                val threads = 112.coerceAtMost(fdCeiling)
+                val threads = 24.coerceAtMost(fdCeiling)
                 DeviceCapabilityProfile(
                     cpuCores = cpuCores,
                     totalRamMb = totalRamMb,
                     probeThreads = threads,
-                    akamaiSampleCount = 160,
+                    akamaiSampleCount = 80,
                     maxParallelTunnels = 2,
-                    maxCleanIpsInPool = 200,
+                    maxCleanIpsInPool = 120,
                 )
             }
             else -> {
-                val threads = 80.coerceAtMost(fdCeiling)
+                val threads = 20.coerceAtMost(fdCeiling)
                 DeviceCapabilityProfile(
                     cpuCores = cpuCores,
                     totalRamMb = totalRamMb,
                     probeThreads = threads,
-                    akamaiSampleCount = 130,
+                    akamaiSampleCount = 64,
                     maxParallelTunnels = 1,
-                    maxCleanIpsInPool = 200,
+                    maxCleanIpsInPool = 100,
                 )
             }
         }
@@ -638,9 +640,9 @@ object AutoModeOptimizer {
         onScanProgress: ((scanned: Int, total: Int, cleanFound: Int, threads: Int, bestLatencyMs: Long, liveHits: List<ScannedIpResult>) -> Unit)? = null,
     ): AutoDiscoveryResult {
         val profile = detectDeviceProfile(context)
-        val totalThreads = profile.probeThreads.coerceIn(80, 128)
-        val perTrackThreads = (totalThreads / 2).coerceIn(40, 64)
-        val totalSamples = profile.akamaiSampleCount.coerceIn(130, 180)
+        val totalThreads = profile.probeThreads.coerceIn(16, 32)
+        val perTrackThreads = (totalThreads / 2).coerceIn(8, 16)
+        val totalSamples = profile.akamaiSampleCount.coerceIn(64, 96)
         val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
         val directNetwork = NetworkUtils.findDirectPhysicalNetwork(context)
         val probeDispatcher = getFreshScoutDispatcher(totalThreads)
@@ -986,8 +988,8 @@ object AutoModeOptimizer {
         onScanProgress: ((scanned: Int, total: Int, cleanFound: Int, threads: Int, bestLatencyMs: Long, liveHits: List<ScannedIpResult>) -> Unit)? = null,
     ): AutoDiscoveryResult {
         val profile = detectDeviceProfile(context)
-        val effectiveThreads = (networkReport?.recommendedScanThreads ?: profile.probeThreads).coerceIn(64, 128)
-        val targetSampleCount = profile.akamaiSampleCount.coerceIn(130, 180)
+        val effectiveThreads = (networkReport?.recommendedScanThreads ?: profile.probeThreads).coerceIn(16, 32)
+        val targetSampleCount = profile.akamaiSampleCount.coerceIn(64, 96)
         val effectiveProbeTimeoutMs = (networkReport?.recommendedProbeTimeoutMs ?: PROBE_TIMEOUT_MS).coerceIn(1_000, 2_200)
         val effectiveSweepBudgetMs = (effectiveProbeTimeoutMs.toLong() + 900L).coerceAtLeast(AKAMAI_SWEEP_BUDGET_MS)
         val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
@@ -1027,7 +1029,9 @@ object AutoModeOptimizer {
             }
         }
 
-        val psiphonClusterHost = com.example.vpn.PsiphonConfigBuilder.extractPrimaryAkamaiMeekHost(context)
+        // CRITICAL FIX: Probe fast Akamai edge host (www.adobe.com / sniHost) directly at the edge
+        // (~90-150ms) instead of forcing Akamai edges to open a backend Meek origin request to
+        // *.psiphon3.com (which expects POST + X-Session-Id and times out on HEAD /!).
         val baseAkamaiConfig = FrontingScanConfig(
             provider = FrontingCdnProvider.AKAMAI,
             cidrs = akamaiCidrsToScan,
@@ -1038,7 +1042,6 @@ object AutoModeOptimizer {
             timeoutMs = effectiveProbeTimeoutMs,
             concurrency = effectiveThreads,
             directNetwork = directNetwork,
-            preferredClusterHost = psiphonClusterHost,
         )
         val emptySniAkamaiConfig = baseAkamaiConfig.copy(sniDomain = "", emptySni = true)
 

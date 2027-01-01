@@ -872,12 +872,11 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
                     activeDpiProxyPort = 0
                 }
 
-                val serverEntries = readFileText(params.serverEntriesFilePath)
                 val tunnel = PsiphonTunnel.newPsiphonTunnel(this@PhoenixVpnService)
                 tunnel.setVpnMode(true)
                 psiphonTunnel = tunnel
 
-                tunnel.startTunneling(serverEntries)
+                tunnel.startTunneling(readFileText(params.serverEntriesFilePath))
             } catch (e: Exception) {
                 val msg = e.message ?: e.javaClass.simpleName
                 emitLog(LogLevel.ERROR, "Failed to start Psiphon tunnel: $msg")

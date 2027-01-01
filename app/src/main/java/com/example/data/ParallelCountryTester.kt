@@ -55,11 +55,11 @@ object ParallelCountryTester {
     private val EXCLUDED_REGIONS = setOf("IL", "IR")
     private val poolLock = Any()
 
-    const val LIVE_CONNECT_SAFE_THREADS = 24
-    const val MANUAL_SWEEP_SAFE_THREADS = 48
+    const val LIVE_CONNECT_SAFE_THREADS = 16
+    const val MANUAL_SWEEP_SAFE_THREADS = 32
 
     @Volatile
-    private var cachedRawKey: String? = null
+    private var cachedFingerprint: String? = null
 
     @Volatile
     private var cachedByRegion: Map<String, List<ServerCandidate>> = emptyMap()
@@ -116,7 +116,7 @@ object ParallelCountryTester {
             val exec = ThreadPoolExecutor(
                 ceiling,
                 ceiling,
-                45L,
+                10L,
                 TimeUnit.SECONDS,
                 LinkedBlockingQueue(),
             ) { runnable ->
@@ -133,30 +133,34 @@ object ParallelCountryTester {
     }
 
     fun prewarmPool() {
-        runCatching { getSharedServerExecutor() }
+        // Intentionally lazy so idle background threads are NEVER pinned in RAM at startup.
+    }
+
+    fun trimMemory() {
+        cachedFingerprint = null
+        cachedByRegion = emptyMap()
     }
 
     /**
-     * Parses & caches ALL Psiphon server entries grouped by 2-letter ISO region code.
+     * Streams & parses Psiphon server entries directly from storage line-by-line (ZERO multi-MB
+     * raw string retained in RAM), grouping compact [ServerCandidate] metadata by 2-letter ISO region.
      */
     private fun loadCandidatesByRegion(
         context: Context,
         settings: PhoenixSettings,
     ): Map<String, List<ServerCandidate>> {
-        val raw = PsiphonConfigBuilder.resolveRawUnfrontedServerEntries(context, settings).trim()
-        if (raw.isBlank()) return emptyMap()
-        if (cachedRawKey == raw && cachedByRegion.isNotEmpty()) {
+        val userPart = settings.embeddedServerEntries.trim()
+        val fp = "${userPart.length}:${userPart.hashCode()}"
+        if (cachedFingerprint == fp && cachedByRegion.isNotEmpty()) {
             return cachedByRegion
         }
         val grouped = LinkedHashMap<String, MutableList<ServerCandidate>>()
-        for (line in raw.lines()) {
-            val clean = line.trim()
-            if (clean.isEmpty()) continue
-            val json = decodeJson(clean) ?: continue
+        PsiphonConfigBuilder.forEachRawServerEntryLine(context, settings) { clean ->
+            val json = decodeJson(clean) ?: return@forEachRawServerEntryLine
             val region = json.optString("region").trim().uppercase(Locale.US)
-            if (region.length != 2 || region in EXCLUDED_REGIONS) continue
+            if (region.length != 2 || region in EXCLUDED_REGIONS) return@forEachRawServerEntryLine
             val ip = json.optString("ipAddress").trim()
-            if (ip.isBlank()) continue
+            if (ip.isBlank()) return@forEachRawServerEntryLine
 
             val caps = json.optJSONArray("capabilities")
             val isFrontedCapable = json.has("meekFrontingDomain") ||
@@ -205,7 +209,7 @@ object ParallelCountryTester {
                 ),
             )
         }
-        cachedRawKey = raw
+        cachedFingerprint = fp
         cachedByRegion = grouped
         return grouped
     }
