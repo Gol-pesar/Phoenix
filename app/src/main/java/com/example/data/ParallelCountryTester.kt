@@ -1,28 +1,22 @@
 package com.example.data
 
 import android.content.Context
-import android.net.Network
 import android.os.SystemClock
 import com.example.model.CountryProbeResult
 import com.example.model.CountryRaceState
 import com.example.model.PhoenixSettings
 import com.example.model.ServerProbeResult
 import com.example.vpn.PsiphonConfigBuilder
-import com.example.vpn.RestrictedProviderRegistry
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
-import java.io.File
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.Locale
+import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.ConcurrentLinkedQueue
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.LinkedBlockingQueue
-import java.util.concurrent.ThreadPoolExecutor
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.SNIHostName
@@ -40,127 +34,53 @@ data class CountryRaceSummary(
 )
 
 /**
- * Carrier-safe, zero-leak parallel per-country & per-server reachability engine.
+ * Parallel per-country AND per-server reachability tester.
  *
- * - Strictly respects mobile CGNAT SYN-rate limits: uses micro-paced fixed worker loops
- *   (24 concurrent sockets during live Connect, up to 48 during manual Region Sheet tests)
- *   so probing NEVER triggers carrier rate-limiting or packet drops before Psiphon dials.
- * - Automatically skips dynamically detected carrier-restricted `providerID`s (learned from
- *   Psiphon's `SkipServerEntry` diagnostics) so probes only rank servers Psiphon will accept.
- * - Guarantees ZERO leaked sockets after early-exit by checking `stopFlag` both before and
- *   after socket creation/registration and force-closing every active socket immediately.
+ * - Single country mode (`testAllServersOfCountryInParallel`): launches parallel threads across ALL
+ *   servers of that country simultaneously (e.g. all 17 servers of FR, all 37 of GB, all 40 of DE,
+ *   all 76 of US) and ranks every reachable server by lowest latency.
+ * - All countries mode (`testAllCountriesInParallel`): launches ONE dedicated coordinator thread per
+ *   available country simultaneously AND tests ALL servers of every country in parallel on a bounded
+ *   high-throughput worker pool so neither single countries nor individual servers wait sequentially.
  */
 object ParallelCountryTester {
 
     private val EXCLUDED_REGIONS = setOf("IL", "IR")
-    private val poolLock = Any()
-
-    const val LIVE_CONNECT_SAFE_THREADS = 16
-    const val MANUAL_SWEEP_SAFE_THREADS = 32
-
-    @Volatile
-    private var cachedFingerprint: String? = null
-
-    @Volatile
-    private var cachedByRegion: Map<String, List<ServerCandidate>> = emptyMap()
-
-    @Volatile
-    private var sharedServerExecutor: ThreadPoolExecutor? = null
-
-    @Volatile
-    private var cachedSafeThreadCeiling: Int = 0
 
     private data class ServerCandidate(
         val regionCode: String,
         val ipAddress: String,
         val ports: List<Pair<Int, String>>,
         val isAkamaiFronted: Boolean,
-        val providerId: String,
-        val frontingProviderId: String,
-    ) {
-        fun isRestrictedBy(restrictedIds: Set<String>): Boolean {
-            if (restrictedIds.isEmpty()) return false
-            return (providerId.isNotEmpty() && providerId in restrictedIds) ||
-                (frontingProviderId.isNotEmpty() && frontingProviderId in restrictedIds)
-        }
-    }
+    )
+
+    @Volatile
+    private var cachedRawKey: String? = null
+
+    @Volatile
+    private var cachedByRegion: Map<String, List<ServerCandidate>> = emptyMap()
 
     /**
-     * Returns the carrier-safe concurrency ceiling (32–48 threads) that keeps mobile CGNAT
-     * completely healthy without triggering SYN-flood packet drops or FD pressure.
-     */
-    fun detectSafeServerThreadCeiling(): Int {
-        val existing = cachedSafeThreadCeiling
-        if (existing > 0) return existing
-        val softLimit = runCatching {
-            File("/proc/self/limits").useLines { lines ->
-                lines.firstOrNull { it.startsWith("Max open files") }
-                    ?.removePrefix("Max open files")
-                    ?.trim()
-                    ?.split(Regex("\\s+"))
-                    ?.firstOrNull()
-                    ?.toIntOrNull()
-            }
-        }.getOrNull() ?: 4_096
-        val safe = if (softLimit >= 1_024) MANUAL_SWEEP_SAFE_THREADS else 32
-        cachedSafeThreadCeiling = safe
-        return safe
-    }
-
-    private fun getSharedServerExecutor(): ThreadPoolExecutor {
-        sharedServerExecutor?.let { if (!it.isShutdown) return it }
-        synchronized(poolLock) {
-            sharedServerExecutor?.let { if (!it.isShutdown) return it }
-            val ceiling = detectSafeServerThreadCeiling()
-            val seq = AtomicInteger(0)
-            val exec = ThreadPoolExecutor(
-                ceiling,
-                ceiling,
-                10L,
-                TimeUnit.SECONDS,
-                LinkedBlockingQueue(),
-            ) { runnable ->
-                Thread(runnable, "phoenix-srv-race-${seq.incrementAndGet()}").apply {
-                    isDaemon = true
-                    priority = Thread.NORM_PRIORITY
-                }
-            }.apply {
-                allowCoreThreadTimeOut(true)
-            }
-            sharedServerExecutor = exec
-            return exec
-        }
-    }
-
-    fun prewarmPool() {
-        // Intentionally lazy so idle background threads are NEVER pinned in RAM at startup.
-    }
-
-    fun trimMemory() {
-        cachedFingerprint = null
-        cachedByRegion = emptyMap()
-    }
-
-    /**
-     * Streams & parses Psiphon server entries directly from storage line-by-line (ZERO multi-MB
-     * raw string retained in RAM), grouping compact [ServerCandidate] metadata by 2-letter ISO region.
+     * Parses & caches ALL Psiphon server entries grouped by 2-letter ISO region code.
      */
     private fun loadCandidatesByRegion(
         context: Context,
         settings: PhoenixSettings,
     ): Map<String, List<ServerCandidate>> {
-        val userPart = settings.embeddedServerEntries.trim()
-        val fp = "${userPart.length}:${userPart.hashCode()}"
-        if (cachedFingerprint == fp && cachedByRegion.isNotEmpty()) {
+        val raw = PsiphonConfigBuilder.resolveRawUnfrontedServerEntries(context, settings).trim()
+        if (raw.isBlank()) return emptyMap()
+        if (cachedRawKey == raw && cachedByRegion.isNotEmpty()) {
             return cachedByRegion
         }
         val grouped = LinkedHashMap<String, MutableList<ServerCandidate>>()
-        PsiphonConfigBuilder.forEachRawServerEntryLine(context, settings) { clean ->
-            val json = decodeJson(clean) ?: return@forEachRawServerEntryLine
+        for (line in raw.lines()) {
+            val clean = line.trim()
+            if (clean.isEmpty()) continue
+            val json = decodeJson(clean) ?: continue
             val region = json.optString("region").trim().uppercase(Locale.US)
-            if (region.length != 2 || region in EXCLUDED_REGIONS) return@forEachRawServerEntryLine
+            if (region.length != 2 || region in EXCLUDED_REGIONS) continue
             val ip = json.optString("ipAddress").trim()
-            if (ip.isBlank()) return@forEachRawServerEntryLine
+            if (ip.isBlank()) continue
 
             val caps = json.optJSONArray("capabilities")
             val isFrontedCapable = json.has("meekFrontingDomain") ||
@@ -174,9 +94,6 @@ object ParallelCountryTester {
                 domLower.contains("cloudfront") || domLower.contains("fastly")
             val isAkamaiFronted = isFrontedCapable && !isOtherCdn &&
                 (domLower.contains("akamai") || hostLower.endsWith(".psiphon3.com") || domLower.isEmpty())
-
-            val providerId = json.optString("providerID").trim().uppercase(Locale.US)
-            val frontingProviderId = json.optString("frontingProviderID").trim().uppercase(Locale.US)
 
             val ports = ArrayList<Pair<Int, String>>(4)
             val meekPort = json.optInt("meekServerPort", 0)
@@ -204,49 +121,30 @@ object ParallelCountryTester {
                     ipAddress = ip,
                     ports = ports,
                     isAkamaiFronted = isAkamaiFronted,
-                    providerId = providerId,
-                    frontingProviderId = frontingProviderId,
                 ),
             )
         }
-        cachedFingerprint = fp
+        cachedRawKey = raw
         cachedByRegion = grouped
         return grouped
     }
 
     /**
-     * Tests servers of a SINGLE country in parallel using carrier-safe micro-paced workers.
-     *
-     * Set [fastEarlyExitHits] > 0 & [maxWallTimeMs] > 0 during live VPN connect for sub-second,
-     * zero-disruption server ranking.
+     * Tests ALL servers of a SINGLE country simultaneously in parallel (1 worker thread per server,
+     * capped safely at 48 concurrent threads), returning every reachable server ranked fastest-first.
      */
     suspend fun testAllServersOfCountryInParallel(
         context: Context,
         settings: PhoenixSettings,
         regionCode: String,
-        connectTimeoutMs: Int = 800,
-        fastEarlyExitHits: Int = 0,
-        maxWallTimeMs: Long = 0L,
-        maxConcurrency: Int = if (fastEarlyExitHits > 0) LIVE_CONNECT_SAFE_THREADS else MANUAL_SWEEP_SAFE_THREADS,
+        connectTimeoutMs: Int = 1_150,
         existingResults: Map<String, CountryProbeResult> = emptyMap(),
         onProgress: (CountryRaceState) -> Unit = {},
     ): CountryRaceSummary = withContext(Dispatchers.IO) {
         val startedAt = SystemClock.elapsedRealtime()
         val cleanRegion = regionCode.trim().uppercase(Locale.US)
         val byRegion = loadCandidatesByRegion(context, settings)
-        val rawCandidates = byRegion[cleanRegion].orEmpty()
-        val restrictedIds = RestrictedProviderRegistry.getRestrictedIds(context)
-
-        // Prioritize unrestricted servers first; during fast live-connect skip known restricted
-        // provider IDs so every probe socket targets a server Psiphon will actually dial!
-        val unrestricted = rawCandidates.filterNot { it.isRestrictedBy(restrictedIds) }
-        val candidates = if (fastEarlyExitHits > 0 && unrestricted.isNotEmpty()) {
-            unrestricted
-        } else if (unrestricted.size < rawCandidates.size) {
-            unrestricted + rawCandidates.filter { it.isRestrictedBy(restrictedIds) }
-        } else {
-            rawCandidates
-        }
+        val candidates = byRegion[cleanRegion].orEmpty()
         val totalServers = candidates.size
 
         if (cleanRegion.length != 2 || cleanRegion in EXCLUDED_REGIONS || totalServers == 0) {
@@ -266,7 +164,7 @@ object ParallelCountryTester {
                     targetRegionCode = cleanRegion,
                     completedCount = 1,
                     totalCount = 1,
-                    reachableCount = 0,
+                    reachableCount = if (emptyResult.reachable) 1 else 0,
                     testedServersCount = 0,
                     totalServersCount = 0,
                     reachableServersCount = 0,
@@ -284,17 +182,10 @@ object ParallelCountryTester {
             )
         }
 
-        val directNetwork = NetworkUtils.findDirectPhysicalNetwork(context)
         val testedCounter = AtomicInteger(0)
         val reachableCounter = AtomicInteger(0)
-        val nextIndex = AtomicInteger(0)
         val fastestServerRef = AtomicReference<ServerProbeResult?>(null)
-        val collectedResults = ConcurrentLinkedQueue<ServerProbeResult>()
-        val activeSockets = ConcurrentHashMap.newKeySet<Socket>()
-        val stopFlag = AtomicBoolean(false)
         val mergedInitial = LinkedHashMap(existingResults)
-        val maxPorts = if (fastEarlyExitHits > 0) 1 else 2
-
         onProgress(
             CountryRaceState(
                 isTesting = true,
@@ -311,127 +202,70 @@ object ParallelCountryTester {
 
         val hasAkamaiFronted = candidates.any { it.isAkamaiFronted }
         val (frontingEdgeLatencyMs, cleanFrontingIp) = if (hasAkamaiFronted) {
-            probeAkamaiEdgeIfConfigured(
-                settings = settings,
-                connectTimeoutMs = connectTimeoutMs.coerceAtMost(700),
-                directNetwork = directNetwork,
-                activeSockets = activeSockets,
-                stopFlag = stopFlag,
-            )
+            probeAkamaiEdgeIfConfigured(settings, connectTimeoutMs)
         } else {
             null to ""
         }
 
-        val executor = getSharedServerExecutor()
-        val workerCount = maxConcurrency
-            .coerceIn(8, detectSafeServerThreadCeiling())
-            .coerceAtMost(totalServers)
-        val workersDoneLatch = CountDownLatch(workerCount)
-        val futures = ArrayList<java.util.concurrent.Future<*>>(workerCount)
+        val threadIdx = AtomicInteger(0)
+        val poolSize = totalServers.coerceIn(1, 48)
+        val executor = Executors.newFixedThreadPool(poolSize) { runnable ->
+            Thread(runnable, "phoenix-srv-$cleanRegion-${threadIdx.incrementAndGet()}").apply {
+                isDaemon = true
+                priority = Thread.NORM_PRIORITY
+            }
+        }
 
         try {
-            for (workerIdx in 0 until workerCount) {
-                futures.add(
-                    executor.submit {
-                        try {
-                            // Micro-stagger ramp (3ms per 4 workers) to prevent carrier SYN-flood bursts
-                            val staggerMs = (workerIdx / 4).toLong() * 3L
-                            if (staggerMs > 0L) {
-                                try {
-                                    Thread.sleep(staggerMs)
-                                } catch (_: InterruptedException) {
-                                    return@submit
-                                }
-                            }
-                            while (!stopFlag.get() && !Thread.currentThread().isInterrupted) {
-                                val idx = nextIndex.getAndIncrement()
-                                if (idx >= totalServers) break
-                                val server = candidates[idx]
-                                val res = probeSingleServer(
-                                    server = server,
-                                    connectTimeoutMs = connectTimeoutMs,
-                                    frontingEdgeLatencyMs = frontingEdgeLatencyMs,
-                                    maxPortsPerServer = maxPorts,
-                                    directNetwork = directNetwork,
-                                    activeSockets = activeSockets,
-                                    stopFlag = stopFlag,
-                                )
-                                if (stopFlag.get() && !res.reachable) break
-                                collectedResults.add(res)
-                                val done = testedCounter.incrementAndGet()
-                                if (res.reachable) {
-                                    reachableCounter.incrementAndGet()
-                                    while (true) {
-                                        val cur = fastestServerRef.get()
-                                        if (cur != null && cur.latencyMs <= res.latencyMs) break
-                                        if (fastestServerRef.compareAndSet(cur, res)) break
-                                    }
-                                }
-                                if (!stopFlag.get()) {
-                                    val fastest = fastestServerRef.get()
-                                    onProgress(
-                                        CountryRaceState(
-                                            isTesting = done < totalServers,
-                                            targetRegionCode = cleanRegion,
-                                            completedCount = if (done >= totalServers) 1 else 0,
-                                            totalCount = 1,
-                                            reachableCount = if (reachableCounter.get() > 0) 1 else 0,
-                                            testedServersCount = done,
-                                            totalServersCount = totalServers,
-                                            reachableServersCount = reachableCounter.get(),
-                                            fastestRegionCode = if (fastest != null) cleanRegion else "",
-                                            fastestLatencyMs = fastest?.latencyMs ?: 0L,
-                                            resultsByRegion = mergedInitial,
-                                        ),
-                                    )
-                                }
-                            }
-                        } finally {
-                            workersDoneLatch.countDown()
+            val tasks = candidates.map { server ->
+                Callable<ServerProbeResult> {
+                    val res = probeSingleServer(
+                        server = server,
+                        connectTimeoutMs = connectTimeoutMs,
+                        frontingEdgeLatencyMs = frontingEdgeLatencyMs,
+                    )
+                    val done = testedCounter.incrementAndGet()
+                    if (res.reachable) {
+                        reachableCounter.incrementAndGet()
+                        while (true) {
+                            val cur = fastestServerRef.get()
+                            if (cur != null && cur.latencyMs <= res.latencyMs) break
+                            if (fastestServerRef.compareAndSet(cur, res)) break
                         }
-                    },
-                )
-            }
-
-            if (fastEarlyExitHits > 0 || maxWallTimeMs > 0L) {
-                val hardLimitMs = if (maxWallTimeMs > 0L) maxWallTimeMs else 650L
-                val targetHits = fastEarlyExitHits.coerceAtMost(totalServers)
-                val minGraceMs = 150L
-                while (workersDoneLatch.count > 0L) {
-                    val elapsed = SystemClock.elapsedRealtime() - startedAt
-                    if (elapsed >= hardLimitMs) break
-                    if (targetHits > 0 && elapsed >= minGraceMs && reachableCounter.get() >= targetHits) break
-                    workersDoneLatch.await(20L, TimeUnit.MILLISECONDS)
+                    }
+                    val fastest = fastestServerRef.get()
+                    onProgress(
+                        CountryRaceState(
+                            isTesting = done < totalServers,
+                            targetRegionCode = cleanRegion,
+                            completedCount = if (done >= totalServers) 1 else 0,
+                            totalCount = 1,
+                            reachableCount = if (reachableCounter.get() > 0) 1 else 0,
+                            testedServersCount = done,
+                            totalServersCount = totalServers,
+                            reachableServersCount = reachableCounter.get(),
+                            fastestRegionCode = if (fastest != null) cleanRegion else "",
+                            fastestLatencyMs = fastest?.latencyMs ?: 0L,
+                            resultsByRegion = mergedInitial,
+                        ),
+                    )
+                    res
                 }
-                stopFlag.set(true)
-                closeAllSockets(activeSockets)
-                futures.forEach { it.cancel(true) }
-                workersDoneLatch.await(80L, TimeUnit.MILLISECONDS)
-                closeAllSockets(activeSockets)
-            } else {
-                val waves = ((totalServers + workerCount - 1) / workerCount).coerceAtLeast(1)
-                val maxWait = (waves.toLong() * connectTimeoutMs.toLong() * maxPorts + 1_200L).coerceAtMost(5_500L)
-                workersDoneLatch.await(maxWait, TimeUnit.MILLISECONDS)
-                stopFlag.set(true)
-                closeAllSockets(activeSockets)
-                futures.forEach { it.cancel(true) }
-                workersDoneLatch.await(80L, TimeUnit.MILLISECONDS)
-                closeAllSockets(activeSockets)
             }
 
-            val allServerResults = collectedResults
-                .distinctBy { it.ip }
-                .sortedWith(
-                    compareByDescending<ServerProbeResult> { it.reachable }
-                        .thenBy { if (it.reachable) it.latencyMs else Long.MAX_VALUE }
-                        .thenBy { it.ip },
-                )
+            val allServerResults = executor.invokeAll(tasks).mapNotNull { f ->
+                runCatching { f.get() }.getOrNull()
+            }.sortedWith(
+                compareByDescending<ServerProbeResult> { it.reachable }
+                    .thenBy { if (it.reachable) it.latencyMs else Long.MAX_VALUE }
+                    .thenBy { it.ip },
+            )
 
             val reachableServers = allServerResults.filter { it.reachable }
             val bestServer = reachableServers.firstOrNull()
             val countryResult = buildCountryResult(
                 regionCode = cleanRegion,
-                totalServerCount = rawCandidates.size,
+                totalServerCount = totalServers,
                 hasAkamaiFronted = hasAkamaiFronted,
                 allServerResults = allServerResults,
                 reachableServers = reachableServers,
@@ -449,7 +283,7 @@ object ParallelCountryTester {
                     completedCount = 1,
                     totalCount = 1,
                     reachableCount = if (countryResult.reachable) 1 else 0,
-                    testedServersCount = testedCounter.get().coerceAtMost(totalServers),
+                    testedServersCount = totalServers,
                     totalServersCount = totalServers,
                     reachableServersCount = countryResult.reachableServerCount,
                     fastestRegionCode = if (countryResult.reachable) cleanRegion else "",
@@ -460,7 +294,7 @@ object ParallelCountryTester {
 
             CountryRaceSummary(
                 durationMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(1L),
-                totalServersTested = testedCounter.get().coerceAtLeast(allServerResults.size),
+                totalServersTested = totalServers,
                 reachableServersCount = countryResult.reachableServerCount,
                 results = listOf(countryResult),
                 resultsByRegion = finalMap,
@@ -468,31 +302,23 @@ object ParallelCountryTester {
                 verifiedReachableServerIps = countryResult.reachableServerIps,
             )
         } finally {
-            stopFlag.set(true)
-            closeAllSockets(activeSockets)
-            futures.forEach { it.cancel(true) }
-            closeAllSockets(activeSockets)
+            runCatching { executor.shutdownNow() }
         }
     }
 
     /**
-     * Races ALL available countries simultaneously using round-robin country interleaving on a
-     * carrier-safe micro-paced worker pool (24 threads during live Connect, 48 threads during
-     * manual Region Sheet sweep).
+     * Tests EVERY available country simultaneously (1 dedicated coordinator thread per country)
+     * AND probes ALL servers of every country in parallel on a bounded server worker pool!
      */
     suspend fun testAllCountriesInParallel(
         context: Context,
         settings: PhoenixSettings,
         extraAvailableRegions: List<String> = emptyList(),
-        connectTimeoutMs: Int = 800,
-        fastEarlyExitHits: Int = 0,
-        maxWallTimeMs: Long = 0L,
-        maxConcurrency: Int = if (fastEarlyExitHits > 0) LIVE_CONNECT_SAFE_THREADS else MANUAL_SWEEP_SAFE_THREADS,
+        connectTimeoutMs: Int = 1_150,
         onProgress: (CountryRaceState) -> Unit = {},
     ): CountryRaceSummary = withContext(Dispatchers.IO) {
         val startedAt = SystemClock.elapsedRealtime()
         val byRegion = loadCandidatesByRegion(context, settings)
-        val restrictedIds = RestrictedProviderRegistry.getRestrictedIds(context)
 
         val regionOrder = LinkedHashSet<String>()
         val userReg = settings.egressRegion.trim().uppercase(Locale.US)
@@ -521,37 +347,14 @@ object ParallelCountryTester {
             )
         }
 
-        // Order unrestricted servers FIRST per country; during fast live-connect skip restricted
-        // provider IDs completely when unrestricted servers exist so zero sockets are wasted!
-        val filteredByRegion = LinkedHashMap<String, List<ServerCandidate>>(countries.size)
-        for (reg in countries) {
-            val all = byRegion[reg].orEmpty()
-            val unrestricted = all.filterNot { it.isRestrictedBy(restrictedIds) }
-            filteredByRegion[reg] = if (fastEarlyExitHits > 0 && unrestricted.isNotEmpty()) {
-                unrestricted
-            } else if (unrestricted.size < all.size) {
-                unrestricted + all.filter { it.isRestrictedBy(restrictedIds) }
-            } else {
-                all
-            }
-        }
-
-        val directNetwork = NetworkUtils.findDirectPhysicalNetwork(context)
         val totalCountries = countries.size
-        val totalServers = countries.sumOf { filteredByRegion[it]?.size ?: 0 }
+        val totalServers = countries.sumOf { byRegion[it]?.size ?: 0 }
         val completedCountries = AtomicInteger(0)
         val reachableCountries = AtomicInteger(0)
         val testedServers = AtomicInteger(0)
         val reachableServers = AtomicInteger(0)
-        val nextIndex = AtomicInteger(0)
         val fastestCountryRef = AtomicReference<CountryProbeResult?>(null)
         val liveMap = ConcurrentHashMap<String, CountryProbeResult>()
-        val resultsPerRegion = ConcurrentHashMap<String, ConcurrentLinkedQueue<ServerProbeResult>>()
-        countries.forEach { resultsPerRegion[it] = ConcurrentLinkedQueue() }
-
-        val activeSockets = ConcurrentHashMap.newKeySet<Socket>()
-        val stopFlag = AtomicBoolean(false)
-        val maxPorts = if (fastEarlyExitHits > 0) 1 else 2
 
         onProgress(
             CountryRaceState(
@@ -567,207 +370,108 @@ object ParallelCountryTester {
             ),
         )
 
-        val (frontingEdgeLatencyMs, cleanFrontingIp) = probeAkamaiEdgeIfConfigured(
-            settings = settings,
-            connectTimeoutMs = connectTimeoutMs.coerceAtMost(700),
-            directNetwork = directNetwork,
-            activeSockets = activeSockets,
-            stopFlag = stopFlag,
-        )
+        val (frontingEdgeLatencyMs, cleanFrontingIp) = probeAkamaiEdgeIfConfigured(settings, connectTimeoutMs)
 
-        // Interleave servers across ALL countries round-robin so even a 24-worker carrier-safe pool
-        // probes EVERY country simultaneously in wave 1 instead of draining US/CA first!
-        val interleavedServers = ArrayList<ServerCandidate>(totalServers)
-        val queuesByRegion = countries.map { reg -> ArrayDeque(filteredByRegion[reg].orEmpty()) }
-        var addedAny = true
-        while (addedAny) {
-            addedAny = false
-            for (q in queuesByRegion) {
-                if (q.isNotEmpty()) {
-                    interleavedServers.add(q.removeFirst())
-                    addedAny = true
-                }
+        // 1 dedicated thread per country (ALL countries start simultaneously!)
+        val countryThreadIdx = AtomicInteger(0)
+        val countryExecutor = Executors.newFixedThreadPool(totalCountries.coerceIn(1, 32)) { runnable ->
+            val idx = countryThreadIdx.getAndIncrement()
+            val label = countries.getOrNull(idx) ?: idx.toString()
+            Thread(runnable, "phoenix-country-$label").apply {
+                isDaemon = true
+                priority = Thread.NORM_PRIORITY
             }
         }
 
-        val serverExecutor = getSharedServerExecutor()
-        val remainingPerRegion = ConcurrentHashMap<String, AtomicInteger>()
-        countries.forEach { reg ->
-            remainingPerRegion[reg] = AtomicInteger(filteredByRegion[reg]?.size ?: 0)
-        }
-
-        fun finalizeCountry(regionCode: String): CountryProbeResult {
-            val allRaw = byRegion[regionCode].orEmpty()
-            val hasAkamaiFronted = allRaw.any { it.isAkamaiFronted }
-            val srvList = resultsPerRegion[regionCode]
-                ?.distinctBy { it.ip }
-                ?.sortedWith(
-                    compareByDescending<ServerProbeResult> { it.reachable }
-                        .thenBy { if (it.reachable) it.latencyMs else Long.MAX_VALUE }
-                        .thenBy { it.ip },
-                )
-                .orEmpty()
-            val reachList = srvList.filter { it.reachable }
-            return buildCountryResult(
-                regionCode = regionCode,
-                totalServerCount = allRaw.size,
-                hasAkamaiFronted = hasAkamaiFronted,
-                allServerResults = srvList,
-                reachableServers = reachList,
-                bestServer = reachList.firstOrNull(),
-                frontingEdgeLatencyMs = if (hasAkamaiFronted) frontingEdgeLatencyMs else null,
-                cleanFrontingIp = cleanFrontingIp,
-            )
-        }
-
-        // Immediately finalize any country with 0 embedded servers
-        countries.forEach { reg ->
-            if ((filteredByRegion[reg]?.size ?: 0) == 0) {
-                val res = finalizeCountry(reg)
-                liveMap[reg] = res
-                completedCountries.incrementAndGet()
+        // Shared parallel server-probe pool so ALL servers inside EVERY country run simultaneously
+        // without creating 405 raw OS threads or saturating Android memory/FD limits.
+        val serverThreadIdx = AtomicInteger(0)
+        val serverPoolSize = totalServers.coerceIn(1, 64)
+        val serverExecutor: ExecutorService = Executors.newFixedThreadPool(serverPoolSize) { runnable ->
+            Thread(runnable, "phoenix-srv-worker-${serverThreadIdx.incrementAndGet()}").apply {
+                isDaemon = true
+                priority = Thread.NORM_PRIORITY
             }
         }
-
-        val lastProgressEmitMs = AtomicReference(0L)
-        val workerCount = maxConcurrency
-            .coerceIn(8, detectSafeServerThreadCeiling())
-            .coerceAtMost(interleavedServers.size.coerceAtLeast(1))
-        val workersDoneLatch = CountDownLatch(workerCount)
-        val workerFutures = ArrayList<java.util.concurrent.Future<*>>(workerCount)
 
         try {
-            for (workerIdx in 0 until workerCount) {
-                workerFutures.add(
-                    serverExecutor.submit {
-                        try {
-                            // Micro-stagger ramp (3ms per 4 workers) to keep mobile CGNAT completely clean
-                            val staggerMs = (workerIdx / 4).toLong() * 3L
-                            if (staggerMs > 0L) {
-                                try {
-                                    Thread.sleep(staggerMs)
-                                } catch (_: InterruptedException) {
-                                    return@submit
-                                }
-                            }
-                            while (!stopFlag.get() && !Thread.currentThread().isInterrupted) {
-                                val idx = nextIndex.getAndIncrement()
-                                if (idx >= interleavedServers.size) break
-                                val server = interleavedServers[idx]
+            val countryTasks = countries.map { regionCode ->
+                Callable<CountryProbeResult> {
+                    val candidates = byRegion[regionCode].orEmpty()
+                    val hasAkamaiFronted = candidates.any { it.isAkamaiFronted }
+
+                    // Submit ALL servers of this country in parallel to the server worker pool!
+                    val serverFutures = candidates.map { server ->
+                        serverExecutor.submit(
+                            Callable<ServerProbeResult> {
                                 val res = probeSingleServer(
                                     server = server,
                                     connectTimeoutMs = connectTimeoutMs,
                                     frontingEdgeLatencyMs = if (server.isAkamaiFronted) frontingEdgeLatencyMs else null,
-                                    maxPortsPerServer = maxPorts,
-                                    directNetwork = directNetwork,
-                                    activeSockets = activeSockets,
-                                    stopFlag = stopFlag,
                                 )
-                                if (stopFlag.get() && !res.reachable) break
-                                resultsPerRegion[server.regionCode]?.add(res)
-                                val doneSrv = testedServers.incrementAndGet()
+                                testedServers.incrementAndGet()
                                 if (res.reachable) {
                                     reachableServers.incrementAndGet()
-                                    val currentFast = fastestCountryRef.get()
-                                    if (currentFast == null || res.latencyMs < currentFast.latencyMs) {
-                                        val liveCountry = finalizeCountry(server.regionCode)
-                                        liveMap[server.regionCode] = liveCountry
-                                        if (liveCountry.reachable) {
-                                            fastestCountryRef.set(liveCountry)
-                                        }
-                                    }
                                 }
-                                val rem = remainingPerRegion[server.regionCode]?.decrementAndGet() ?: -1
-                                if (rem == 0) {
-                                    val countryResult = finalizeCountry(server.regionCode)
-                                    val prev = liveMap.put(server.regionCode, countryResult)
-                                    val doneC = completedCountries.incrementAndGet()
-                                    if (countryResult.reachable && prev?.reachable != true) {
-                                        reachableCountries.incrementAndGet()
-                                    }
-                                    if (countryResult.reachable) {
-                                        while (true) {
-                                            val cur = fastestCountryRef.get()
-                                            if (cur != null && cur.latencyMs <= countryResult.latencyMs) break
-                                            if (fastestCountryRef.compareAndSet(cur, countryResult)) break
-                                        }
-                                    }
-                                    if (!stopFlag.get()) {
-                                        val fastest = fastestCountryRef.get()
-                                        onProgress(
-                                            CountryRaceState(
-                                                isTesting = doneC < totalCountries,
-                                                targetRegionCode = "",
-                                                completedCount = doneC,
-                                                totalCount = totalCountries,
-                                                reachableCount = liveMap.values.count { it.reachable },
-                                                testedServersCount = doneSrv,
-                                                totalServersCount = totalServers,
-                                                reachableServersCount = reachableServers.get(),
-                                                fastestRegionCode = fastest?.regionCode.orEmpty(),
-                                                fastestLatencyMs = fastest?.latencyMs ?: 0L,
-                                                resultsByRegion = HashMap(liveMap),
-                                            ),
-                                        )
-                                    }
-                                } else if (!stopFlag.get()) {
-                                    val now = SystemClock.elapsedRealtime()
-                                    val prevEmit = lastProgressEmitMs.get()
-                                    if (now - prevEmit >= 100L && lastProgressEmitMs.compareAndSet(prevEmit, now)) {
-                                        val fastest = fastestCountryRef.get()
-                                        onProgress(
-                                            CountryRaceState(
-                                                isTesting = true,
-                                                targetRegionCode = "",
-                                                completedCount = completedCountries.get(),
-                                                totalCount = totalCountries,
-                                                reachableCount = liveMap.values.count { it.reachable },
-                                                testedServersCount = doneSrv,
-                                                totalServersCount = totalServers,
-                                                reachableServersCount = reachableServers.get(),
-                                                fastestRegionCode = fastest?.regionCode.orEmpty(),
-                                                fastestLatencyMs = fastest?.latencyMs ?: 0L,
-                                                resultsByRegion = HashMap(liveMap),
-                                            ),
-                                        )
-                                    }
-                                }
-                            }
-                        } finally {
-                            workersDoneLatch.countDown()
+                                res
+                            },
+                        )
+                    }
+
+                    val serverResults = serverFutures.mapNotNull { f ->
+                        runCatching { f.get() }.getOrNull()
+                    }.sortedWith(
+                        compareByDescending<ServerProbeResult> { it.reachable }
+                            .thenBy { if (it.reachable) it.latencyMs else Long.MAX_VALUE }
+                            .thenBy { it.ip },
+                    )
+
+                    val reachableList = serverResults.filter { it.reachable }
+                    val countryResult = buildCountryResult(
+                        regionCode = regionCode,
+                        totalServerCount = candidates.size,
+                        hasAkamaiFronted = hasAkamaiFronted,
+                        allServerResults = serverResults,
+                        reachableServers = reachableList,
+                        bestServer = reachableList.firstOrNull(),
+                        frontingEdgeLatencyMs = if (hasAkamaiFronted) frontingEdgeLatencyMs else null,
+                        cleanFrontingIp = cleanFrontingIp,
+                    )
+
+                    liveMap[regionCode] = countryResult
+                    val doneCount = completedCountries.incrementAndGet()
+                    if (countryResult.reachable) {
+                        reachableCountries.incrementAndGet()
+                        while (true) {
+                            val cur = fastestCountryRef.get()
+                            if (cur != null && cur.latencyMs <= countryResult.latencyMs) break
+                            if (fastestCountryRef.compareAndSet(cur, countryResult)) break
                         }
-                    },
-                )
-            }
-
-            if (fastEarlyExitHits > 0 || maxWallTimeMs > 0L) {
-                val hardLimitMs = if (maxWallTimeMs > 0L) maxWallTimeMs else 650L
-                val targetHits = fastEarlyExitHits.coerceAtMost(totalServers.coerceAtLeast(1))
-                val minGraceMs = 160L
-                while (workersDoneLatch.count > 0L) {
-                    val elapsed = SystemClock.elapsedRealtime() - startedAt
-                    if (elapsed >= hardLimitMs) break
-                    if (targetHits > 0 && elapsed >= minGraceMs && reachableServers.get() >= targetHits) break
-                    workersDoneLatch.await(20L, TimeUnit.MILLISECONDS)
+                    }
+                    val fastest = fastestCountryRef.get()
+                    onProgress(
+                        CountryRaceState(
+                            isTesting = doneCount < totalCountries,
+                            targetRegionCode = "",
+                            completedCount = doneCount,
+                            totalCount = totalCountries,
+                            reachableCount = reachableCountries.get(),
+                            testedServersCount = testedServers.get(),
+                            totalServersCount = totalServers,
+                            reachableServersCount = reachableServers.get(),
+                            fastestRegionCode = fastest?.regionCode.orEmpty(),
+                            fastestLatencyMs = fastest?.latencyMs ?: 0L,
+                            resultsByRegion = HashMap(liveMap),
+                        ),
+                    )
+                    countryResult
                 }
-                stopFlag.set(true)
-                closeAllSockets(activeSockets)
-                workerFutures.forEach { it.cancel(true) }
-                workersDoneLatch.await(80L, TimeUnit.MILLISECONDS)
-                closeAllSockets(activeSockets)
-            } else {
-                val estWaves = ((totalServers + workerCount - 1) / workerCount).coerceAtLeast(1)
-                val maxWait = (estWaves.toLong() * connectTimeoutMs.toLong() * maxPorts + 1_200L).coerceAtMost(9_500L)
-                workersDoneLatch.await(maxWait, TimeUnit.MILLISECONDS)
-                stopFlag.set(true)
-                closeAllSockets(activeSockets)
-                workerFutures.forEach { it.cancel(true) }
-                workersDoneLatch.await(80L, TimeUnit.MILLISECONDS)
-                closeAllSockets(activeSockets)
             }
 
-            // Build final ranked results across ALL countries from every server that responded!
-            val allResults = countries.map { reg -> finalizeCountry(reg) }
+            val allResults = countryExecutor.invokeAll(countryTasks).mapNotNull { f ->
+                runCatching { f.get() }.getOrNull()
+            }
+
             val sorted = allResults.sortedWith(
                 compareByDescending<CountryProbeResult> { it.reachable }
                     .thenBy { if (it.reachable) it.latencyMs else Long.MAX_VALUE }
@@ -795,7 +499,7 @@ object ParallelCountryTester {
                     completedCount = totalCountries,
                     totalCount = totalCountries,
                     reachableCount = reachableCountryList.size,
-                    testedServersCount = testedServers.get().coerceAtMost(totalServers),
+                    testedServersCount = totalServers,
                     totalServersCount = totalServers,
                     reachableServersCount = allReachableServerResults.size,
                     fastestRegionCode = fastest?.regionCode.orEmpty(),
@@ -806,7 +510,7 @@ object ParallelCountryTester {
 
             CountryRaceSummary(
                 durationMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(1L),
-                totalServersTested = testedServers.get().coerceAtLeast(allReachableServerResults.size),
+                totalServersTested = totalServers,
                 reachableServersCount = allReachableServerResults.size,
                 results = sorted,
                 resultsByRegion = finalMap,
@@ -814,16 +518,9 @@ object ParallelCountryTester {
                 verifiedReachableServerIps = orderedVerifiedIps,
             )
         } finally {
-            stopFlag.set(true)
-            closeAllSockets(activeSockets)
-            workerFutures.forEach { it.cancel(true) }
-            closeAllSockets(activeSockets)
+            runCatching { countryExecutor.shutdownNow() }
+            runCatching { serverExecutor.shutdownNow() }
         }
-    }
-
-    private fun closeAllSockets(activeSockets: MutableSet<Socket>) {
-        activeSockets.forEach { s -> runCatching { s.close() } }
-        activeSockets.clear()
     }
 
     private fun buildCountryResult(
@@ -884,25 +581,14 @@ object ParallelCountryTester {
         server: ServerCandidate,
         connectTimeoutMs: Int,
         frontingEdgeLatencyMs: Long?,
-        maxPortsPerServer: Int,
-        directNetwork: Network?,
-        activeSockets: MutableSet<Socket>,
-        stopFlag: AtomicBoolean,
     ): ServerProbeResult {
         var bestMs = Long.MAX_VALUE
         var bestPort = server.ports.firstOrNull()?.first ?: 443
         var bestLabel = server.ports.firstOrNull()?.second ?: "443/TCP"
 
-        for ((port, label) in server.ports.take(maxPortsPerServer.coerceIn(1, 2))) {
-            if (stopFlag.get() || Thread.currentThread().isInterrupted) break
-            val rtt = probeTcpConnectMs(
-                ip = server.ipAddress,
-                port = port,
-                timeoutMs = connectTimeoutMs,
-                directNetwork = directNetwork,
-                activeSockets = activeSockets,
-                stopFlag = stopFlag,
-            )
+        for ((port, label) in server.ports.take(2)) {
+            if (Thread.currentThread().isInterrupted) break
+            val rtt = probeTcpConnectMs(server.ipAddress, port, connectTimeoutMs)
             if (rtt != null && rtt < bestMs) {
                 bestMs = rtt
                 bestPort = port
@@ -949,9 +635,6 @@ object ParallelCountryTester {
     private fun probeAkamaiEdgeIfConfigured(
         settings: PhoenixSettings,
         connectTimeoutMs: Int,
-        directNetwork: Network?,
-        activeSockets: MutableSet<Socket>,
-        stopFlag: AtomicBoolean,
     ): Pair<Long?, String> {
         val cleanFrontingIps = if (settings.domainFrontingEnabled || settings.ipFrontingEnabled) {
             settings.parsedCleanFrontingIps().take(2)
@@ -967,38 +650,22 @@ object ParallelCountryTester {
             ip = firstIp,
             port = 443,
             sniHost = if (settings.frontingEmptySni) "" else frontingSni,
-            timeoutMs = connectTimeoutMs.coerceAtMost(800),
-            directNetwork = directNetwork,
-            activeSockets = activeSockets,
-            stopFlag = stopFlag,
+            timeoutMs = connectTimeoutMs.coerceAtMost(1_100),
         )
         return ms to firstIp
     }
 
-    private fun probeTcpConnectMs(
-        ip: String,
-        port: Int,
-        timeoutMs: Int,
-        directNetwork: Network?,
-        activeSockets: MutableSet<Socket>,
-        stopFlag: AtomicBoolean,
-    ): Long? {
-        if (stopFlag.get() || Thread.currentThread().isInterrupted) return null
+    private fun probeTcpConnectMs(ip: String, port: Int, timeoutMs: Int): Long? {
         var socket: Socket? = null
         return try {
             val start = SystemClock.elapsedRealtime()
-            socket = directNetwork?.socketFactory?.createSocket() ?: Socket()
-            activeSockets.add(socket)
-            if (stopFlag.get() || Thread.currentThread().isInterrupted) {
-                return null
-            }
+            socket = Socket()
             socket.tcpNoDelay = true
-            socket.connect(InetSocketAddress(ip, port), timeoutMs.coerceIn(300, 1_800))
+            socket.connect(InetSocketAddress(ip, port), timeoutMs.coerceIn(400, 2_500))
             (SystemClock.elapsedRealtime() - start).coerceAtLeast(1L)
         } catch (_: Exception) {
             null
         } finally {
-            socket?.let { activeSockets.remove(it) }
             runCatching { socket?.close() }
         }
     }
@@ -1008,20 +675,12 @@ object ParallelCountryTester {
         port: Int,
         sniHost: String,
         timeoutMs: Int,
-        directNetwork: Network?,
-        activeSockets: MutableSet<Socket>,
-        stopFlag: AtomicBoolean,
     ): Long? {
-        if (stopFlag.get() || Thread.currentThread().isInterrupted) return null
         var rawSocket: Socket? = null
         var sslSocket: SSLSocket? = null
         return try {
             val start = SystemClock.elapsedRealtime()
-            rawSocket = directNetwork?.socketFactory?.createSocket() ?: Socket()
-            activeSockets.add(rawSocket)
-            if (stopFlag.get() || Thread.currentThread().isInterrupted) {
-                return null
-            }
+            rawSocket = Socket()
             rawSocket.tcpNoDelay = true
             rawSocket.soTimeout = timeoutMs
             rawSocket.connect(InetSocketAddress(ip, port), timeoutMs)
@@ -1038,7 +697,6 @@ object ParallelCountryTester {
         } catch (_: Exception) {
             null
         } finally {
-            rawSocket?.let { activeSockets.remove(it) }
             runCatching { sslSocket?.close() }
             runCatching { rawSocket?.close() }
         }

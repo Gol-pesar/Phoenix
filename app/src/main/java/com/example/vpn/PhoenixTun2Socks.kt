@@ -185,17 +185,27 @@ class PhoenixTun2Socks(
     private val tunReadPackets = AtomicLong(0L)
 
     private val workerSeq = AtomicInteger(0)
-    private val workerPool = Executors.newCachedThreadPool { r ->
-        Thread(
-            {
-                runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY) }
-                r.run()
-            },
-            "phoenix-tun-worker-${workerSeq.incrementAndGet()}",
-        ).apply {
-            isDaemon = true
-            priority = Thread.NORM_PRIORITY + 1
-        }
+    private val workerPool = java.util.concurrent.ThreadPoolExecutor(
+        8,
+        96,
+        30L,
+        TimeUnit.SECONDS,
+        java.util.concurrent.LinkedBlockingQueue(256),
+        { r ->
+            Thread(
+                {
+                    runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_DEFAULT) }
+                    r.run()
+                },
+                "phoenix-tun-worker-${workerSeq.incrementAndGet()}",
+            ).apply {
+                isDaemon = true
+                priority = Thread.NORM_PRIORITY
+            }
+        },
+        java.util.concurrent.ThreadPoolExecutor.DiscardPolicy(),
+    ).apply {
+        allowCoreThreadTimeOut(true)
     }
     private val reaper: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "phoenix-tun-reaper").apply {
@@ -401,6 +411,10 @@ class PhoenixTun2Socks(
 
     private fun handleIpPacket(pkt: ByteArray, len: Int) {
         val version = (pkt[0].toInt() ushr 4) and 0x0F
+        if (version == 6) {
+            handleIpv6Packet(pkt, len)
+            return
+        }
         if (version != 4) return
         val ihl = (pkt[0].toInt() and 0x0F) * 4
         if (ihl < 20 || len < ihl) return
@@ -414,6 +428,63 @@ class PhoenixTun2Socks(
             IP_PROTO_UDP -> handleUdpPacket(pkt, ihl, totalLen)
             else -> Unit
         }
+    }
+
+    /**
+     * Immediately responds to captured IPv6 TCP/UDP packets with ICMPv6 Destination Unreachable
+     * (Type 1, Code 1 - Administratively Prohibited) so dual-stack Android apps fall back to
+     * tunneled IPv4 in < 1 ms instead of waiting for Happy Eyeballs timeout or leaking IPv6.
+     */
+    private fun handleIpv6Packet(pkt: ByteArray, len: Int) {
+        if (len < 40) return
+        val nextHeader = pkt[6].toInt() and 0xFF
+        // Do not reply to ICMPv6 (58) to prevent loops
+        if (nextHeader == 58) return
+
+        val quotedLen = len.coerceAtMost(128)
+        val icmpLen = 8 + quotedLen
+        val replyLen = 40 + icmpLen
+        val reply = ByteArray(replyLen)
+
+        // IPv6 Header: Version=6, PayloadLength=icmpLen, NextHeader=58 (ICMPv6), HopLimit=64
+        reply[0] = 0x60.toByte()
+        reply[4] = ((icmpLen ushr 8) and 0xFF).toByte()
+        reply[5] = (icmpLen and 0xFF).toByte()
+        reply[6] = 58.toByte()
+        reply[7] = 64.toByte()
+
+        // Swap Src (bytes 8..23) and Dst (bytes 24..39)
+        System.arraycopy(pkt, 24, reply, 8, 16)
+        System.arraycopy(pkt, 8, reply, 24, 16)
+
+        // ICMPv6 Header: Type=1 (Dest Unreachable), Code=1 (Admin Prohibited), Checksum=0, Unused=0
+        reply[40] = 1.toByte()
+        reply[41] = 1.toByte()
+        System.arraycopy(pkt, 0, reply, 48, quotedLen)
+
+        // Compute ICMPv6 checksum over IPv6 pseudo-header + ICMPv6 payload
+        var sum = 0L
+        for (i in 8 until 40 step 2) {
+            sum += ((reply[i].toInt() and 0xFF) shl 8) or (reply[i + 1].toInt() and 0xFF)
+        }
+        sum += icmpLen.toLong()
+        sum += 58L
+        var idx = 40
+        while (idx + 1 < replyLen) {
+            sum += ((reply[idx].toInt() and 0xFF) shl 8) or (reply[idx + 1].toInt() and 0xFF)
+            idx += 2
+        }
+        if (idx < replyLen) {
+            sum += (reply[idx].toInt() and 0xFF) shl 8
+        }
+        while ((sum ushr 16) != 0L) {
+            sum = (sum and 0xFFFFL) + (sum ushr 16)
+        }
+        val checksum = (sum.inv() and 0xFFFFL).toInt()
+        reply[42] = ((checksum ushr 8) and 0xFF).toByte()
+        reply[43] = (checksum and 0xFF).toByte()
+
+        writeTunPacket(reply)
     }
 
     // ---- TCP Handling (Full Raw TCP -> Psiphon SOCKS5) ----

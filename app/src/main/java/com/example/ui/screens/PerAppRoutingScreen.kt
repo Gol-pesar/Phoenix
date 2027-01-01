@@ -60,6 +60,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.graphics.drawable.toBitmap
+import android.util.LruCache
 import com.example.i18n.LocalAppStrings
 import com.example.model.InstalledAppInfo
 import com.example.model.PerAppMode
@@ -67,6 +68,12 @@ import com.example.model.PhoenixSettings
 import com.example.ui.theme.MonoFontFamily
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+
+private object AppIconMemoryCache {
+    private val cache = LruCache<String, ImageBitmap>(120)
+    fun get(pkg: String): ImageBitmap? = synchronized(cache) { cache.get(pkg) }
+    fun put(pkg: String, bmp: ImageBitmap) = synchronized(cache) { cache.put(pkg, bmp) }
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -151,7 +158,7 @@ fun PerAppRoutingScreen(
                 }
             }
 
-            // Mode Explanation Banner
+            // Mode Explanation Banner (with quick switch CTA when ALL_APPS is active)
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 shape = MaterialTheme.shapes.medium,
@@ -161,16 +168,38 @@ fun PerAppRoutingScreen(
                     if (isSelectionActive) cs.primary.copy(alpha = 0.45f) else cs.outline.copy(alpha = 0.45f),
                 ),
             ) {
-                Text(
-                    text = when (settings.perAppMode) {
-                        PerAppMode.ALL_APPS -> strings.modeAllDesc
-                        PerAppMode.PROXY_SELECTED -> strings.modeProxyDesc
-                        PerAppMode.BYPASS_SELECTED -> strings.modeBypassDesc
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = cs.onSurface,
+                Column(
                     modifier = Modifier.padding(12.dp),
-                )
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = when (settings.perAppMode) {
+                            PerAppMode.ALL_APPS -> strings.modeAllDesc
+                            PerAppMode.PROXY_SELECTED -> strings.modeProxyDesc
+                            PerAppMode.BYPASS_SELECTED -> strings.modeBypassDesc
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = cs.onSurface,
+                    )
+                    if (!isSelectionActive) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = { onModeChange(PerAppMode.BYPASS_SELECTED) },
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                modifier = Modifier.testTag("quick_switch_bypass_button"),
+                            ) {
+                                Text(strings.modeBypassSelected, style = MaterialTheme.typography.labelMedium)
+                            }
+                            OutlinedButton(
+                                onClick = { onModeChange(PerAppMode.PROXY_SELECTED) },
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                modifier = Modifier.testTag("quick_switch_proxy_button"),
+                            ) {
+                                Text(strings.modeProxySelected, style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                    }
+                }
             }
 
             // Automatic Self-Bypass Guarantee Indicator
@@ -400,12 +429,18 @@ private fun AppRoutingItemRow(
     val cs = MaterialTheme.colorScheme
     val context = LocalContext.current
 
-    val iconBitmap: ImageBitmap? by produceState<ImageBitmap?>(initialValue = null, key1 = app.packageName) {
-        value = withContext(Dispatchers.IO) {
+    val cachedInitial = remember(app.packageName) { AppIconMemoryCache.get(app.packageName) }
+    val iconBitmap: ImageBitmap? by produceState<ImageBitmap?>(initialValue = cachedInitial, key1 = app.packageName) {
+        if (value != null) return@produceState
+        val loaded = withContext(Dispatchers.IO) {
             runCatching {
                 val drawable = context.packageManager.getApplicationIcon(app.packageName)
                 drawable.toBitmap(width = 96, height = 96).asImageBitmap()
             }.getOrNull()
+        }
+        if (loaded != null) {
+            AppIconMemoryCache.put(app.packageName, loaded)
+            value = loaded
         }
     }
 

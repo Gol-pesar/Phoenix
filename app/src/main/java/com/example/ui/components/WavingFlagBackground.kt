@@ -72,7 +72,7 @@ fun WavingFlagBackground(
             initialValue = 0f,
             targetValue = (2.0 * PI).toFloat(),
             animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 5200, easing = LinearEasing),
+                animation = tween(durationMillis = 7200, easing = LinearEasing),
                 repeatMode = RepeatMode.Restart,
             ),
             label = "hd_flag_phase",
@@ -81,7 +81,7 @@ fun WavingFlagBackground(
         val flagLayerAlpha = if (isDark) 0.28f else 0.20f
 
         Box(modifier = Modifier.fillMaxSize()) {
-            // Layer 1: Smooth cloth wave composited at a single uniform opacity (no strip overlap seams!)
+            // Layer 1: Smooth cloth wave composited at a single uniform opacity (optimized 36 strips)
             Canvas(
                 modifier = Modifier
                     .fillMaxSize()
@@ -95,9 +95,9 @@ fun WavingFlagBackground(
                 val srcH = flagBitmap.height
                 val flagTop = -h * 0.02f
                 val flagHeight = h * 0.62f
-                val strips = 96
-                val primaryAmp = flagHeight * 0.026f
-                val secondaryAmp = flagHeight * 0.009f
+                val strips = 36
+                val primaryAmp = flagHeight * 0.024f
+                val secondaryAmp = flagHeight * 0.008f
 
                 for (i in 0 until strips) {
                     val u0 = i.toFloat() / strips.toFloat()
@@ -127,7 +127,7 @@ fun WavingFlagBackground(
                         dstOffset = IntOffset(dX, dY),
                         dstSize = IntSize(dW, dH),
                         alpha = 1f,
-                        filterQuality = FilterQuality.High,
+                        filterQuality = FilterQuality.Low,
                     )
 
                     // Subtle cloth fold shading matching exact column bounds

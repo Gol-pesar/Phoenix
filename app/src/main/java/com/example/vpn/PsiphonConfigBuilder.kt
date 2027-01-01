@@ -7,14 +7,10 @@ import com.example.model.PhoenixSettings
 import com.example.model.TlsProfilePreset
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.BufferedReader
-import java.io.BufferedWriter
 import java.io.File
-import java.io.FileInputStream
-import java.io.FileOutputStream
-import java.io.InputStreamReader
-import java.io.OutputStreamWriter
 import java.util.Locale
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 
 data class BootstrapConfigStatus(
@@ -38,7 +34,6 @@ object PsiphonConfigBuilder {
     private const val PSIPHON_DATA_DIR_NAME = "psiphon_core"
     private const val PSIPHON_FRONTED_DATA_DIR_NAME = "psiphon_fronted_cache"
     private const val PSIPHON_HOP2_DATA_DIR_NAME = "psiphon_hop2_core"
-    private const val PSIPHON_RACER_DATA_DIR_NAME = "psiphon_direct_racer"
     private const val FRONTING_FINGERPRINT_FILE = ".fronting_fingerprint"
     private const val IPC_DIR_NAME = "phoenix_ipc"
 
@@ -60,17 +55,20 @@ object PsiphonConfigBuilder {
         '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
     )
 
-    private const val STREAM_IO_BUFFER_BYTES = 16 * 1024
-    private const val MAX_FRONTING_IPS_PER_ENTRY = 12
-    private const val STREAM_BUCKET_DIR_NAME = "phoenix_stream_buckets"
-
-    // Only keep the tiny (~2 KB) bundled psiphon_config.json in RAM; NEVER pin multi-MB server
-    // entry lists in static heap memory — stream them line-by-line via device storage instead!
     @Volatile
     private var cachedBundledConfig: String? = null
 
     @Volatile
-    private var cachedHasBundledEntries: Boolean? = null
+    private var cachedBundledEntriesRef: java.lang.ref.SoftReference<String>? = null
+
+    @Volatile
+    private var cachedParsedKeyHash: Int = 0
+
+    @Volatile
+    private var cachedParsedKeyLen: Int = 0
+
+    @Volatile
+    private var cachedParsedEntriesRef: java.lang.ref.SoftReference<List<ParsedServerLine>>? = null
 
     private data class ParsedServerLine(
         val rawLine: String,
@@ -82,7 +80,6 @@ object PsiphonConfigBuilder {
         val ipAddress: String = "",
         val providerId: String = "",
         val frontingProviderId: String = "",
-        val meekFrontingHost: String = "",
     )
 
     fun loadBundledConfigJson(context: Context): String {
@@ -109,94 +106,37 @@ object PsiphonConfigBuilder {
         return ""
     }
 
-    /**
-     * Checks whether bundled embedded server entries exist by peeking at the first non-whitespace
-     * line instead of loading megabytes into heap RAM.
-     */
-    fun hasBundledServerEntries(context: Context): Boolean {
-        cachedHasBundledEntries?.let { return it }
-        val found = openBundledEntriesReader(context)?.use { reader ->
-            var hasLine = false
-            while (true) {
-                val line = reader.readLine() ?: break
-                if (line.isNotBlank()) {
-                    hasLine = true
-                    break
-                }
+    fun loadBundledServerEntries(context: Context): String {
+        cachedBundledEntriesRef?.get()?.let { return it }
+        val fromAssets = listOf(BUNDLED_ENTRIES_ASSET, BUNDLED_ENTRIES_DAT)
+            .firstNotNullOfOrNull { name ->
+                runCatching {
+                    context.assets.open(name).bufferedReader(Charsets.UTF_8).use { it.readText().trim() }
+                }.getOrNull()?.takeIf { it.isNotBlank() }
             }
-            hasLine
-        } ?: false
-        cachedHasBundledEntries = found
-        return found
-    }
-
-    private fun openBundledEntriesReader(context: Context): BufferedReader? {
-        for (name in listOf(BUNDLED_ENTRIES_ASSET, BUNDLED_ENTRIES_DAT)) {
-            val stream = runCatching { context.assets.open(name) }.getOrNull()
-            if (stream != null) {
-                return BufferedReader(InputStreamReader(stream, Charsets.UTF_8), STREAM_IO_BUFFER_BYTES)
-            }
+        if (fromAssets != null) {
+            cachedBundledEntriesRef = java.lang.ref.SoftReference(fromAssets)
+            return fromAssets
         }
+
         val rawResId = context.resources.getIdentifier("embedded_server_entries", "raw", context.packageName)
         if (rawResId != 0) {
-            val stream = runCatching { context.resources.openRawResource(rawResId) }.getOrNull()
-            if (stream != null) {
-                return BufferedReader(InputStreamReader(stream, Charsets.UTF_8), STREAM_IO_BUFFER_BYTES)
-            }
+            val loaded = runCatching {
+                context.resources.openRawResource(rawResId).bufferedReader(Charsets.UTF_8).use { it.readText().trim() }
+            }.getOrNull().orEmpty()
+            cachedBundledEntriesRef = java.lang.ref.SoftReference(loaded)
+            return loaded
         }
-        return null
-    }
-
-    /**
-     * Streams raw (unfronted) server entries line-by-line directly from user settings and bundled
-     * assets using a tiny 16 KB buffer — ZERO multi-MB heap allocations!
-     */
-    fun forEachRawServerEntryLine(
-        context: Context,
-        settings: PhoenixSettings,
-        onLine: (String) -> Unit,
-    ) {
-        val userEntries = settings.embeddedServerEntries.trim()
-        if (userEntries.isNotBlank()) {
-            userEntries.lineSequence().forEach { line ->
-                val clean = line.trim()
-                if (clean.isNotEmpty()) onLine(clean)
-            }
-        }
-        openBundledEntriesReader(context)?.use { reader ->
-            while (true) {
-                val line = reader.readLine() ?: break
-                val clean = line.trim()
-                if (clean.isNotEmpty()) onLine(clean)
-            }
-        }
-    }
-
-    fun loadBundledServerEntries(context: Context): String {
-        val sb = StringBuilder(4096)
-        openBundledEntriesReader(context)?.use { reader ->
-            var first = true
-            while (true) {
-                val line = reader.readLine() ?: break
-                val clean = line.trim()
-                if (clean.isEmpty()) continue
-                if (!first) sb.append('\n')
-                sb.append(clean)
-                first = false
-            }
-        }
-        return sb.toString()
+        return ""
     }
 
     fun resolveRawUnfrontedServerEntries(context: Context, settings: PhoenixSettings): String {
-        val sb = StringBuilder(4096)
-        var first = true
-        forEachRawServerEntryLine(context, settings) { line ->
-            if (!first) sb.append('\n')
-            sb.append(line)
-            first = false
-        }
-        return sb.toString()
+        return buildList {
+            val userEntries = settings.embeddedServerEntries.trim()
+            if (userEntries.isNotBlank()) add(userEntries)
+            val bundled = loadBundledServerEntries(context)
+            if (bundled.isNotBlank()) add(bundled)
+        }.joinToString("\n")
     }
 
     fun resolveEffectiveServerEntries(
@@ -205,19 +145,15 @@ object PsiphonConfigBuilder {
         prioritizedRegions: List<String> = emptyList(),
         prioritizedServerIps: List<String> = emptyList(),
     ): String {
-        val tmpFile = File(context.cacheDir, "phoenix_tmp_effective_${System.nanoTime()}.txt")
-        return try {
-            writeEffectiveServerEntriesToFile(
-                context = context,
-                settings = settings,
-                outFile = tmpFile,
-                prioritizedRegions = prioritizedRegions,
-                prioritizedServerIps = prioritizedServerIps,
-            )
-            if (tmpFile.exists() && tmpFile.isFile) tmpFile.readText(Charsets.UTF_8) else ""
-        } finally {
-            runCatching { tmpFile.delete() }
-        }
+        val combined = resolveRawUnfrontedServerEntries(context, settings)
+        val restrictedProviderIds = RestrictedProviderRegistry.getRestrictedIds(context)
+        return applyFrontingToServerEntries(
+            rawEntries = combined,
+            settings = settings,
+            prioritizedRegions = prioritizedRegions,
+            prioritizedServerIps = prioritizedServerIps,
+            restrictedProviderIds = restrictedProviderIds,
+        )
     }
 
     fun resolveHop1InternalPorts(userSocksPort: Int, userHttpPort: Int): Pair<Int, Int> {
@@ -230,23 +166,7 @@ object PsiphonConfigBuilder {
         return socks to http
     }
 
-    fun resolveRacerPorts(userSocksPort: Int, userHttpPort: Int): Pair<Int, Int> {
-        val (hop1Socks, hop1Http) = resolveHop1InternalPorts(userSocksPort, userHttpPort)
-        val occupied = setOf(userSocksPort, userHttpPort, hop1Socks, hop1Http)
-        var socks = 26080
-        var http = 26081
-        while (socks in occupied || http in occupied) {
-            socks += 2
-            http = socks + 1
-        }
-        return socks to http
-    }
-
-    fun buildConfigJson(
-        context: Context,
-        settings: PhoenixSettings,
-        isParallelRace: Boolean = false,
-    ): String {
+    fun buildConfigJson(context: Context, settings: PhoenixSettings): String {
         val root = JSONObject()
 
         // 1. Load bundled psiphon_config (cached in memory for sub-ms startup)
@@ -354,28 +274,26 @@ object PsiphonConfigBuilder {
 
         // Protocol selection:
         // - Explicit preset (e.g. FRONTED_MEEK) restricts Psiphon to those exact protocols.
-        // - AUTO: leave LimitTunnelProtocols unset! Psiphon 2.0.44's Go core natively filters out
-        //   incompatible UDP/QUIC protocols when UpstreamProxyURL is active and races 100% of its
-        //   real supported protocols (FRONTED-MEEK-TLS-OSSH, FRONTED-MEEK-OSSH, SHADOWSOCKS-OSSH,
-        //   TLS-OSSH, QUIC-OSSH, OSSH, INPROXY, etc.) without accidentally dropping any protocol!
+        // - AUTO leaves LimitTunnelProtocols unset so Psiphon simultaneously races patched
+        //   FRONTED-MEEK entries alongside OSSH, TLS-OSSH, QUIC-OSSH, UNFRONTED-MEEK, and INPROXY
+        //   (critical for Irancell / strict carriers where fronted Akamai may be throttled).
         if (settings.tunnelProtocolPreset.psiphonProtocols.isNotEmpty()) {
             root.put("LimitTunnelProtocols", JSONArray(settings.tunnelProtocolPreset.psiphonProtocols))
         }
 
-        // Carrier-safe & phone-smooth Go dialer concurrency:
-        // - Racing in parallel with Direct Racer (12 workers): 14 workers (combined 26 Go workers —
-        //   fast establishment without mobile CGNAT SYN-flood drops or CPU/RAM hangs!).
-        // - Running solo (Manual Mode): 20 workers (2x Psiphon default).
+        // Calm, carrier-safe Go dialer concurrency:
+        // Strictly respect multiConnectionEnabled (do not let MUX inflate TunnelPoolSize >= 2)
+        // and keep ConnectionWorkerPoolSize low (16-28) to avoid Iranian mobile CGNAT throttling.
         val effectivePoolSize = if (settings.multiConnectionEnabled) {
             settings.multiConnectionCount.coerceIn(2, 4)
         } else {
             1
         }
         root.put("TunnelPoolSize", effectivePoolSize)
-        val workerPoolSize = when {
-            isParallelRace -> 14
-            effectivePoolSize > 1 -> (effectivePoolSize * 10).coerceIn(20, 28)
-            else -> 20
+        val workerPoolSize = if (effectivePoolSize > 1) {
+            (effectivePoolSize * 10).coerceIn(24, 32)
+        } else {
+            24
         }
         root.put("ConnectionWorkerPoolSize", workerPoolSize)
 
@@ -499,32 +417,6 @@ object PsiphonConfigBuilder {
         return root.toString()
     }
 
-    /**
-     * Builds the dedicated Psiphon configuration for the isolated Non-Auto / Direct Racer (`:vpn_racer`).
-     * Runs with the user's exact Manual/Direct settings (ALL Psiphon protocols natively including
-     * QUIC/UDP, Inproxy WebRTC, OSSH, TLS, MEEK) in its own isolated BoltDB datastore and ports
-     * using a phone-smooth, carrier-safe 12-worker pool so it races live alongside Auto Mode (14 workers)
-     * with ZERO CGNAT flooding or RAM/CPU hangs!
-     */
-    fun buildDirectRacerConfigJson(context: Context, settings: PhoenixSettings): String {
-        val base = buildConfigJson(context, settings, isParallelRace = true)
-        val root = runCatching { JSONObject(base) }.getOrElse { JSONObject() }
-        val racerDir = File(context.filesDir, PSIPHON_RACER_DATA_DIR_NAME).apply { mkdirs() }
-        root.put("DataRootDirectory", racerDir.absolutePath)
-
-        val userSocksPort = settings.localSocksPort.takeIf { it in 1024..65535 } ?: 23080
-        val userHttpPort = settings.localHttpPort.takeIf { it in 1024..65535 && it != userSocksPort } ?: (userSocksPort + 1)
-        val (racerSocks, racerHttp) = resolveRacerPorts(userSocksPort, userHttpPort)
-        root.put("LocalSocksProxyPort", racerSocks)
-        root.put("LocalHttpProxyPort", racerHttp)
-        root.put("EstablishTunnelPausePeriodSeconds", 1)
-        root.put("TunnelPoolSize", 1)
-        root.put("ConnectionWorkerPoolSize", 12)
-        root.put("NetworkLatencyMultiplier", 3.0)
-        root.put("UseIndistinguishableTLS", true)
-        return root.toString()
-    }
-
     private fun prepareHop2DataDirectory(context: Context, targetRegion: String): File {
         val dir = File(context.filesDir, PSIPHON_HOP2_DATA_DIR_NAME)
         val marker = File(dir, ".hop2_region")
@@ -569,7 +461,7 @@ object PsiphonConfigBuilder {
             }
         }
         val hasEmbedded = settings.embeddedServerEntries.trim().isNotEmpty() ||
-            hasBundledServerEntries(context)
+            loadBundledServerEntries(context).isNotBlank()
         val hasCachedDb = listOf(PSIPHON_DATA_DIR_NAME, PSIPHON_FRONTED_DATA_DIR_NAME).any { dirName ->
             File(context.filesDir, dirName).listFiles()?.any { file ->
                 file.isFile && file.name.contains("boltdb", ignoreCase = true) && file.length() > 32_768L
@@ -601,19 +493,14 @@ object PsiphonConfigBuilder {
             if (fpFile.exists() && fpFile.isFile) fpFile.readText(Charsets.UTF_8).trim() else ""
         }.getOrDefault("")
 
-        // Keep BoltDB warm when CDN provider, fronting flags, AND top clean IPs match; if a fresh
-        // scan discovers a brand-new set of clean IPs, refresh psiphon_fronted_cache cleanly so stale
-        // dead fronting IPs from prior sessions are never re-dialed before the fresh clean IPs.
+        // Keep BoltDB warm whenever the CDN provider and fronting mode flags match so Psiphon retains
+        // its learned server tactics & fast endpoints instead of cold-bootstrapping every round.
         val prevParts = previous.split('|')
-        val curParts = fingerprint.split('|')
-        val prevTop2 = prevParts.getOrNull(6).orEmpty().split(',').take(2)
-        val curTop2 = curParts.getOrNull(6).orEmpty().split(',').take(2)
-        val sameTopIps = !settings.ipFrontingEnabled || prevTop2 == curTop2
+        val curParts = modePrefix.split('|')
         val hasWarmOverlap = prevParts.size >= 3 && curParts.size >= 3 &&
             prevParts[0] == curParts[0] &&
             prevParts[1] == curParts[1] &&
-            prevParts[2] == curParts[2] &&
-            sameTopIps
+            prevParts[2] == curParts[2]
 
         if (previous.isNotEmpty() && !hasWarmOverlap) {
             runCatching {
@@ -631,14 +518,8 @@ object PsiphonConfigBuilder {
     }
 
     fun resetPsiphonDataStore(context: Context): Boolean {
-        RestrictedProviderRegistry.clear(context)
         return runCatching {
-            listOf(
-                PSIPHON_DATA_DIR_NAME,
-                PSIPHON_FRONTED_DATA_DIR_NAME,
-                PSIPHON_HOP2_DATA_DIR_NAME,
-                PSIPHON_RACER_DATA_DIR_NAME,
-            ).forEach { dirName ->
+            listOf(PSIPHON_DATA_DIR_NAME, PSIPHON_FRONTED_DATA_DIR_NAME, PSIPHON_HOP2_DATA_DIR_NAME).forEach { dirName ->
                 val dir = File(context.filesDir, dirName)
                 if (dir.exists()) {
                     dir.deleteRecursively()
@@ -665,71 +546,6 @@ object PsiphonConfigBuilder {
         )
     }
 
-    /**
-     * Disk-backed streaming IPC writer (uses device storage instead of heap RAM!):
-     * Streams server entries line-by-line through small bucket files in `cacheDir` directly into
-     * `filesDir/phoenix_ipc/active_server_entries.txt` with a tiny 16 KB buffer.
-     */
-    fun writeIpcPayloadStreaming(
-        context: Context,
-        configJson: String,
-        settings: PhoenixSettings,
-        prioritizedRegions: List<String> = emptyList(),
-        prioritizedServerIps: List<String> = emptyList(),
-    ): IpcPayloadPaths {
-        val dir = File(context.filesDir, IPC_DIR_NAME).apply { mkdirs() }
-        val configFile = File(dir, "active_config.json")
-        val entriesFile = File(dir, "active_server_entries.txt")
-        configFile.writeText(configJson, Charsets.UTF_8)
-        writeEffectiveServerEntriesToFile(
-            context = context,
-            settings = settings,
-            outFile = entriesFile,
-            prioritizedRegions = prioritizedRegions,
-            prioritizedServerIps = prioritizedServerIps,
-        )
-        return IpcPayloadPaths(
-            configFilePath = configFile.absolutePath,
-            serverEntriesFilePath = entriesFile.absolutePath,
-        )
-    }
-
-    fun writeHop2IpcPayloadStreaming(
-        context: Context,
-        configJson: String,
-        settings: PhoenixSettings,
-    ): IpcPayloadPaths {
-        val dir = File(context.filesDir, IPC_DIR_NAME).apply { mkdirs() }
-        val configFile = File(dir, "hop2_config.json")
-        val entriesFile = File(dir, "hop2_server_entries.txt")
-        configFile.writeText(configJson, Charsets.UTF_8)
-        writeRawServerEntriesToFile(context, settings, entriesFile)
-        return IpcPayloadPaths(
-            configFilePath = configFile.absolutePath,
-            serverEntriesFilePath = entriesFile.absolutePath,
-        )
-    }
-
-    fun writeRacerIpcPayloadStreaming(
-        context: Context,
-        configJson: String,
-        settings: PhoenixSettings,
-    ): IpcPayloadPaths {
-        val dir = File(context.filesDir, IPC_DIR_NAME).apply { mkdirs() }
-        val configFile = File(dir, "racer_config.json")
-        val entriesFile = File(dir, "racer_server_entries.txt")
-        configFile.writeText(configJson, Charsets.UTF_8)
-        writeEffectiveServerEntriesToFile(
-            context = context,
-            settings = settings,
-            outFile = entriesFile,
-        )
-        return IpcPayloadPaths(
-            configFilePath = configFile.absolutePath,
-            serverEntriesFilePath = entriesFile.absolutePath,
-        )
-    }
-
     fun writeHop2IpcPayloadFiles(
         context: Context,
         configJson: String,
@@ -746,105 +562,63 @@ object PsiphonConfigBuilder {
         )
     }
 
-    fun writeRacerIpcPayloadFiles(
-        context: Context,
-        configJson: String,
-        serverEntries: String,
-    ): IpcPayloadPaths {
-        val dir = File(context.filesDir, IPC_DIR_NAME).apply { mkdirs() }
-        val configFile = File(dir, "racer_config.json")
-        val entriesFile = File(dir, "racer_server_entries.txt")
-        configFile.writeText(configJson, Charsets.UTF_8)
-        entriesFile.writeText(serverEntries, Charsets.UTF_8)
-        return IpcPayloadPaths(
-            configFilePath = configFile.absolutePath,
-            serverEntriesFilePath = entriesFile.absolutePath,
-        )
-    }
-
-    private fun writeRawServerEntriesToFile(
-        context: Context,
-        settings: PhoenixSettings,
-        outFile: File,
-    ) {
-        outFile.parentFile?.mkdirs()
-        BufferedWriter(OutputStreamWriter(FileOutputStream(outFile, false), Charsets.UTF_8), STREAM_IO_BUFFER_BYTES).use { writer ->
-            var first = true
-            forEachRawServerEntryLine(context, settings) { line ->
-                if (!first) writer.write('\n'.code)
-                writer.write(line)
-                first = false
-            }
-        }
-    }
-
     private data class DecodedServerEntry(
         val prefix: String,
         val json: JSONObject,
     )
 
     /**
-     * Selects a compact, rotating window of up to 12 clean IPs per Akamai server entry while
-     * distributing 100% of ALL discovered clean IPs (whether 1 IP or 100+ IPs!) evenly across
-     * the server pool!
-     *
-     * Why? Writing 100 IPs into EVERY single Akamai entry bloats `active_server_entries.txt` 10x
-     * in RAM/JNI/BoltDB and freezes low-RAM phones. Keeping the top 4 fastest IPs + a rotating
-     * 8-IP slice from the full pool keeps ALL 1..100+ IPs live while keeping the file tiny & instant!
+     * Memory-conscious SoftReference-cached fronting patcher & restricted-provider filter:
+     * keeps heap usage low while ordering unrestricted, lowest-latency entries first.
      */
-    private fun selectEntryFrontingWindow(cleanIps: List<String>, entryIndex: Int): List<String> {
-        if (cleanIps.size <= MAX_FRONTING_IPS_PER_ENTRY) {
-            if (cleanIps.size <= 1) return cleanIps
-            val shift = entryIndex % cleanIps.size
-            return cleanIps.drop(shift) + cleanIps.take(shift)
-        }
-        val topAnchorCount = 4
-        val sliceSize = MAX_FRONTING_IPS_PER_ENTRY - topAnchorCount // 8
-        val result = ArrayList<String>(MAX_FRONTING_IPS_PER_ENTRY)
-        // Rotate the lead anchor among top 4 lowest-ping IPs
-        val leadShift = entryIndex % topAnchorCount
-        for (i in 0 until topAnchorCount) {
-            result.add(cleanIps[(leadShift + i) % topAnchorCount])
-        }
-        // Cycle through ALL remaining IPs (index 4..N-1) across entries so 100% of scanned IPs stay active!
-        val tailCount = cleanIps.size - topAnchorCount
-        val tailStart = (entryIndex * sliceSize) % tailCount
-        for (i in 0 until minOf(sliceSize, tailCount)) {
-            result.add(cleanIps[topAnchorCount + ((tailStart + i) % tailCount)])
-        }
-        return result
-    }
-
-    /**
-     * Disk-backed streaming server-entry patcher & priority ranker:
-     * Reads bundled/user server entries one line at a time, applies Akamai Domain/IP fronting with
-     * a compact rotating 12-IP window per entry, routes lines into 6 temporary priority bucket
-     * files on device storage (`cacheDir`), and concatenates them sequentially into [outFile].
-     *
-     * Peak JVM heap footprint: < 256 KB regardless of server list size or clean IP count!
-     */
-    fun writeEffectiveServerEntriesToFile(
-        context: Context,
+    fun applyFrontingToServerEntries(
+        rawEntries: String,
         settings: PhoenixSettings,
-        outFile: File,
         prioritizedRegions: List<String> = emptyList(),
         prioritizedServerIps: List<String> = emptyList(),
-    ): File {
-        outFile.parentFile?.mkdirs()
-        val restrictedProviderIds = RestrictedProviderRegistry.getRestrictedIds(context)
+        restrictedProviderIds: Set<String> = emptySet(),
+    ): String {
+        val trimmed = rawEntries.trim()
+        if (trimmed.isBlank()) return ""
+
         val explicitRegion = if (settings.isDoubleHopActive) "" else settings.egressRegion.trim().uppercase(Locale.US)
-        val prioritizedRegionSet = HashSet<String>(prioritizedRegions.size + 1).apply {
-            if (explicitRegion.length == 2) add(explicitRegion)
-            prioritizedRegions.forEach { code ->
-                val clean = code.trim().uppercase(Locale.US)
-                if (clean.length == 2) add(clean)
+        val regionRankMap = LinkedHashMap<String, Int>(prioritizedRegions.size + 1)
+        if (explicitRegion.length == 2) {
+            regionRankMap[explicitRegion] = 0
+        }
+        prioritizedRegions.forEach { code ->
+            val clean = code.trim().uppercase(Locale.US)
+            if (clean.length == 2 && clean !in regionRankMap) {
+                regionRankMap[clean] = regionRankMap.size
             }
         }
-        val prioritizedIpSet = HashSet<String>(prioritizedServerIps.size).apply {
-            prioritizedServerIps.forEach { ip ->
-                val clean = ip.trim()
-                if (clean.isNotEmpty()) add(clean)
+        val ipRankMap = LinkedHashMap<String, Int>(prioritizedServerIps.size)
+        prioritizedServerIps.forEach { rawIp ->
+            val cleanIp = rawIp.trim()
+            if (cleanIp.isNotEmpty() && cleanIp !in ipRankMap) {
+                ipRankMap[cleanIp] = ipRankMap.size
             }
+        }
+        val hasPriorityOrder = regionRankMap.isNotEmpty() || ipRankMap.isNotEmpty() || restrictedProviderIds.isNotEmpty()
+
+        fun isRestricted(entry: ParsedServerLine): Boolean {
+            if (restrictedProviderIds.isEmpty()) return false
+            return (entry.providerId.isNotEmpty() && entry.providerId in restrictedProviderIds) ||
+                (entry.frontingProviderId.isNotEmpty() && entry.frontingProviderId in restrictedProviderIds)
+        }
+
+        fun priorityScore(entry: ParsedServerLine): Int {
+            val restrictedPenalty = if (isRestricted(entry)) 500_000 else 0
+            val ipRank = ipRankMap[entry.ipAddress]
+            val regRank = regionRankMap[entry.region]
+            val base = when {
+                explicitRegion.length == 2 && entry.region == explicitRegion && ipRank != null -> ipRank
+                explicitRegion.length == 2 && entry.region == explicitRegion -> 1_000
+                ipRank != null -> 2_000 + ipRank
+                regRank != null -> 10_000 + regRank
+                else -> 50_000
+            }
+            return base + restrictedPenalty
         }
 
         val cleanIps = settings.parsedCleanFrontingIps()
@@ -865,157 +639,185 @@ object PsiphonConfigBuilder {
                 .distinct()
         }
         val meekHost = settings.frontingMeekHost.trim()
+
         val hasExplicitOverride = (settings.domainFrontingEnabled && (settings.frontingEmptySni || sniList.isNotEmpty() || meekHost.isNotBlank())) ||
             (settings.ipFrontingEnabled && cleanIps.isNotEmpty())
-        val applyFronting = (settings.domainFrontingEnabled || settings.ipFrontingEnabled) && hasExplicitOverride
-        val hasPriorityOrder = prioritizedRegionSet.isNotEmpty() || prioritizedIpSet.isNotEmpty() || restrictedProviderIds.isNotEmpty()
 
-        // Fast zero-parse disk copy when neither fronting nor priority re-ordering is needed
-        if (!applyFronting && !hasPriorityOrder) {
-            writeRawServerEntriesToFile(context, settings, outFile)
-            return outFile
+        if (!settings.domainFrontingEnabled && !settings.ipFrontingEnabled) {
+            if (!hasPriorityOrder) return trimmed
+            val parsedDirect = getOrParseEntries(trimmed)
+            if (parsedDirect.isEmpty()) return trimmed
+            return parsedDirect
+                .sortedBy { priorityScore(it) }
+                .joinToString("\n") { it.rawLine }
+        }
+        if (!hasExplicitOverride) {
+            if (!hasPriorityOrder) return trimmed
+            val parsedDirect = getOrParseEntries(trimmed)
+            if (parsedDirect.isEmpty()) return trimmed
+            return parsedDirect
+                .sortedBy { priorityScore(it) }
+                .joinToString("\n") { it.rawLine }
         }
 
-        // 6 disk-backed priority buckets in cacheDir:
-        // 0 = explicit region + verified IP (or explicit region + patched fronted)
-        // 1 = explicit region (other) OR patched Akamai fronted (when region is AUTO)
-        // 2 = verified reachable IP (any region)
-        // 3 = patched Akamai fronted (other region) OR prioritized country
-        // 4 = normal unrestricted server
-        // 5 = dynamically detected carrier-restricted providerID (demoted to very bottom)
-        val bucketCount = 6
-        val bucketDir = File(context.cacheDir, "${STREAM_BUCKET_DIR_NAME}_${System.nanoTime()}").apply { mkdirs() }
-        val bucketFiles = Array(bucketCount) { idx -> File(bucketDir, "b$idx.txt") }
-        val bucketWriters = Array(bucketCount) { idx ->
-            BufferedWriter(OutputStreamWriter(FileOutputStream(bucketFiles[idx], false), Charsets.UTF_8), STREAM_IO_BUFFER_BYTES)
+        val rawParsed = getOrParseEntries(trimmed)
+        if (rawParsed.isEmpty()) return ""
+        val parsed = if (hasPriorityOrder) {
+            rawParsed.sortedBy { priorityScore(it) }
+        } else {
+            rawParsed
         }
-        val bucketHasData = BooleanArray(bucketCount)
 
-        val onlyFrontedRequested = applyFronting &&
-            settings.tunnelProtocolPreset == com.example.model.TunnelProtocolPreset.FRONTED_MEEK
+        val frontedLines = ArrayList<String>(48)
+        val otherLines = ArrayList<String>(parsed.size)
         var frontedEntryIndex = 0
 
-        fun writeToBucket(bucketIdx: Int, line: String) {
-            val w = bucketWriters[bucketIdx]
-            if (bucketHasData[bucketIdx]) w.write('\n'.code)
-            w.write(line)
-            bucketHasData[bucketIdx] = true
+        for (entry in parsed) {
+            // Only patch Akamai-backed fronted entries with Akamai IPs/SNIs; leave BunnyCDN/other
+            // fronted entries untouched so we never corrupt their Host/CDN routing!
+            if (!entry.isAkamaiFronted) {
+                otherLines.add(entry.rawLine)
+                continue
+            }
+            val entryIps = if (cleanIps.size > 1) {
+                val fastWindow = cleanIps.size.coerceAtMost(6)
+                val shift = frontedEntryIndex % fastWindow
+                cleanIps.drop(shift) + cleanIps.take(shift)
+            } else {
+                cleanIps
+            }
+            val chosenSniToken = when {
+                settings.frontingEmptySni -> "EMPTY"
+                sniList.isNotEmpty() -> sniList[frontedEntryIndex % sniList.size]
+                else -> ""
+            }
+            val entryEmptySni = settings.frontingEmptySni || chosenSniToken.equals("EMPTY", ignoreCase = true)
+            val entrySniDomain = if (entryEmptySni) "" else chosenSniToken
+            frontedEntryIndex++
+
+            val jsonCopy = runCatching { JSONObject(entry.jsonText) }.getOrNull()
+            if (jsonCopy == null) {
+                otherLines.add(entry.rawLine)
+                continue
+            }
+            val patched = patchServerEntryJson(
+                json = jsonCopy,
+                domainFrontingEnabled = settings.domainFrontingEnabled,
+                ipFrontingEnabled = settings.ipFrontingEnabled,
+                sniDomain = entrySniDomain,
+                emptySni = entryEmptySni,
+                meekHost = meekHost,
+                cleanIps = entryIps,
+            )
+            frontedLines.add(encodeHexFast(entry.prefix + patched.toString()))
         }
 
-        try {
-            forEachRawServerEntryLine(context, settings) { cleanLine ->
-                val parsed = parseSingleEntryLine(cleanLine)
-                val isRestricted = restrictedProviderIds.isNotEmpty() &&
-                    ((parsed.providerId.isNotEmpty() && parsed.providerId in restrictedProviderIds) ||
-                        (parsed.frontingProviderId.isNotEmpty() && parsed.frontingProviderId in restrictedProviderIds))
+        // CRITICAL: NEVER drop/truncate unfronted server entries! All ~405 embedded entries must stay
+        // intact so countries without Akamai fronted entries (e.g., FR, CA, NL, SE, IT, JP) always retain
+        // 100% of their servers — with verified lowest-latency servers ordered FIRST!
+        val onlyFrontedNeeded = settings.tunnelProtocolPreset == com.example.model.TunnelProtocolPreset.FRONTED_MEEK &&
+            frontedLines.isNotEmpty()
+        val trailingUnfronted = if (onlyFrontedNeeded) emptyList() else otherLines
 
-                if (applyFronting && parsed.isAkamaiFronted && parsed.jsonText.isNotEmpty()) {
-                    val entryIps = selectEntryFrontingWindow(cleanIps, frontedEntryIndex)
-                    val chosenSniToken = when {
-                        settings.frontingEmptySni -> "EMPTY"
-                        sniList.isNotEmpty() -> sniList[frontedEntryIndex % sniList.size]
-                        else -> ""
-                    }
-                    val entryEmptySni = settings.frontingEmptySni || chosenSniToken.equals("EMPTY", ignoreCase = true)
-                    val entrySniDomain = if (entryEmptySni) "" else chosenSniToken
-                    frontedEntryIndex++
-
-                    val jsonCopy = runCatching { JSONObject(parsed.jsonText) }.getOrNull()
-                    if (jsonCopy != null) {
-                        val patched = patchServerEntryJson(
-                            json = jsonCopy,
-                            domainFrontingEnabled = settings.domainFrontingEnabled,
-                            ipFrontingEnabled = settings.ipFrontingEnabled,
-                            sniDomain = entrySniDomain,
-                            emptySni = entryEmptySni,
-                            meekHost = meekHost,
-                            cleanIps = entryIps,
-                        )
-                        val encoded = encodeHexFast(parsed.prefix + patched.toString())
-                        val bucket = when {
-                            explicitRegion.length == 2 && parsed.region == explicitRegion -> 0
-                            explicitRegion.isBlank() -> 1
-                            else -> 3
-                        }
-                        writeToBucket(bucket, encoded)
-                        return@forEachRawServerEntryLine
-                    }
-                }
-
-                if (onlyFrontedRequested && frontedEntryIndex > 0) {
-                    // Keep non-fronted entries out only when Akamai fronted entries exist & preset is strictly FRONTED_MEEK
-                    return@forEachRawServerEntryLine
-                }
-
-                val bucket = when {
-                    isRestricted -> 5
-                    explicitRegion.length == 2 && parsed.region == explicitRegion && parsed.ipAddress in prioritizedIpSet -> 0
-                    explicitRegion.length == 2 && parsed.region == explicitRegion -> 1
-                    parsed.ipAddress in prioritizedIpSet -> 2
-                    parsed.region in prioritizedRegionSet -> 3
-                    else -> 4
-                }
-                writeToBucket(bucket, cleanLine)
-            }
-
-            bucketWriters.forEach { runCatching { it.flush(); it.close() } }
-
-            // Concatenate non-empty disk buckets sequentially into outFile using a tiny 16 KB byte buffer
-            val copyBuf = ByteArray(STREAM_IO_BUFFER_BYTES)
-            FileOutputStream(outFile, false).use { out ->
-                var wroteAny = false
-                for (idx in 0 until bucketCount) {
-                    if (!bucketHasData[idx] || !bucketFiles[idx].exists()) continue
-                    if (wroteAny) out.write('\n'.code)
-                    FileInputStream(bucketFiles[idx]).use { input ->
-                        while (true) {
-                            val n = input.read(copyBuf)
-                            if (n <= 0) break
-                            out.write(copyBuf, 0, n)
-                        }
-                    }
-                    wroteAny = true
-                }
-            }
-        } finally {
-            bucketWriters.forEach { runCatching { it.close() } }
-            runCatching { bucketDir.deleteRecursively() }
+        val sb = StringBuilder(
+            (frontedLines.sumOf { it.length + 1 } + trailingUnfronted.sumOf { it.length + 1 }).coerceAtLeast(4096),
+        )
+        var first = true
+        for (line in frontedLines) {
+            if (!first) sb.append('\n')
+            sb.append(line)
+            first = false
         }
-        return outFile
+        for (line in trailingUnfronted) {
+            if (!first) sb.append('\n')
+            sb.append(line)
+            first = false
+        }
+        return sb.toString()
     }
 
-    private fun parseSingleEntryLine(cleanLine: String): ParsedServerLine {
-        val decoded = decodeServerEntryLine(cleanLine)
-            ?: return ParsedServerLine(cleanLine, false, false, "", "")
-        val capabilities = decoded.json.optJSONArray("capabilities")
-        val isFrontedCapable = decoded.json.has("meekFrontingDomain") ||
-            decoded.json.has("meekFrontingHost") ||
-            (capabilities != null && (0 until capabilities.length()).any { idx ->
-                capabilities.optString(idx).startsWith("FRONTED-", ignoreCase = true)
-            })
-        val domLower = decoded.json.optString("meekFrontingDomain").trim().lowercase(Locale.US)
-        val hostLower = decoded.json.optString("meekFrontingHost").trim().lowercase(Locale.US)
-        val isOtherCdn = domLower.contains("b-cdn.net") || hostLower.contains("b-cdn.net") ||
-            domLower.contains("cloudfront") || domLower.contains("fastly")
-        val isAkamaiFronted = isFrontedCapable && !isOtherCdn &&
-            (domLower.contains("akamai") || hostLower.endsWith(".psiphon3.com") || domLower.isEmpty())
-        val rawMeekHost = decoded.json.optString("meekFrontingHost").trim()
-        val region = decoded.json.optString("region").trim().uppercase(Locale.US)
-        val ipAddress = decoded.json.optString("ipAddress").trim()
-        val providerId = decoded.json.optString("providerID").trim().uppercase(Locale.US)
-        val frontingProviderId = decoded.json.optString("frontingProviderID").trim().uppercase(Locale.US)
-        return ParsedServerLine(
-            rawLine = cleanLine,
-            isFrontedCapable = isFrontedCapable,
-            isAkamaiFronted = isAkamaiFronted,
-            prefix = if (isAkamaiFronted) decoded.prefix else "",
-            jsonText = if (isAkamaiFronted) decoded.json.toString() else "",
-            region = region,
-            ipAddress = ipAddress,
-            providerId = providerId,
-            frontingProviderId = frontingProviderId,
-            meekFrontingHost = rawMeekHost,
-        )
+    private fun getOrParseEntries(trimmed: String): List<ParsedServerLine> {
+        val keyHash = trimmed.hashCode()
+        val keyLen = trimmed.length
+        if (cachedParsedKeyHash == keyHash && cachedParsedKeyLen == keyLen) {
+            cachedParsedEntriesRef?.get()?.let { return it }
+        }
+        val lines = trimmed.lines().mapNotNull { it.trim().takeIf { s -> s.isNotEmpty() } }
+        if (lines.isEmpty()) return emptyList()
+
+        val cores = Runtime.getRuntime().availableProcessors().coerceIn(2, 8)
+        val parsed = if (lines.size < 64) {
+            parseEntryChunk(lines)
+        } else {
+            val chunkSize = ((lines.size + cores - 1) / cores).coerceAtLeast(16)
+            val executor = Executors.newFixedThreadPool(cores) { r ->
+                Thread(r, "phoenix-entry-parse").apply {
+                    isDaemon = true
+                    priority = Thread.NORM_PRIORITY
+                }
+            }
+            try {
+                val tasks = mutableListOf<Callable<List<ParsedServerLine>>>()
+                var idx = 0
+                while (idx < lines.size) {
+                    val sub = lines.subList(idx, (idx + chunkSize).coerceAtMost(lines.size))
+                    tasks.add(Callable { parseEntryChunk(sub) })
+                    idx += chunkSize
+                }
+                val out = ArrayList<ParsedServerLine>(lines.size)
+                for (f in executor.invokeAll(tasks)) {
+                    out.addAll(f.get())
+                }
+                out
+            } finally {
+                runCatching { executor.shutdownNow() }
+            }
+        }
+        cachedParsedKeyHash = keyHash
+        cachedParsedKeyLen = keyLen
+        cachedParsedEntriesRef = java.lang.ref.SoftReference(parsed)
+        return parsed
+    }
+
+    private fun parseEntryChunk(lines: List<String>): List<ParsedServerLine> {
+        val out = ArrayList<ParsedServerLine>(lines.size)
+        for (cleanLine in lines) {
+            val decoded = decodeServerEntryLine(cleanLine)
+            if (decoded == null) {
+                out.add(ParsedServerLine(cleanLine, false, false, "", ""))
+                continue
+            }
+            val capabilities = decoded.json.optJSONArray("capabilities")
+            val isFrontedCapable = decoded.json.has("meekFrontingDomain") ||
+                decoded.json.has("meekFrontingHost") ||
+                (capabilities != null && (0 until capabilities.length()).any { idx ->
+                    capabilities.optString(idx).startsWith("FRONTED-", ignoreCase = true)
+                })
+            val domLower = decoded.json.optString("meekFrontingDomain").trim().lowercase(Locale.US)
+            val hostLower = decoded.json.optString("meekFrontingHost").trim().lowercase(Locale.US)
+            val isOtherCdn = domLower.contains("b-cdn.net") || hostLower.contains("b-cdn.net") ||
+                domLower.contains("cloudfront") || domLower.contains("fastly")
+            val isAkamaiFronted = isFrontedCapable && !isOtherCdn &&
+                (domLower.contains("akamai") || hostLower.endsWith(".psiphon3.com") || domLower.isEmpty())
+            val region = decoded.json.optString("region").trim().uppercase(Locale.US)
+            val ipAddress = decoded.json.optString("ipAddress").trim()
+            val providerId = decoded.json.optString("providerID").trim().uppercase(Locale.US)
+            val frontingProviderId = decoded.json.optString("frontingProviderID").trim().uppercase(Locale.US)
+            out.add(
+                ParsedServerLine(
+                    rawLine = cleanLine,
+                    isFrontedCapable = isFrontedCapable,
+                    isAkamaiFronted = isAkamaiFronted,
+                    prefix = if (isAkamaiFronted) decoded.prefix else "",
+                    jsonText = if (isAkamaiFronted) decoded.json.toString() else "",
+                    region = region,
+                    ipAddress = ipAddress,
+                    providerId = providerId,
+                    frontingProviderId = frontingProviderId,
+                ),
+            )
+        }
+        return out
     }
 
     private fun patchServerEntryJson(

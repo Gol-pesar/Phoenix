@@ -37,6 +37,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -497,343 +499,7 @@ fun TunnelDashboardScreen(
                 }
             }
 
-            // Beginner-Friendly Auto Mode Card (Default ON)
-            Surface(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("auto_mode_card")
-                    .clip(MaterialTheme.shapes.large)
-                    .clickable { requestToggleAutoMode(!settings.autoModeEnabled) },
-                shape = MaterialTheme.shapes.large,
-                color = cs.surfaceContainer,
-                border = BorderStroke(
-                    1.dp,
-                    if (settings.autoModeEnabled) cs.primary.copy(alpha = 0.48f) else cs.outline.copy(alpha = 0.38f),
-                ),
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 13.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(42.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(if (settings.autoModeEnabled) cs.primaryContainer else cs.surfaceContainerHigh),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = PhoenixIcons.AutoAwesome,
-                            contentDescription = strings.autoModeTitle,
-                            tint = if (settings.autoModeEnabled) cs.onPrimaryContainer else cs.onSurfaceVariant,
-                            modifier = Modifier.size(21.dp),
-                        )
-                    }
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(3.dp),
-                    ) {
-                        Text(
-                            text = strings.autoModeTitle,
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = cs.onSurface,
-                        )
-                        Text(
-                            text = if (settings.autoModeEnabled) strings.autoModeSubtitleOn else strings.autoModeSubtitleOff,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = cs.onSurfaceVariant,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = strings.autoModeWaitHint,
-                            style = MaterialTheme.typography.bodySmall.copy(
-                                fontWeight = FontWeight.Bold,
-                                fontStyle = FontStyle.Italic,
-                            ),
-                            color = cs.primary,
-                            modifier = Modifier.testTag("auto_mode_wait_hint"),
-                        )
-                    }
-                    Switch(
-                        checked = settings.autoModeEnabled,
-                        onCheckedChange = requestToggleAutoMode,
-                        modifier = Modifier.testTag("auto_mode_switch"),
-                    )
-                }
-            }
-
-            // Psiphon in Psiphon (Country Lock on Hop 2) Card — right beneath Auto Mode
-            Surface(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("psiphon_in_psiphon_card")
-                    .clip(MaterialTheme.shapes.large)
-                    .clickable { onTogglePsiphonInPsiphon(!settings.psiphonInPsiphonEnabled) },
-                shape = MaterialTheme.shapes.large,
-                color = cs.surfaceContainer,
-                border = BorderStroke(
-                    1.dp,
-                    if (settings.psiphonInPsiphonEnabled) cs.secondary.copy(alpha = 0.50f) else cs.outline.copy(alpha = 0.38f),
-                ),
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 13.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(42.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(if (settings.psiphonInPsiphonEnabled) cs.secondaryContainer else cs.surfaceContainerHigh),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = PhoenixIcons.DoubleHop,
-                            contentDescription = strings.psiphonInPsiphonTitle,
-                            tint = if (settings.psiphonInPsiphonEnabled) cs.onSecondaryContainer else cs.onSurfaceVariant,
-                            modifier = Modifier.size(21.dp),
-                        )
-                    }
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(2.dp),
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            Text(
-                                text = strings.psiphonInPsiphonTitle,
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold,
-                                color = cs.onSurface,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f, fill = false),
-                            )
-                            if (settings.psiphonInPsiphonEnabled) {
-                                Surface(
-                                    shape = RoundedCornerShape(50),
-                                    color = cs.secondaryContainer,
-                                ) {
-                                    Text(
-                                        text = strings.psiphonInPsiphonBadge,
-                                        fontFamily = MonoFontFamily,
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 10.sp,
-                                        color = cs.onSecondaryContainer,
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
-                                    )
-                                }
-                            }
-                        }
-                        Text(
-                            text = if (settings.psiphonInPsiphonEnabled) {
-                                strings.psiphonInPsiphonSubtitleOn
-                            } else {
-                                strings.psiphonInPsiphonSubtitleOff
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = cs.onSurfaceVariant,
-                            maxLines = 3,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    Switch(
-                        checked = settings.psiphonInPsiphonEnabled,
-                        onCheckedChange = onTogglePsiphonInPsiphon,
-                        modifier = Modifier.testTag("psiphon_in_psiphon_switch"),
-                    )
-                }
-            }
-
-            // Psiphon + CloudFlare (CloudFlare Worker Bridge) Card — right beneath Psiphon in Psiphon
-            Surface(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("psiphon_cloudflare_card")
-                    .clip(MaterialTheme.shapes.large)
-                    .clickable { onTogglePsiphonCloudflare(!settings.psiphonCloudflareEnabled) },
-                shape = MaterialTheme.shapes.large,
-                color = cs.surfaceContainer,
-                border = BorderStroke(
-                    1.dp,
-                    if (settings.psiphonCloudflareEnabled) cs.tertiary.copy(alpha = 0.50f) else cs.outline.copy(alpha = 0.38f),
-                ),
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 13.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(42.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(if (settings.psiphonCloudflareEnabled) cs.tertiaryContainer else cs.surfaceContainerHigh),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = PhoenixIcons.DoubleHop,
-                            contentDescription = strings.psiphonCloudflareTitle,
-                            tint = if (settings.psiphonCloudflareEnabled) cs.onTertiaryContainer else cs.onSurfaceVariant,
-                            modifier = Modifier.size(21.dp),
-                        )
-                    }
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(2.dp),
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            Text(
-                                text = strings.psiphonCloudflareTitle,
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold,
-                                color = cs.onSurface,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f, fill = false),
-                            )
-                            if (settings.psiphonCloudflareEnabled) {
-                                Surface(
-                                    shape = RoundedCornerShape(50),
-                                    color = cs.tertiaryContainer,
-                                ) {
-                                    Text(
-                                        text = strings.psiphonCloudflareBadge,
-                                        fontFamily = MonoFontFamily,
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 10.sp,
-                                        color = cs.onTertiaryContainer,
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
-                                    )
-                                }
-                            }
-                        }
-                        Text(
-                            text = if (settings.psiphonCloudflareEnabled) {
-                                strings.psiphonCloudflareSubtitleOn
-                            } else {
-                                strings.psiphonCloudflareSubtitleOff
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = cs.onSurfaceVariant,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    Switch(
-                        checked = settings.psiphonCloudflareEnabled,
-                        onCheckedChange = onTogglePsiphonCloudflare,
-                        modifier = Modifier.testTag("psiphon_cloudflare_switch"),
-                    )
-                }
-            }
-
-            // MUX (Multiplexing) Quick Toggle Card — right beneath Psiphon + CloudFlare
-            Surface(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("mux_card")
-                    .clip(MaterialTheme.shapes.large)
-                    .clickable { onToggleMux(!settings.muxEnabled) },
-                shape = MaterialTheme.shapes.large,
-                color = cs.surfaceContainer,
-                border = BorderStroke(
-                    1.dp,
-                    if (settings.muxEnabled) cs.primary.copy(alpha = 0.45f) else cs.outline.copy(alpha = 0.38f),
-                ),
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 13.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(42.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(if (settings.muxEnabled) cs.primaryContainer else cs.surfaceContainerHigh),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = PhoenixIcons.Hub,
-                            contentDescription = strings.muxTitle,
-                            tint = if (settings.muxEnabled) cs.onPrimaryContainer else cs.onSurfaceVariant,
-                            modifier = Modifier.size(21.dp),
-                        )
-                    }
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(2.dp),
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            Text(
-                                text = strings.muxTitle,
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold,
-                                color = cs.onSurface,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f, fill = false),
-                            )
-                            if (settings.muxEnabled) {
-                                Surface(
-                                    shape = RoundedCornerShape(50),
-                                    color = cs.primaryContainer,
-                                ) {
-                                    Text(
-                                        text = "${strings.muxBadge} ${settings.muxConcurrency}x",
-                                        fontFamily = MonoFontFamily,
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 10.sp,
-                                        color = cs.onPrimaryContainer,
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
-                                    )
-                                }
-                            }
-                        }
-                        Text(
-                            text = if (settings.muxEnabled) strings.muxSubtitleOn else strings.muxSubtitleOff,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = cs.onSurfaceVariant,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    Switch(
-                        checked = settings.muxEnabled,
-                        onCheckedChange = onToggleMux,
-                        modifier = Modifier.testTag("mux_switch"),
-                    )
-                }
-            }
-
-            // Elevated Egress Server Region Selector Card
+            // Primary Country / Egress Region Selector Card — prominent right under Ping
             Surface(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -938,7 +604,77 @@ fun TunnelDashboardScreen(
                 }
             }
 
-            // Glass-Layered Live Traffic Card + Glowing Sparkline
+            // Beginner-Friendly Auto Mode Card (Default ON)
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("auto_mode_card")
+                    .clip(MaterialTheme.shapes.large)
+                    .clickable { requestToggleAutoMode(!settings.autoModeEnabled) },
+                shape = MaterialTheme.shapes.large,
+                color = cs.surfaceContainer,
+                border = BorderStroke(
+                    1.dp,
+                    if (settings.autoModeEnabled) cs.primary.copy(alpha = 0.48f) else cs.outline.copy(alpha = 0.38f),
+                ),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 13.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(42.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(if (settings.autoModeEnabled) cs.primaryContainer else cs.surfaceContainerHigh),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = PhoenixIcons.AutoAwesome,
+                            contentDescription = strings.autoModeTitle,
+                            tint = if (settings.autoModeEnabled) cs.onPrimaryContainer else cs.onSurfaceVariant,
+                            modifier = Modifier.size(21.dp),
+                        )
+                    }
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        Text(
+                            text = strings.autoModeTitle,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = cs.onSurface,
+                        )
+                        Text(
+                            text = if (settings.autoModeEnabled) strings.autoModeSubtitleOn else strings.autoModeSubtitleOff,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = cs.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = strings.autoModeWaitHint,
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                fontWeight = FontWeight.Bold,
+                                fontStyle = FontStyle.Italic,
+                            ),
+                            color = cs.primary,
+                            modifier = Modifier.testTag("auto_mode_wait_hint"),
+                        )
+                    }
+                    Switch(
+                        checked = settings.autoModeEnabled,
+                        onCheckedChange = requestToggleAutoMode,
+                        modifier = Modifier.testTag("auto_mode_switch"),
+                    )
+                }
+            }
+
+            // Glass-Layered Live Traffic Card + Glowing Sparkline (promoted above advanced tunnel modes)
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 shape = MaterialTheme.shapes.large,
@@ -978,6 +714,366 @@ fun TunnelDashboardScreen(
                             .fillMaxWidth()
                             .height(46.dp),
                     )
+                }
+            }
+
+            // Collapsible Advanced Routing & Tunnel Modes (keeps Home Dashboard clean and uncluttered)
+            var showAdvancedModes by remember {
+                mutableStateOf(settings.psiphonInPsiphonEnabled || settings.psiphonCloudflareEnabled)
+            }
+            val advancedModesTitle = when (settings.language) {
+                AppLanguage.FA -> "حالت‌های پیشرفته تونل و مسیریابی"
+                AppLanguage.ZH -> "高级隧道与路由模式"
+                AppLanguage.RU -> "Расширенные режимы туннеля"
+                AppLanguage.EN -> "Advanced Tunnel Modes"
+            }
+            val activeModesSummary = buildList {
+                if (settings.psiphonInPsiphonEnabled) add(strings.psiphonInPsiphonBadge)
+                if (settings.psiphonCloudflareEnabled) add(strings.psiphonCloudflareBadge)
+                if (settings.muxEnabled) add("${strings.muxBadge} ${settings.muxConcurrency}x")
+            }.joinToString(" • ").ifBlank {
+                when (settings.language) {
+                    AppLanguage.FA -> "استاندارد (تک‌پله)"
+                    AppLanguage.ZH -> "标准（单跳）"
+                    AppLanguage.RU -> "Стандартный"
+                    AppLanguage.EN -> "Standard (Single-Hop)"
+                }
+            }
+
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = MaterialTheme.shapes.large,
+                color = cs.surfaceContainer,
+                border = BorderStroke(
+                    1.dp,
+                    if (settings.isDoubleHopActive) cs.secondary.copy(alpha = 0.45f) else cs.outline.copy(alpha = 0.36f),
+                ),
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("advanced_modes_toggle")
+                            .clickable { showAdvancedModes = !showAdvancedModes }
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(cs.surfaceContainerHigh),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = PhoenixIcons.Tune,
+                                contentDescription = advancedModesTitle,
+                                tint = cs.primary,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = advancedModesTitle,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = cs.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = activeModesSummary,
+                                fontFamily = MonoFontFamily,
+                                fontSize = 11.sp,
+                                color = if (settings.isDoubleHopActive) cs.secondary else cs.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Icon(
+                            imageVector = if (showAdvancedModes) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
+                            contentDescription = advancedModesTitle,
+                            tint = cs.onSurfaceVariant,
+                        )
+                    }
+
+                    AnimatedVisibility(visible = showAdvancedModes) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            HorizontalDivider(color = cs.outline.copy(alpha = 0.25f))
+
+                            // Psiphon in Psiphon (Country Lock on Hop 2)
+                            Surface(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("psiphon_in_psiphon_card")
+                                    .clip(MaterialTheme.shapes.medium)
+                                    .clickable { onTogglePsiphonInPsiphon(!settings.psiphonInPsiphonEnabled) },
+                                shape = MaterialTheme.shapes.medium,
+                                color = cs.surfaceContainerHigh.copy(alpha = 0.65f),
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (settings.psiphonInPsiphonEnabled) cs.secondary.copy(alpha = 0.50f) else cs.outline.copy(alpha = 0.24f),
+                                ),
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 11.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(38.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(if (settings.psiphonInPsiphonEnabled) cs.secondaryContainer else cs.surfaceContainer),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(
+                                            imageVector = PhoenixIcons.DoubleHop,
+                                            contentDescription = strings.psiphonInPsiphonTitle,
+                                            tint = if (settings.psiphonInPsiphonEnabled) cs.onSecondaryContainer else cs.onSurfaceVariant,
+                                            modifier = Modifier.size(19.dp),
+                                        )
+                                    }
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            Text(
+                                                text = strings.psiphonInPsiphonTitle,
+                                                style = MaterialTheme.typography.titleSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = cs.onSurface,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false),
+                                            )
+                                            if (settings.psiphonInPsiphonEnabled) {
+                                                Surface(
+                                                    shape = RoundedCornerShape(50),
+                                                    color = cs.secondaryContainer,
+                                                ) {
+                                                    Text(
+                                                        text = strings.psiphonInPsiphonBadge,
+                                                        fontFamily = MonoFontFamily,
+                                                        fontWeight = FontWeight.Bold,
+                                                        fontSize = 10.sp,
+                                                        color = cs.onSecondaryContainer,
+                                                        maxLines = 1,
+                                                        softWrap = false,
+                                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        Text(
+                                            text = if (settings.psiphonInPsiphonEnabled) {
+                                                strings.psiphonInPsiphonSubtitleOn
+                                            } else {
+                                                strings.psiphonInPsiphonSubtitleOff
+                                            },
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = cs.onSurfaceVariant,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    Switch(
+                                        checked = settings.psiphonInPsiphonEnabled,
+                                        onCheckedChange = onTogglePsiphonInPsiphon,
+                                        modifier = Modifier.testTag("psiphon_in_psiphon_switch"),
+                                    )
+                                }
+                            }
+
+                            // Psiphon + CloudFlare (Distinct Cloud Icon)
+                            Surface(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("psiphon_cloudflare_card")
+                                    .clip(MaterialTheme.shapes.medium)
+                                    .clickable { onTogglePsiphonCloudflare(!settings.psiphonCloudflareEnabled) },
+                                shape = MaterialTheme.shapes.medium,
+                                color = cs.surfaceContainerHigh.copy(alpha = 0.65f),
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (settings.psiphonCloudflareEnabled) cs.tertiary.copy(alpha = 0.50f) else cs.outline.copy(alpha = 0.24f),
+                                ),
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 11.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(38.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(if (settings.psiphonCloudflareEnabled) cs.tertiaryContainer else cs.surfaceContainer),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(
+                                            imageVector = PhoenixIcons.CloudUpload,
+                                            contentDescription = strings.psiphonCloudflareTitle,
+                                            tint = if (settings.psiphonCloudflareEnabled) cs.onTertiaryContainer else cs.onSurfaceVariant,
+                                            modifier = Modifier.size(19.dp),
+                                        )
+                                    }
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            Text(
+                                                text = strings.psiphonCloudflareTitle,
+                                                style = MaterialTheme.typography.titleSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = cs.onSurface,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false),
+                                            )
+                                            if (settings.psiphonCloudflareEnabled) {
+                                                Surface(
+                                                    shape = RoundedCornerShape(50),
+                                                    color = cs.tertiaryContainer,
+                                                ) {
+                                                    Text(
+                                                        text = strings.psiphonCloudflareBadge,
+                                                        fontFamily = MonoFontFamily,
+                                                        fontWeight = FontWeight.Bold,
+                                                        fontSize = 10.sp,
+                                                        color = cs.onTertiaryContainer,
+                                                        maxLines = 1,
+                                                        softWrap = false,
+                                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        Text(
+                                            text = if (settings.psiphonCloudflareEnabled) {
+                                                strings.psiphonCloudflareSubtitleOn
+                                            } else {
+                                                strings.psiphonCloudflareSubtitleOff
+                                            },
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = cs.onSurfaceVariant,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    Switch(
+                                        checked = settings.psiphonCloudflareEnabled,
+                                        onCheckedChange = onTogglePsiphonCloudflare,
+                                        modifier = Modifier.testTag("psiphon_cloudflare_switch"),
+                                    )
+                                }
+                            }
+
+                            // MUX (Multiplexing)
+                            Surface(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("mux_card")
+                                    .clip(MaterialTheme.shapes.medium)
+                                    .clickable { onToggleMux(!settings.muxEnabled) },
+                                shape = MaterialTheme.shapes.medium,
+                                color = cs.surfaceContainerHigh.copy(alpha = 0.65f),
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (settings.muxEnabled) cs.primary.copy(alpha = 0.45f) else cs.outline.copy(alpha = 0.24f),
+                                ),
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 11.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(38.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(if (settings.muxEnabled) cs.primaryContainer else cs.surfaceContainer),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(
+                                            imageVector = PhoenixIcons.Hub,
+                                            contentDescription = strings.muxTitle,
+                                            tint = if (settings.muxEnabled) cs.onPrimaryContainer else cs.onSurfaceVariant,
+                                            modifier = Modifier.size(19.dp),
+                                        )
+                                    }
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            Text(
+                                                text = strings.muxTitle,
+                                                style = MaterialTheme.typography.titleSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = cs.onSurface,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false),
+                                            )
+                                            if (settings.muxEnabled) {
+                                                Surface(
+                                                    shape = RoundedCornerShape(50),
+                                                    color = cs.primaryContainer,
+                                                ) {
+                                                    Text(
+                                                        text = "${strings.muxBadge} ${settings.muxConcurrency}x",
+                                                        fontFamily = MonoFontFamily,
+                                                        fontWeight = FontWeight.Bold,
+                                                        fontSize = 10.sp,
+                                                        color = cs.onPrimaryContainer,
+                                                        maxLines = 1,
+                                                        softWrap = false,
+                                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        Text(
+                                            text = if (settings.muxEnabled) strings.muxSubtitleOn else strings.muxSubtitleOff,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = cs.onSurfaceVariant,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    Switch(
+                                        checked = settings.muxEnabled,
+                                        onCheckedChange = onToggleMux,
+                                        modifier = Modifier.testTag("mux_switch"),
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
 

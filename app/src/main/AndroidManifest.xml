@@ -58,11 +58,6 @@
             android:name=".vpn.PhoenixHop2Service"
             android:exported="false"
             android:process=":vpn_hop2" />
-
-        <service
-            android:name=".vpn.PhoenixRacerService"
-            android:exported="false"
-            android:process=":vpn_racer" />
     </application>
 
 </manifest>

@@ -5,13 +5,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
-import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.content.ServiceConnection
 import android.content.pm.ServiceInfo
-import android.os.IBinder
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -47,13 +44,11 @@ import java.io.File
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicReference
 
 class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
 
     companion object {
         const val ACTION_START = "com.example.vpn.ACTION_START"
-        const val ACTION_START_DIRECT_RACE = "com.example.vpn.ACTION_START_DIRECT_RACE"
         const val ACTION_STOP = "com.example.vpn.ACTION_STOP"
         const val ACTION_PAUSE_VPN = "com.example.vpn.ACTION_PAUSE_VPN"
         const val ACTION_RESUME_VPN = "com.example.vpn.ACTION_RESUME_VPN"
@@ -66,12 +61,6 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
 
         private const val NOTIFICATION_CHANNEL_ID = "phoenix_vpn_channel"
         private const val NOTIFICATION_ID = 4201
-    }
-
-    private enum class ActiveEngineWinner {
-        NONE,
-        AUTO_PRIMARY,
-        DIRECT_RACER,
     }
 
     private data class ActiveRunParams(
@@ -105,10 +94,6 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
         val notificationFlagIconEnabled: Boolean = true,
         val frontingSummary: String = "Fronting=OFF",
         val attemptId: Long = 0L,
-        val racerConfigFilePath: String = "",
-        val racerEntriesFilePath: String = "",
-        val raceSessionId: Long = 0L,
-        val keepDirectRacerAlive: Boolean = false,
     ) {
         val isTwoHop: Boolean get() = psiphonCloudflare || psiphonInPsiphon
     }
@@ -128,286 +113,25 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
     @Volatile
     private var activeDpiProxyPort: Int = 0
 
-    @Volatile
-    private var activeRaceSessionId: Long = 0L
-
-    @Volatile
-    private var lastRacerRegion: String = ""
-
-    private val activeWinner = AtomicReference(ActiveEngineWinner.NONE)
     private val isRunning = AtomicBoolean(false)
     private val isRestarting = AtomicBoolean(false)
     private val isConnected = AtomicBoolean(false)
     private val isHop1Connected = AtomicBoolean(false)
     private val isHop2Connected = AtomicBoolean(false)
     private val isHop2Started = AtomicBoolean(false)
-    private val isRacerStarted = AtomicBoolean(false)
-    private val isRacerBound = AtomicBoolean(false)
     private val isGhostStandby = AtomicBoolean(false)
 
     private val listeningSocksPort = AtomicInteger(0)
     private val listeningHttpPort = AtomicInteger(0)
-    private val listeningRacerSocksPort = AtomicInteger(0)
-    private val listeningRacerHttpPort = AtomicInteger(0)
     private val listeningHop2SocksPort = AtomicInteger(0)
     private val listeningHop2HttpPort = AtomicInteger(0)
     private val activeBoundSocksPort = AtomicInteger(0)
-
-    private val racerServiceConnection = object : ServiceConnection {
-        override fun onServiceConnected(name: ComponentName?, service: IBinder?) = Unit
-        override fun onServiceDisconnected(name: ComponentName?) {
-            isRacerBound.set(false)
-        }
-    }
 
     // ---- In-Process Cloudflare Worker WebSocket Bridge for Psiphon + CloudFlare ----
 
     @Volatile
     private var cfBridge: CloudflareWorkerBridge? = null
     private var cfBridgeJob: Job? = null
-
-    // ---- IPC Receiver for Isolated Direct / Non-Auto Racer (`:vpn_racer`) ----
-
-    private val racerReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action != PhoenixVpnIpc.ACTION_RACER_EVENT) return
-            val rsid = intent.getLongExtra(PhoenixVpnIpc.EXTRA_RACE_SESSION_ID, 0L)
-            if (rsid == 0L || rsid != activeRaceSessionId || !isRunning.get()) return
-            if (activeWinner.get() == ActiveEngineWinner.AUTO_PRIMARY) return
-
-            when (intent.getStringExtra(PhoenixVpnIpc.EXTRA_RACER_EVENT_TYPE)) {
-                PhoenixRacerService.EVENT_LOG -> {
-                    val lvl = PhoenixVpnIpc.readLogLevel(intent)
-                    val msg = intent.getStringExtra(PhoenixVpnIpc.EXTRA_LOG_MESSAGE).orEmpty()
-                    if (msg.isNotBlank()) emitLog(lvl, msg)
-                }
-                PhoenixRacerService.EVENT_HANDSHAKE -> {
-                    val step = intent.getIntExtra(PhoenixVpnIpc.EXTRA_HANDSHAKE_PROGRESS, 0)
-                    if (step > 0) {
-                        TunnelStateHolder.updateHandshakeProgress(step)
-                        broadcastTelemetry()
-                    }
-                }
-                PhoenixRacerService.EVENT_AVAILABLE_REGIONS -> {
-                    val regions = intent.getStringArrayListExtra(PhoenixVpnIpc.EXTRA_AVAILABLE_REGIONS).orEmpty()
-                    if (regions.isNotEmpty()) {
-                        TunnelStateHolder.updateRegions(availableRegions = regions)
-                        broadcastTelemetry()
-                    }
-                }
-                PhoenixRacerService.EVENT_PORTS -> {
-                    val sPort = intent.getIntExtra(PhoenixVpnIpc.EXTRA_ACTIVE_SOCKS_PORT, 0)
-                    val hPort = intent.getIntExtra(PhoenixVpnIpc.EXTRA_ACTIVE_HTTP_PORT, 0)
-                    if (sPort > 0) listeningRacerSocksPort.set(sPort)
-                    if (hPort > 0) listeningRacerHttpPort.set(hPort)
-                    if (activeWinner.get() == ActiveEngineWinner.DIRECT_RACER && !activeParams.isTwoHop) {
-                        if (sPort > 0 || hPort > 0) {
-                            TunnelStateHolder.updatePorts(
-                                socksPort = sPort.takeIf { it > 0 },
-                                httpPort = hPort.takeIf { it > 0 },
-                            )
-                            broadcastTelemetry()
-                        }
-                        if (isConnected.get() && !isGhostStandby.get() && sPort > 0) {
-                            val httpPort = listeningRacerHttpPort.get().takeIf { it > 0 } ?: (sPort + 1)
-                            serviceScope.launch {
-                                runCatching { ensureVpnInterfaceActive(activeParams, sPort, httpPort) }
-                                    .onFailure { e -> emitLog(LogLevel.WARN, "[Direct Racer] VPN bind notice: ${e.message}") }
-                            }
-                        }
-                    }
-                }
-                PhoenixRacerService.EVENT_REGION -> {
-                    val region = intent.getStringExtra(PhoenixVpnIpc.EXTRA_CONNECTED_REGION).orEmpty().trim().uppercase()
-                    if (region.isNotBlank()) {
-                        lastRacerRegion = region
-                        if (activeWinner.get() == ActiveEngineWinner.DIRECT_RACER) {
-                            if (activeParams.isTwoHop) {
-                                TunnelStateHolder.updateRegions(hop1Region = region)
-                                broadcastTelemetry()
-                                emitLog(LogLevel.TUNNEL, "[Direct Racer • Hop 1] Entry region: $region")
-                            } else {
-                                TunnelStateHolder.updateRegions(connectedRegion = region)
-                                broadcastTelemetry()
-                                emitLog(LogLevel.TUNNEL, "[Direct Racer] Connected exit region: $region")
-                                val ghost = isGhostStandby.get()
-                                updateNotification(isConnected = !ghost && isConnected.get(), isGhost = ghost)
-                            }
-                        }
-                    }
-                }
-                PhoenixRacerService.EVENT_CLIENT_REGION -> {
-                    val cr = intent.getStringExtra(PhoenixVpnIpc.EXTRA_CLIENT_REGION).orEmpty()
-                    if (cr.isNotBlank()) {
-                        TunnelStateHolder.updateRegions(clientRegion = cr)
-                        broadcastTelemetry()
-                    }
-                }
-                PhoenixRacerService.EVENT_CLIENT_ADDRESS -> {
-                    val ca = intent.getStringExtra(PhoenixVpnIpc.EXTRA_CLIENT_ADDRESS).orEmpty()
-                    if (ca.isNotBlank()) {
-                        TunnelStateHolder.updateRegions(clientAddress = ca)
-                        broadcastTelemetry()
-                    }
-                }
-                PhoenixRacerService.EVENT_BYTES -> {
-                    if (activeWinner.get() == ActiveEngineWinner.DIRECT_RACER && !activeParams.isTwoHop) {
-                        val sent = intent.getLongExtra(PhoenixVpnIpc.EXTRA_BYTES_SENT, 0L)
-                        val recv = intent.getLongExtra(PhoenixVpnIpc.EXTRA_BYTES_RECEIVED, 0L)
-                        TunnelStateHolder.updateBytesTransferred(sent, recv)
-                        broadcastTelemetry()
-                    }
-                }
-                PhoenixRacerService.EVENT_CONNECTING -> {
-                    if (activeWinner.get() == ActiveEngineWinner.DIRECT_RACER) {
-                        isHop1Connected.set(false)
-                        if (!activeParams.isTwoHop) isConnected.set(false)
-                        if (isGhostStandby.get()) {
-                            scheduleGhostDropWatchdog("Ghost Mode killed automatically: Direct Racer disconnected.")
-                            return
-                        }
-                        TunnelStateHolder.updateHop2Connecting(false)
-                        TunnelStateHolder.updateStatus(TunnelStatus.CONNECTING)
-                        broadcastTelemetry()
-                        updateNotification(isConnected = false, isGhost = false)
-                    }
-                }
-                PhoenixRacerService.EVENT_CONNECTED -> {
-                    val wonNow = activeWinner.compareAndSet(ActiveEngineWinner.NONE, ActiveEngineWinner.DIRECT_RACER)
-                    val isDirectWinner = activeWinner.get() == ActiveEngineWinner.DIRECT_RACER
-                    if (!wonNow && !isDirectWinner) {
-                        stopDirectRacerService()
-                        return
-                    }
-                    val (fallbackRacerSocks, fallbackRacerHttp) = PsiphonConfigBuilder.resolveRacerPorts(
-                        activeParams.socksPort,
-                        activeParams.httpPort,
-                    )
-                    val sPort = intent.getIntExtra(PhoenixVpnIpc.EXTRA_ACTIVE_SOCKS_PORT, 0)
-                        .takeIf { it > 0 } ?: listeningRacerSocksPort.get().takeIf { it > 0 } ?: fallbackRacerSocks
-                    val hPort = intent.getIntExtra(PhoenixVpnIpc.EXTRA_ACTIVE_HTTP_PORT, 0)
-                        .takeIf { it > 0 } ?: listeningRacerHttpPort.get().takeIf { it > 0 } ?: fallbackRacerHttp
-                    listeningRacerSocksPort.set(sPort)
-                    listeningRacerHttpPort.set(hPort)
-
-                    if (wonNow) {
-                        emitLog(
-                            LogLevel.TUNNEL,
-                            "Race Winner: Non-Auto / Direct engine connected FIRST (SOCKS :$sPort) — stopping Auto Mode engine.",
-                        )
-                        serviceScope.launch {
-                            tunnelLifecycleMutex.lock()
-                            try {
-                                stopPrimaryPsiphonOnly()
-                            } finally {
-                                tunnelLifecycleMutex.unlock()
-                            }
-                        }
-                    }
-
-                    isHop1Connected.set(true)
-                    if (lastRacerRegion.isNotBlank()) {
-                        if (activeParams.isTwoHop) {
-                            TunnelStateHolder.updateRegions(hop1Region = lastRacerRegion)
-                        } else {
-                            TunnelStateHolder.updateRegions(connectedRegion = lastRacerRegion)
-                        }
-                    }
-
-                    if (activeParams.psiphonCloudflare) {
-                        if (isGhostStandby.get()) {
-                            if (isHop2Connected.get() && cfBridge?.isRunning() == true) {
-                                ghostDropWatchdogJob?.cancel()
-                                ghostDropWatchdogJob = null
-                            }
-                            return
-                        }
-                        if (isHop2Connected.get() && cfBridge?.isRunning() == true) {
-                            isConnected.set(true)
-                            TunnelStateHolder.updateHop2Connecting(false)
-                            TunnelStateHolder.updateStatus(TunnelStatus.CONNECTED)
-                            broadcastTelemetry()
-                            updateNotification(isConnected = true, isGhost = false)
-                            return
-                        }
-                        TunnelStateHolder.updateHop2Connecting(true)
-                        TunnelStateHolder.updateStatus(TunnelStatus.CONNECTING)
-                        broadcastTelemetry()
-                        emitLog(LogLevel.TUNNEL, "[Direct Racer • Hop 1] Connected! Starting CloudFlare Worker bridge over 127.0.0.1:$sPort…")
-                        startCloudflareBridge(sPort)
-                        return
-                    }
-
-                    if (activeParams.psiphonInPsiphon) {
-                        if (isGhostStandby.get()) {
-                            if (isHop2Connected.get()) {
-                                ghostDropWatchdogJob?.cancel()
-                                ghostDropWatchdogJob = null
-                            }
-                            return
-                        }
-                        if (isHop2Connected.get()) {
-                            isConnected.set(true)
-                            TunnelStateHolder.updateHop2Connecting(false)
-                            TunnelStateHolder.updateStatus(TunnelStatus.CONNECTED)
-                            broadcastTelemetry()
-                            updateNotification(isConnected = true, isGhost = false)
-                            return
-                        }
-                        TunnelStateHolder.updateHop2Connecting(true)
-                        TunnelStateHolder.updateStatus(TunnelStatus.CONNECTING)
-                        broadcastTelemetry()
-                        emitLog(
-                            LogLevel.TUNNEL,
-                            "[Direct Racer • Hop 1] Connected! Launching Hop 2 Psiphon (:vpn_hop2) via 127.0.0.1:$hPort…",
-                        )
-                        startHop2PsiphonService(hPort)
-                        return
-                    }
-
-                    isConnected.set(true)
-                    ghostDropWatchdogJob?.cancel()
-                    ghostDropWatchdogJob = null
-                    TunnelStateHolder.updatePorts(socksPort = sPort, httpPort = hPort)
-                    if (isGhostStandby.get()) {
-                        TunnelStateHolder.updateStatus(TunnelStatus.GHOST_STANDBY)
-                        broadcastTelemetry()
-                        updateNotification(isConnected = false, isGhost = true)
-                        return
-                    }
-                    TunnelStateHolder.updateStatus(TunnelStatus.CONNECTED)
-                    broadcastTelemetry()
-                    updateNotification(isConnected = true, isGhost = false)
-                    serviceScope.launch {
-                        runCatching { ensureVpnInterfaceActive(activeParams, sPort, hPort) }
-                            .onFailure { e -> emitLog(LogLevel.WARN, "[Direct Racer] VPN bind notice: ${e.message}") }
-                    }
-                }
-                PhoenixRacerService.EVENT_ERROR -> {
-                    val err = intent.getStringExtra(PhoenixVpnIpc.EXTRA_LAST_ERROR).orEmpty()
-                    emitLog(LogLevel.WARN, "[Direct Racer] Notice: $err")
-                    if (activeWinner.get() == ActiveEngineWinner.DIRECT_RACER) {
-                        if (isGhostStandby.get()) {
-                            stopTunnelAndSelf("Ghost Mode killed automatically due to Direct Racer error: $err")
-                        } else {
-                            TunnelStateHolder.updateStatus(TunnelStatus.ERROR, err)
-                            broadcastTelemetry()
-                        }
-                    }
-                }
-                PhoenixRacerService.EVENT_EXITING -> {
-                    isRacerStarted.set(false)
-                    if (activeWinner.get() == ActiveEngineWinner.DIRECT_RACER) {
-                        if (isGhostStandby.get()) {
-                            scheduleGhostDropWatchdog("Ghost Mode killed automatically: Direct Racer exited.")
-                        } else if (isRunning.get() && !isRestarting.get()) {
-                            stopTunnelAndSelf("Direct Racer Psiphon core exited.")
-                        }
-                    }
-                }
-            }
-        }
-    }
 
     // ---- IPC Receiver for Isolated Hop 2 Psiphon Service (`:vpn_hop2`) ----
 
@@ -517,12 +241,6 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
             IntentFilter(PhoenixVpnIpc.ACTION_HOP2_EVENT),
             ContextCompat.RECEIVER_NOT_EXPORTED,
         )
-        ContextCompat.registerReceiver(
-            this,
-            racerReceiver,
-            IntentFilter(PhoenixVpnIpc.ACTION_RACER_EVENT),
-            ContextCompat.RECEIVER_NOT_EXPORTED,
-        )
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -572,19 +290,11 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
                         hop2ConfigFilePath = hop2Cfg.ifBlank { activeParams.hop2ConfigFilePath },
                         hop2EntriesFilePath = hop2Entries.ifBlank { activeParams.hop2EntriesFilePath },
                     )
-                    val hop1Http = if (activeWinner.get() == ActiveEngineWinner.DIRECT_RACER) {
-                        val (_, fallbackRacerHttp) = PsiphonConfigBuilder.resolveRacerPorts(
-                            activeParams.socksPort,
-                            activeParams.httpPort,
-                        )
-                        listeningRacerHttpPort.get().takeIf { it > 0 } ?: fallbackRacerHttp
-                    } else {
-                        val (_, fallbackHop1Http) = PsiphonConfigBuilder.resolveHop1InternalPorts(
-                            activeParams.socksPort,
-                            activeParams.httpPort,
-                        )
-                        listeningHttpPort.get().takeIf { it > 0 } ?: fallbackHop1Http
-                    }
+                    val (_, fallbackHop1Http) = PsiphonConfigBuilder.resolveHop1InternalPorts(
+                        activeParams.socksPort,
+                        activeParams.httpPort,
+                    )
+                    val hop1Http = listeningHttpPort.get().takeIf { it > 0 } ?: fallbackHop1Http
                     isHop2Connected.set(false)
                     isHop2Started.set(false)
                     TunnelStateHolder.updateHop2Connecting(true)
@@ -611,30 +321,13 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
             }
             ACTION_RECONNECT -> {
                 serviceScope.launch {
-                    if (activeWinner.get() == ActiveEngineWinner.DIRECT_RACER) {
-                        emitLog(LogLevel.INFO, "Reconnecting Direct Racer Psiphon tunnel…")
-                        runCatching {
-                            startService(
-                                Intent(this@PhoenixVpnService, PhoenixRacerService::class.java).apply {
-                                    action = PhoenixRacerService.ACTION_RECONNECT_RACER
-                                },
-                            )
-                        }
-                    } else {
-                        emitLog(LogLevel.INFO, "Reconnecting Psiphon tunnel…")
-                        try {
-                            psiphonTunnel?.reconnectPsiphon()
-                        } catch (e: Exception) {
-                            emitLog(LogLevel.ERROR, "Reconnect failed: ${e.message}")
-                        }
+                    emitLog(LogLevel.INFO, "Reconnecting Psiphon tunnel…")
+                    try {
+                        psiphonTunnel?.reconnectPsiphon()
+                    } catch (e: Exception) {
+                        emitLog(LogLevel.ERROR, "Reconnect failed: ${e.message}")
                     }
                 }
-                return START_STICKY
-            }
-            ACTION_START_DIRECT_RACE -> {
-                val params = extractRunParams(intent)
-                promoteToForeground(isConnected = false, isGhost = false)
-                startDirectRaceOnlyAsync(params)
                 return START_STICKY
             }
             else -> {
@@ -688,10 +381,6 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
             notificationFlagIconEnabled = intent.getBooleanExtra(PhoenixVpnIpc.EXTRA_NOTIFICATION_FLAG_ICON, true),
             frontingSummary = intent.getStringExtra(PhoenixVpnIpc.EXTRA_FRONTING_SUMMARY) ?: "Fronting=OFF",
             attemptId = PhoenixVpnIpc.readAttemptId(intent),
-            racerConfigFilePath = intent.getStringExtra(PhoenixVpnIpc.EXTRA_RACER_CONFIG_FILE_PATH).orEmpty(),
-            racerEntriesFilePath = intent.getStringExtra(PhoenixVpnIpc.EXTRA_RACER_ENTRIES_FILE_PATH).orEmpty(),
-            raceSessionId = intent.getLongExtra(PhoenixVpnIpc.EXTRA_RACE_SESSION_ID, 0L),
-            keepDirectRacerAlive = intent.getBooleanExtra(PhoenixVpnIpc.EXTRA_KEEP_DIRECT_RACER_ALIVE, false),
         )
     }
 
@@ -703,79 +392,12 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
         }.getOrDefault("")
     }
 
-    /**
-     * Launches ONLY the isolated Non-Auto / Direct Racer (`:vpn_racer`) at t = 0ms so it races
-     * immediately while Auto Mode is preparing/scanning Engine 2 in parallel!
-     */
-    private fun startDirectRaceOnlyAsync(params: ActiveRunParams) {
-        serviceScope.launch {
-            tunnelLifecycleMutex.lock()
-            try {
-                if (isRunning.get() || psiphonTunnel != null || isRacerStarted.get()) {
-                    isRestarting.set(true)
-                    stopTunnelCoreOnly()
-                }
-                isRunning.set(true)
-                isRestarting.set(false)
-                isGhostStandby.set(false)
-                ghostDropWatchdogJob?.cancel()
-                ghostDropWatchdogJob = null
-                activeParams = params
-                activeRaceSessionId = params.raceSessionId
-                activeWinner.set(ActiveEngineWinner.NONE)
-                lastRacerRegion = ""
-                isConnected.set(false)
-                isHop1Connected.set(false)
-                isHop2Connected.set(false)
-                isHop2Started.set(false)
-                listeningSocksPort.set(0)
-                listeningHttpPort.set(0)
-                listeningRacerSocksPort.set(0)
-                listeningRacerHttpPort.set(0)
-                listeningHop2SocksPort.set(0)
-                listeningHop2HttpPort.set(0)
-                TunnelStateHolder.resetSessionCounters()
-                TunnelStateHolder.updateLanIp(NetworkUtils.detectLanIpv4Address())
-                TunnelStateHolder.updateStatus(TunnelStatus.CONNECTING)
-                broadcastTelemetry()
-
-                if (params.hasBootstrapServers && params.racerConfigFilePath.isNotBlank()) {
-                    startDirectRacerService(params)
-                }
-            } finally {
-                tunnelLifecycleMutex.unlock()
-            }
-        }
-    }
-
     private fun startTunnelAsync(params: ActiveRunParams) {
         serviceScope.launch {
             tunnelLifecycleMutex.lock()
             try {
-                // If the parallel Direct Racer ALREADY won this exact Auto Mode session, do NOT disturb it!
-                if (params.keepDirectRacerAlive &&
-                    params.raceSessionId != 0L &&
-                    params.raceSessionId == activeRaceSessionId &&
-                    activeWinner.get() == ActiveEngineWinner.DIRECT_RACER &&
-                    (isConnected.get() || isHop1Connected.get())
-                ) {
-                    activeParams = activeParams.copy(attemptId = params.attemptId)
-                    broadcastTelemetry()
-                    emitLog(LogLevel.INFO, "Direct Racer already connected on this session; skipping Auto engine launch.")
-                    return@launch
-                }
-
-                val preserveLiveRacer = params.keepDirectRacerAlive &&
-                    params.raceSessionId != 0L &&
-                    params.raceSessionId == activeRaceSessionId &&
-                    isRacerStarted.get() &&
-                    activeWinner.get() == ActiveEngineWinner.NONE
-
                 val wasRunning = isRunning.get() || psiphonTunnel != null
-                if (preserveLiveRacer) {
-                    isRestarting.set(true)
-                    stopPrimaryPsiphonOnly()
-                } else if (wasRunning) {
+                if (wasRunning) {
                     isRestarting.set(true)
                     emitLog(LogLevel.INFO, "Switching Phoenix tunnel to updated strategy…")
                     stopTunnelCoreOnly()
@@ -787,22 +409,15 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
                 ghostDropWatchdogJob?.cancel()
                 ghostDropWatchdogJob = null
                 activeParams = params
-                if (!preserveLiveRacer) {
-                    activeRaceSessionId = params.raceSessionId
-                    activeWinner.set(ActiveEngineWinner.NONE)
-                    lastRacerRegion = ""
-                    isHop2Connected.set(false)
-                    isHop2Started.set(false)
-                    listeningRacerSocksPort.set(0)
-                    listeningRacerHttpPort.set(0)
-                    listeningHop2SocksPort.set(0)
-                    listeningHop2HttpPort.set(0)
-                    TunnelStateHolder.resetSessionCounters()
-                }
                 isConnected.set(false)
                 isHop1Connected.set(false)
+                isHop2Connected.set(false)
+                isHop2Started.set(false)
                 listeningSocksPort.set(0)
                 listeningHttpPort.set(0)
+                listeningHop2SocksPort.set(0)
+                listeningHop2HttpPort.set(0)
+                TunnelStateHolder.resetSessionCounters()
                 TunnelStateHolder.updateLanIp(NetworkUtils.detectLanIpv4Address())
                 TunnelStateHolder.updateStatus(TunnelStatus.CONNECTING)
                 broadcastTelemetry()
@@ -817,14 +432,9 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
                     params.psiphonCloudflare -> "Hop1=AUTO -> CloudFlare"
                     else -> "Region=${params.egressRegion.ifBlank { "AUTO" }}"
                 }
-                val raceTag = if (preserveLiveRacer || (params.keepDirectRacerAlive && params.racerConfigFilePath.isNotBlank())) {
-                    " | ParallelRace=Auto||Direct"
-                } else {
-                    ""
-                }
                 emitLog(
                     LogLevel.INFO,
-                    "Starting Phoenix ($modeTag) | $regionSummary | Anti-DPI=${params.dpiEvasionMode.name} | ${params.frontingSummary}$raceTag",
+                    "Starting Phoenix ($modeTag) | $regionSummary | Anti-DPI=${params.dpiEvasionMode.name} | ${params.frontingSummary}",
                 )
 
                 if (!params.hasBootstrapServers) {
@@ -852,10 +462,6 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
                     return@launch
                 }
 
-                if (!preserveLiveRacer && params.keepDirectRacerAlive && params.racerConfigFilePath.isNotBlank()) {
-                    startDirectRacerService(params)
-                }
-
                 // Launch Anti-DPI Fragmentation Proxy when enabled (or Multi-Profile Race is active) and no custom external upstream proxy is configured
                 if ((params.dpiEvasionMode != DpiEvasionMode.OFF || params.dpiMultiRace) && !params.upstreamEnabled) {
                     val proxy = PhoenixDpiEvasionProxy(
@@ -872,83 +478,30 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
                     activeDpiProxyPort = 0
                 }
 
+                val serverEntries = readFileText(params.serverEntriesFilePath)
                 val tunnel = PsiphonTunnel.newPsiphonTunnel(this@PhoenixVpnService)
                 tunnel.setVpnMode(true)
                 psiphonTunnel = tunnel
 
-                tunnel.startTunneling(readFileText(params.serverEntriesFilePath))
+                tunnel.startTunneling(serverEntries)
             } catch (e: Exception) {
                 val msg = e.message ?: e.javaClass.simpleName
                 emitLog(LogLevel.ERROR, "Failed to start Psiphon tunnel: $msg")
-                if (activeWinner.get() != ActiveEngineWinner.DIRECT_RACER) {
-                    TunnelStateHolder.updateStatus(TunnelStatus.ERROR, msg)
-                    broadcastTelemetry()
-                    isRunning.set(false)
-                    isRestarting.set(false)
-                    isConnected.set(false)
-                    stopDpiProxy()
-                    stopDirectRacerService()
-                    stopCloudflareBridge()
-                    stopHop2PsiphonService()
-                    closeVpnInterface()
-                    stopForegroundCompat()
-                    stopSelf()
-                }
+                TunnelStateHolder.updateStatus(TunnelStatus.ERROR, msg)
+                broadcastTelemetry()
+                isRunning.set(false)
+                isRestarting.set(false)
+                isConnected.set(false)
+                stopDpiProxy()
+                stopCloudflareBridge()
+                stopHop2PsiphonService()
+                closeVpnInterface()
+                stopForegroundCompat()
+                stopSelf()
             } finally {
                 tunnelLifecycleMutex.unlock()
             }
         }
-    }
-
-    private fun startDirectRacerService(params: ActiveRunParams) {
-        if (params.racerConfigFilePath.isBlank() || params.raceSessionId == 0L) return
-        isRacerStarted.set(true)
-        if (!isRacerBound.get()) {
-            val bindIntent = Intent(this, PhoenixRacerService::class.java)
-            val bound = runCatching {
-                bindService(bindIntent, racerServiceConnection, Context.BIND_AUTO_CREATE or Context.BIND_IMPORTANT)
-            }.getOrDefault(false)
-            isRacerBound.set(bound)
-        }
-        val intent = Intent(this, PhoenixRacerService::class.java).apply {
-            action = PhoenixRacerService.ACTION_START_RACER
-            putExtra(PhoenixVpnIpc.EXTRA_RACER_CONFIG_FILE_PATH, params.racerConfigFilePath)
-            putExtra(PhoenixVpnIpc.EXTRA_RACER_ENTRIES_FILE_PATH, params.racerEntriesFilePath)
-            putExtra(PhoenixVpnIpc.EXTRA_RACE_SESSION_ID, params.raceSessionId)
-            putExtra(PhoenixVpnIpc.EXTRA_DPI_EVASION_MODE, params.dpiEvasionMode.key)
-            putExtra(PhoenixVpnIpc.EXTRA_DPI_FRAGMENT_SIZE, params.dpiFragmentSize)
-            putExtra(PhoenixVpnIpc.EXTRA_DPI_JITTER_MS, params.dpiJitterMs)
-            putExtra(PhoenixVpnIpc.EXTRA_UPSTREAM_ENABLED, params.upstreamEnabled)
-            putExtra(PhoenixVpnIpc.EXTRA_PSIPHON_IN_PSIPHON, params.psiphonInPsiphon)
-            putExtra(PhoenixVpnIpc.EXTRA_PSIPHON_CLOUDFLARE, params.psiphonCloudflare)
-        }
-        runCatching { startService(intent) }.onFailure { e ->
-            isRacerStarted.set(false)
-            emitLog(LogLevel.WARN, "[Direct Racer] Could not launch parallel Direct engine: ${e.message}")
-        }
-    }
-
-    private fun stopDirectRacerService() {
-        isRacerStarted.set(false)
-        listeningRacerSocksPort.set(0)
-        listeningRacerHttpPort.set(0)
-        if (isRacerBound.compareAndSet(true, false)) {
-            runCatching { unbindService(racerServiceConnection) }
-        }
-        val intent = Intent(this, PhoenixRacerService::class.java).apply {
-            action = PhoenixRacerService.ACTION_STOP_RACER
-        }
-        runCatching { startService(intent) }
-        runCatching { stopService(Intent(this, PhoenixRacerService::class.java)) }
-    }
-
-    private fun stopPrimaryPsiphonOnly() {
-        listeningSocksPort.set(0)
-        listeningHttpPort.set(0)
-        val existing = psiphonTunnel
-        psiphonTunnel = null
-        runCatching { existing?.stop() }
-        stopDpiProxy()
     }
 
     private fun startHop2PsiphonService(hop1HttpPort: Int, forceRestart: Boolean = false) {
@@ -1145,6 +698,13 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
             .addDnsServer("10.10.0.1")
             .addDnsServer("1.1.1.1")
             .apply {
+                // Capture IPv6 default route into TUN so dual-stack LTE/5G carriers never leak IPv6
+                // outside the VPN (PhoenixTun2Socks immediately returns ICMPv6 Unreachable so apps
+                // fall back cleanly to tunneled IPv4 with zero Happy Eyeballs stalls).
+                runCatching {
+                    addAddress("fd00:10:10::2", 128)
+                    addRoute("::", 0)
+                }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     setMetered(false)
                 }
@@ -1216,9 +776,7 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
         serviceScope.launch {
             tunnelLifecycleMutex.lock()
             try {
-                val hasActiveCore = psiphonTunnel != null ||
-                    (activeWinner.get() == ActiveEngineWinner.DIRECT_RACER && isRacerStarted.get())
-                if (!isRunning.get() || !hasActiveCore) {
+                if (!isRunning.get() || psiphonTunnel == null) {
                     isGhostStandby.set(false)
                     stopTunnelCoreOnly()
                     TunnelStateHolder.updateStatus(TunnelStatus.DISCONNECTED)
@@ -1246,9 +804,7 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
         serviceScope.launch {
             tunnelLifecycleMutex.lock()
             try {
-                val hasActiveCore = psiphonTunnel != null ||
-                    (activeWinner.get() == ActiveEngineWinner.DIRECT_RACER && isRacerStarted.get())
-                if (!isRunning.get() || !hasActiveCore) {
+                if (!isRunning.get() || psiphonTunnel == null) {
                     isGhostStandby.set(false)
                     TunnelStateHolder.updateStatus(TunnelStatus.DISCONNECTED)
                     broadcastTelemetry()
@@ -1260,17 +816,15 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
                 ghostDropWatchdogJob?.cancel()
                 ghostDropWatchdogJob = null
                 if (isConnected.get()) {
-                    val socksPort = when {
-                        activeParams.isTwoHop -> listeningHop2SocksPort.get().takeIf { it > 0 } ?: activeParams.socksPort
-                        activeWinner.get() == ActiveEngineWinner.DIRECT_RACER ->
-                            listeningRacerSocksPort.get().takeIf { it > 0 } ?: activeParams.socksPort
-                        else -> listeningSocksPort.get().takeIf { it > 0 } ?: activeParams.socksPort
+                    val socksPort = if (activeParams.isTwoHop) {
+                        listeningHop2SocksPort.get().takeIf { it > 0 } ?: activeParams.socksPort
+                    } else {
+                        listeningSocksPort.get().takeIf { it > 0 } ?: activeParams.socksPort
                     }
-                    val httpPort = when {
-                        activeParams.isTwoHop -> listeningHop2HttpPort.get().takeIf { it > 0 } ?: activeParams.httpPort
-                        activeWinner.get() == ActiveEngineWinner.DIRECT_RACER ->
-                            listeningRacerHttpPort.get().takeIf { it > 0 } ?: activeParams.httpPort
-                        else -> listeningHttpPort.get().takeIf { it > 0 } ?: activeParams.httpPort
+                    val httpPort = if (activeParams.isTwoHop) {
+                        listeningHop2HttpPort.get().takeIf { it > 0 } ?: activeParams.httpPort
+                    } else {
+                        listeningHttpPort.get().takeIf { it > 0 } ?: activeParams.httpPort
                     }
                     try {
                         ensureVpnInterfaceActive(activeParams, socksPort, httpPort)
@@ -1304,21 +858,18 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
         isConnected.set(false)
         isHop1Connected.set(false)
         isGhostStandby.set(false)
-        activeWinner.set(ActiveEngineWinner.NONE)
-        activeRaceSessionId = 0L
-        lastRacerRegion = ""
         ghostDropWatchdogJob?.cancel()
         ghostDropWatchdogJob = null
         listeningSocksPort.set(0)
         listeningHttpPort.set(0)
-        listeningRacerSocksPort.set(0)
-        listeningRacerHttpPort.set(0)
         listeningHop2SocksPort.set(0)
         listeningHop2HttpPort.set(0)
         stopCloudflareBridge()
         stopHop2PsiphonService()
-        stopDirectRacerService()
-        stopPrimaryPsiphonOnly()
+        val existing = psiphonTunnel
+        psiphonTunnel = null
+        runCatching { existing?.stop() }
+        stopDpiProxy()
         closeVpnInterface()
     }
 
@@ -1366,7 +917,6 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
 
     override fun onDestroy() {
         runCatching { unregisterReceiver(hop2Receiver) }
-        runCatching { unregisterReceiver(racerReceiver) }
         stopTunnelCoreOnly()
         serviceScope.cancel()
         super.onDestroy()
@@ -1434,39 +984,17 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
         }
     }
 
-    private val suppressedSkipCount = AtomicInteger(0)
-    @Volatile
-    private var lastSkipSummaryEmitMs: Long = 0L
-
     override fun onDiagnosticMessage(message: String) {
-        // Dynamically learn carrier-restricted provider IDs and suppress repeated SkipServerEntry
-        // Binder IPC broadcast floods (which previously fired 100+ cross-process broadcasts/sec!).
-        if (message.startsWith("SkipServerEntry:")) {
-            val restrictedId = RestrictedProviderRegistry.extractRestrictedProviderId(message)
-            if (restrictedId != null) {
-                val isNewlyDiscovered = RestrictedProviderRegistry.recordRestrictedId(applicationContext, restrictedId)
-                if (isNewlyDiscovered) {
-                    emitLog(
-                        LogLevel.INFO,
-                        "Auto-filtered restricted provider ID $restrictedId (will prioritize unrestricted servers).",
-                    )
-                    return
-                }
-            }
-            val count = suppressedSkipCount.incrementAndGet()
-            val now = System.currentTimeMillis()
-            if (count == 1 || now - lastSkipSummaryEmitMs >= 3_500L) {
-                val batch = suppressedSkipCount.getAndSet(0)
-                lastSkipSummaryEmitMs = now
-                if (batch > 1) {
-                    emitLog(LogLevel.INFO, "Skipped $batch carrier-restricted server entries (dialing unrestricted pool)…")
-                } else {
-                    emitLog(LogLevel.INFO, message)
-                }
+        if (message.startsWith("SkipServerEntry:", ignoreCase = true)) {
+            val newlyRecorded = RestrictedProviderRegistry.recordFromDiagnostic(applicationContext, message)
+            if (newlyRecorded != null) {
+                emitLog(
+                    LogLevel.INFO,
+                    "Detected carrier-restricted provider $newlyRecorded — deprioritized for faster future connects.",
+                )
             }
             return
         }
-
         when {
             message.startsWith("ClientRegion:") ||
                 message.startsWith("Homepage:") ||
@@ -1506,7 +1034,6 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
     }
 
     override fun onListeningSocksProxyPort(port: Int) {
-        if (activeWinner.get() == ActiveEngineWinner.DIRECT_RACER) return
         listeningSocksPort.set(port)
         if (activeParams.isTwoHop) {
             emitLog(LogLevel.INFO, "[Hop 1] Internal SOCKS5 bridge listening on 127.0.0.1:$port")
@@ -1529,7 +1056,6 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
     }
 
     override fun onListeningHttpProxyPort(port: Int) {
-        if (activeWinner.get() == ActiveEngineWinner.DIRECT_RACER) return
         listeningHttpPort.set(port)
         if (activeParams.isTwoHop) {
             emitLog(LogLevel.INFO, "[Hop 1] Internal HTTP bridge listening on 127.0.0.1:$port")
@@ -1568,7 +1094,6 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
     }
 
     override fun onConnecting() {
-        if (activeWinner.get() == ActiveEngineWinner.DIRECT_RACER) return
         isHop1Connected.set(false)
         if (!activeParams.isTwoHop) {
             isConnected.set(false)
@@ -1585,17 +1110,6 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
     }
 
     override fun onConnected() {
-        val wonNow = activeWinner.compareAndSet(ActiveEngineWinner.NONE, ActiveEngineWinner.AUTO_PRIMARY)
-        val isAutoWinner = activeWinner.get() == ActiveEngineWinner.AUTO_PRIMARY
-        if (!wonNow && !isAutoWinner) {
-            // Direct Racer already won; ignore late callback from primary tunnel being stopped.
-            return
-        }
-        if (wonNow && isRacerStarted.get()) {
-            emitLog(LogLevel.TUNNEL, "Race Winner: Auto Mode engine connected FIRST — stopping Direct Racer.")
-            stopDirectRacerService()
-        }
-
         isHop1Connected.set(true)
         if (activeParams.psiphonCloudflare) {
             if (isGhostStandby.get()) {
@@ -1683,7 +1197,6 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
     }
 
     override fun onConnectedServerRegion(region: String) {
-        if (activeWinner.get() == ActiveEngineWinner.DIRECT_RACER) return
         if (activeParams.isTwoHop) {
             TunnelStateHolder.updateRegions(hop1Region = region)
             broadcastTelemetry()
@@ -1698,20 +1211,17 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
     }
 
     override fun onClientRegion(region: String) {
-        if (activeWinner.get() == ActiveEngineWinner.DIRECT_RACER) return
         TunnelStateHolder.updateHandshakeProgress(2)
         TunnelStateHolder.updateRegions(clientRegion = region)
         broadcastTelemetry()
     }
 
     override fun onClientAddress(address: String) {
-        if (activeWinner.get() == ActiveEngineWinner.DIRECT_RACER) return
         TunnelStateHolder.updateRegions(clientAddress = address)
         broadcastTelemetry()
     }
 
     override fun onBytesTransferred(sent: Long, received: Long) {
-        if (activeWinner.get() == ActiveEngineWinner.DIRECT_RACER) return
         if (!activeParams.isTwoHop) {
             TunnelStateHolder.updateBytesTransferred(sent, received)
             broadcastTelemetry()
@@ -1719,7 +1229,6 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
     }
 
     override fun onStartedWaitingForNetworkConnectivity() {
-        if (activeWinner.get() == ActiveEngineWinner.DIRECT_RACER) return
         if (isGhostStandby.get()) {
             stopTunnelAndSelf("Ghost Mode killed automatically: network connectivity lost.")
             return
@@ -1730,7 +1239,6 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
     }
 
     override fun onStoppedWaitingForNetworkConnectivity() {
-        if (activeWinner.get() == ActiveEngineWinner.DIRECT_RACER) return
         if (!isGhostStandby.get()) {
             TunnelStateHolder.updateStatus(TunnelStatus.CONNECTING)
             broadcastTelemetry()
@@ -1740,8 +1248,6 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
 
     override fun onExiting() {
         emitLog(LogLevel.INFO, "Psiphon core exiting.")
-        if (activeWinner.get() == ActiveEngineWinner.DIRECT_RACER) return
-        if (isRacerStarted.get() && activeWinner.get() == ActiveEngineWinner.NONE) return
         if (isRunning.get() && !isRestarting.get()) {
             val wasGhost = isGhostStandby.get()
             isRunning.set(false)
@@ -1752,7 +1258,6 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
             ghostDropWatchdogJob = null
             stopCloudflareBridge()
             stopHop2PsiphonService()
-            stopDirectRacerService()
             stopDpiProxy()
             closeVpnInterface()
             TunnelStateHolder.updateStatus(TunnelStatus.DISCONNECTED)

@@ -38,6 +38,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -45,6 +46,9 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -101,15 +105,16 @@ private enum class SettingsCategory(
     val icon: ImageVector,
     val labelOf: (PhoenixStrings) -> String,
     val tag: String,
+    val isAdvanced: Boolean,
 ) {
-    FRONTING(PhoenixIcons.Bolt, { it.catFronting }, "cat_fronting"),
-    PROTOCOL(PhoenixIcons.Tune, { it.catProtocol }, "cat_protocol"),
-    NETWORK(PhoenixIcons.Router, { it.catNetwork }, "cat_network"),
-    APPEARANCE(PhoenixIcons.Palette, { it.catAppearance }, "cat_appearance"),
-    CORE(PhoenixIcons.Terminal, { it.catCore }, "cat_core"),
+    APPEARANCE(PhoenixIcons.Palette, { it.catAppearance }, "cat_appearance", isAdvanced = false),
+    NETWORK(PhoenixIcons.Router, { it.catNetwork }, "cat_network", isAdvanced = false),
+    FRONTING(PhoenixIcons.Bolt, { it.catFronting }, "cat_fronting", isAdvanced = true),
+    PROTOCOL(PhoenixIcons.Tune, { it.catProtocol }, "cat_protocol", isAdvanced = true),
+    CORE(PhoenixIcons.Terminal, { it.catCore }, "cat_core", isAdvanced = true),
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun ProxySettingsScreen(
     settings: PhoenixSettings,
@@ -198,7 +203,20 @@ fun ProxySettingsScreen(
     val cs = MaterialTheme.colorScheme
     val context = LocalContext.current
 
-    var selectedCategory by rememberSaveable { mutableStateOf(SettingsCategory.FRONTING) }
+    var showAdvancedSettings by rememberSaveable { mutableStateOf(false) }
+    var selectedCategory by rememberSaveable { mutableStateOf(SettingsCategory.APPEARANCE) }
+    val visibleCategories = remember(showAdvancedSettings) {
+        if (showAdvancedSettings) {
+            SettingsCategory.entries.filter { it.isAdvanced }
+        } else {
+            SettingsCategory.entries.filter { !it.isAdvanced }
+        }
+    }
+    LaunchedEffect(showAdvancedSettings) {
+        if (selectedCategory !in visibleCategories) {
+            selectedCategory = visibleCategories.first()
+        }
+    }
 
     val importConfigJsonLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
@@ -297,11 +315,57 @@ fun ProxySettingsScreen(
                     }
                 }
 
+                val basicLabel = when (settings.language) {
+                    AppLanguage.FA -> "تنظیمات ساده"
+                    AppLanguage.ZH -> "基础设置"
+                    AppLanguage.RU -> "Базовые"
+                    AppLanguage.EN -> "Simple"
+                }
+                val advancedLabel = when (settings.language) {
+                    AppLanguage.FA -> "تنظیمات پیشرفته"
+                    AppLanguage.ZH -> "高级设置"
+                    AppLanguage.RU -> "Расширенные"
+                    AppLanguage.EN -> "Advanced"
+                }
+
+                SingleChoiceSegmentedButtonRow(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 18.dp),
+                ) {
+                    SegmentedButton(
+                        selected = !showAdvancedSettings,
+                        onClick = { showAdvancedSettings = false },
+                        shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
+                        modifier = Modifier.testTag("settings_mode_basic"),
+                    ) {
+                        Text(
+                            text = basicLabel,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.labelMedium,
+                        )
+                    }
+                    SegmentedButton(
+                        selected = showAdvancedSettings,
+                        onClick = { showAdvancedSettings = true },
+                        shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
+                        modifier = Modifier.testTag("settings_mode_advanced"),
+                    ) {
+                        Text(
+                            text = advancedLabel,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.labelMedium,
+                        )
+                    }
+                }
+
                 LazyRow(
                     contentPadding = PaddingValues(horizontal = 18.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    items(SettingsCategory.entries) { category ->
+                    items(visibleCategories) { category ->
                         val active = selectedCategory == category
                         Surface(
                             onClick = { selectedCategory = category },

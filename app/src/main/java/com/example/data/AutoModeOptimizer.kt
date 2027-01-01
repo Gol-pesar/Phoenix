@@ -103,14 +103,6 @@ data class NetworkQualityReport(
     }
 }
 
-data class TrackBenchmarkResult(
-    val trackName: String,
-    val dpiProfile: OptimalDpiProfile,
-    val hits: List<ScannedIpResult>,
-    val bestLatencyMs: Long,
-    val scannedCount: Int,
-)
-
 data class AutoDiscoveryResult(
     val strategies: List<AutoModeStrategy>,
     val discoveredHits: List<ScannedIpResult>,
@@ -119,7 +111,6 @@ data class AutoDiscoveryResult(
     val totalCount: Int,
     val optimalDpiProfile: OptimalDpiProfile? = null,
     val networkReport: NetworkQualityReport? = null,
-    val winningTrackSummary: String = "",
 )
 
 data class DeviceCapabilityProfile(
@@ -181,13 +172,13 @@ object AutoModeOptimizer {
             cacheVerifyDispatcherRef?.let { return it }
             val seq = AtomicInteger(0)
             val exec = ThreadPoolExecutor(
-                8,
-                12,
-                10L,
+                16,
+                24,
+                45L,
                 TimeUnit.SECONDS,
                 java.util.concurrent.LinkedBlockingQueue(),
             ) { runnable ->
-                Thread(runnable, "phoenix-dpi-verify-${seq.incrementAndGet()}").apply {
+                Thread(runnable, "phoenix-cache-verify-${seq.incrementAndGet()}").apply {
                     isDaemon = true
                     priority = Thread.NORM_PRIORITY
                 }
@@ -201,7 +192,7 @@ object AutoModeOptimizer {
     }
 
     private fun getFreshScoutDispatcher(threads: Int): CoroutineDispatcher {
-        val targetSize = threads.coerceIn(16, 36)
+        val targetSize = threads.coerceIn(16, 32)
         val existing = freshScoutDispatcherRef
         if (existing != null && freshScoutThreadCount >= targetSize) return existing
         synchronized(poolLock) {
@@ -211,7 +202,7 @@ object AutoModeOptimizer {
             val exec = ThreadPoolExecutor(
                 targetSize,
                 targetSize,
-                10L,
+                60L,
                 TimeUnit.SECONDS,
                 java.util.concurrent.LinkedBlockingQueue(),
             ) { runnable ->
@@ -230,11 +221,13 @@ object AutoModeOptimizer {
     }
 
     /**
-     * Intentionally lazy: never pre-spawn idle thread pools at app launch so RAM stays minimal
-     * and the phone never lags.
+     * Pre-warms scanner thread pools at app startup so tapping Connect has 0 ms thread startup delay.
      */
     fun prewarmPools(context: Context, requestedThreads: Int = 24) {
-        // Lazy on-demand thread creation with 10s idle expiry
+        val profile = detectDeviceProfile(context)
+        val effective = requestedThreads.coerceIn(16, 32).coerceAtMost(profile.probeThreads)
+        getCacheVerifyDispatcher()
+        getFreshScoutDispatcher(effective)
     }
 
     fun getFreshPrescanResult(maxAgeMs: Long = PRESCAN_FRESH_TTL_MS): AutoDiscoveryResult? {
@@ -246,12 +239,6 @@ object AutoModeOptimizer {
     fun clearPrescanCache() {
         lastPrescanResult = null
         lastPrescanTimestampMs = 0L
-    }
-
-    fun trimScanMemory() {
-        lastPrescanResult = null
-        lastPrescanTimestampMs = 0L
-        ParallelCountryTester.trimMemory()
     }
 
     /**
@@ -364,27 +351,28 @@ object AutoModeOptimizer {
                     }
                 }
 
-                // Thread 4: Benign Akamai edge TLS check (NEVER send censored SNIs like www.google.com
-                // which trip Iranian SNI DPI RST/throttling right before Psiphon dials!)
+                // Thread 4: Measure benign CDN TLS reachability using non-censored Akamai SNI
+                // (NEVER send censored SNIs like www.google.com which immediately trip ISP DPI RST/throttling!)
                 launch(dispatcher) {
-                    val sniBlocked = runCatching {
+                    val cdnTlsBlocked = runCatching {
                         val sock = directNetwork?.socketFactory?.createSocket() ?: Socket()
                         sock.use { tcp ->
                             tcp.tcpNoDelay = true
-                            tcp.connect(InetSocketAddress("23.212.248.10", 443), 650)
-                            tcp.soTimeout = 650
-                            val ssl = sslFactory.createSocket(tcp, "www.adobe.com", 443, true) as SSLSocket
+                            tcp.connect(InetSocketAddress("23.212.248.10", 443), 750)
+                            tcp.soTimeout = 750
+                            val probeSni = "a248.e.akamai.net"
+                            val ssl = sslFactory.createSocket(tcp, probeSni, 443, true) as SSLSocket
                             ssl.use { s ->
-                                s.soTimeout = 650
+                                s.soTimeout = 750
                                 val p = s.sslParameters
-                                p.serverNames = listOf(SNIHostName("www.adobe.com"))
+                                p.serverNames = listOf(SNIHostName(probeSni))
                                 s.sslParameters = p
                                 s.startHandshake()
                             }
                         }
                         false
                     }.getOrDefault(true)
-                    dpiInterferenceRef.set(sniBlocked)
+                    dpiInterferenceRef.set(cdnTlsBlocked)
                 }
             }
         }
@@ -396,22 +384,23 @@ object AutoModeOptimizer {
         val lossPct = (((attempted - rttList.size).coerceAtLeast(0) * 100) / attempted).coerceIn(0, 100)
         val dnsMs = dnsLatencyRef.get()
         val dpiDetected = dpiInterferenceRef.get()
-        val hasNet = hasInternetRef.get() || rttList.isNotEmpty() || dnsMs > 0L
+        val androidReportsOffline = transportLabelRef.get() == "Offline" && !hasInternetRef.get()
+        val hasNet = !androidReportsOffline || rttList.isNotEmpty() || dnsMs > 0L
         val isMetered = isMeteredRef.get()
 
         val grade = when {
-            !hasNet && transportLabelRef.get() == "Offline" -> NetworkQualityGrade.OFFLINE
+            !hasNet -> NetworkQualityGrade.OFFLINE
             avgRtt in 1L..160L && lossPct == 0 && jitter <= 60L -> NetworkQualityGrade.EXCELLENT
             avgRtt in 1L..340L && lossPct <= 35 -> NetworkQualityGrade.GOOD
-            avgRtt in 1L..650L || (dnsMs in 1L..600L && lossPct <= 67) -> NetworkQualityGrade.MODERATE
+            avgRtt in 1L..750L || (dnsMs in 1L..700L && lossPct <= 67) -> NetworkQualityGrade.MODERATE
             else -> NetworkQualityGrade.POOR
         }
 
         val recommendedScanThreads = when (grade) {
             NetworkQualityGrade.EXCELLENT -> 32.coerceAtMost(profile.probeThreads)
             NetworkQualityGrade.GOOD -> 28.coerceAtMost(profile.probeThreads)
-            NetworkQualityGrade.MODERATE -> 24.coerceAtMost(profile.probeThreads)
-            NetworkQualityGrade.POOR -> 20.coerceAtMost(profile.probeThreads)
+            NetworkQualityGrade.MODERATE -> 22.coerceAtMost(profile.probeThreads)
+            NetworkQualityGrade.POOR -> 16
             NetworkQualityGrade.OFFLINE -> 16
         }.coerceIn(16, 32)
 
@@ -419,21 +408,21 @@ object AutoModeOptimizer {
         val recommendedTunnels = 1
 
         val recommendedProbeTimeoutMs = when (grade) {
-            NetworkQualityGrade.EXCELLENT -> 1_100
-            NetworkQualityGrade.GOOD -> 1_300
-            NetworkQualityGrade.MODERATE -> 1_650
-            NetworkQualityGrade.POOR, NetworkQualityGrade.OFFLINE -> 2_000
+            NetworkQualityGrade.EXCELLENT -> 1_400
+            NetworkQualityGrade.GOOD -> 1_700
+            NetworkQualityGrade.MODERATE -> 2_200
+            NetworkQualityGrade.POOR, NetworkQualityGrade.OFFLINE -> 2_800
         }
 
-        // Generous Psiphon handshake window (15-20s) so live negotiations are NEVER killed mid-flight!
+        // Generous Psiphon handshake window (18-26s) so slow/congested mobile links are not killed mid-handshake
         val recommendedAttemptTimeoutMs = when (grade) {
-            NetworkQualityGrade.EXCELLENT -> 15_000L
-            NetworkQualityGrade.GOOD -> 16_000L
-            NetworkQualityGrade.MODERATE -> 18_000L
-            NetworkQualityGrade.POOR, NetworkQualityGrade.OFFLINE -> 20_000L
+            NetworkQualityGrade.EXCELLENT -> 18_000L
+            NetworkQualityGrade.GOOD -> 20_000L
+            NetworkQualityGrade.MODERATE -> 23_000L
+            NetworkQualityGrade.POOR, NetworkQualityGrade.OFFLINE -> 26_000L
         }
 
-        // Native Direct Psiphon (Anti-DPI=OFF) + All-Protocol AUTO first (matches proven 7s direct connect!)
+        // Native Direct Psiphon (Anti-DPI=OFF) + All-Protocol AUTO first (matches proven direct connect!)
         val (recDpiMode, recFragSize, recJitterMs) = Triple(DpiEvasionMode.OFF, 16, 0)
 
         val recommendedProtocol = TunnelProtocolPreset.AUTO
@@ -472,7 +461,8 @@ object AutoModeOptimizer {
                     ?.toIntOrNull()
             }
         }.getOrNull() ?: 4_096
-        // Reserve generous FDs for ART, Binder, Compose, Tun2Socks, and Psiphon Go tunnels.
+        // Reserve generous FDs for ART, Binder, Compose, Tun2Socks, and Psiphon Go tunnels,
+        // and stay strictly within mobile CGNAT SYN-rate limits (max 240 active concurrent sockets).
         return (softLimit - 400).coerceIn(120, 240)
     }
 
@@ -486,9 +476,8 @@ object AutoModeOptimizer {
         }.getOrDefault(4_096L).coerceAtLeast(1_024L)
         val fdCeiling = detectSafeSocketConcurrencyCeiling()
 
-        // Phone-smooth, carrier-safe worker pool (20–32 concurrent threads):
-        // Keeps mobile CGNAT completely free of SYN-flood packet drops AND prevents CPU/RAM hangs
-        // while Engine 1 (Direct Racer) & Engine 2 (Auto Mode) race simultaneously!
+        // Gentle carrier-safe worker pool (20-32 active sockets) draining 64-96 PRIORITY Akamai IPs:
+        // avoids tripping MCI/Irancell mobile CGNAT SYN-flood throttling right before Psiphon dials!
         return when {
             cpuCores >= 8 && totalRamMb >= 5_500L -> {
                 val threads = 32.coerceAtMost(fdCeiling)
@@ -498,18 +487,18 @@ object AutoModeOptimizer {
                     probeThreads = threads,
                     akamaiSampleCount = 96,
                     maxParallelTunnels = 2,
-                    maxCleanIpsInPool = 120,
+                    maxCleanIpsInPool = 6,
                 )
             }
             cpuCores >= 6 || totalRamMb >= 3_500L -> {
-                val threads = 24.coerceAtMost(fdCeiling)
+                val threads = 28.coerceAtMost(fdCeiling)
                 DeviceCapabilityProfile(
                     cpuCores = cpuCores,
                     totalRamMb = totalRamMb,
                     probeThreads = threads,
                     akamaiSampleCount = 80,
                     maxParallelTunnels = 2,
-                    maxCleanIpsInPool = 120,
+                    maxCleanIpsInPool = 6,
                 )
             }
             else -> {
@@ -520,7 +509,7 @@ object AutoModeOptimizer {
                     probeThreads = threads,
                     akamaiSampleCount = 64,
                     maxParallelTunnels = 1,
-                    maxCleanIpsInPool = 100,
+                    maxCleanIpsInPool = 5,
                 )
             }
         }
@@ -537,7 +526,7 @@ object AutoModeOptimizer {
         emptySni: Boolean,
         context: Context? = null,
     ): List<ScannedIpResult> {
-        val distinctIps = ips.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(16)
+        val distinctIps = ips.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(32)
         if (distinctIps.isEmpty()) return emptyList()
 
         val dispatcher = getCacheVerifyDispatcher()
@@ -552,7 +541,7 @@ object AutoModeOptimizer {
             meekFrontingHost = "",
             maxTargets = distinctIps.size,
             timeoutMs = CACHE_VERIFY_TIMEOUT_MS,
-            concurrency = distinctIps.size.coerceAtMost(16),
+            concurrency = distinctIps.size.coerceAtMost(64),
             directNetwork = directNetwork,
         )
         val liveHits = ConcurrentLinkedQueue<ScannedIpResult>()
@@ -610,375 +599,9 @@ object AutoModeOptimizer {
     }
 
     /**
-     * DUAL-TRACK PARALLEL AUTO MODE ENGINE:
-     * Races TWO independent strategies simultaneously at full high concurrency from t = 0ms:
-     *
-     *  - **Track A (`Anti-DPI → IPs`)**:
-     *      1) Immediately races ALL 6 Anti-DPI engines (`OFF`, `FRAGMENT`, `STEALTH`, `ANF`, `TSFI`,
-     *         `ANF_TSFI`) against fast Akamai seed edges (~350–700ms).
-     *      2) Launches ONE ephemeral `PhoenixDpiEvasionProxy` with Track A's winning Anti-DPI profile
-     *         and scans Akamai PRIORITY CIDRs + BuiltWith Iran SNIs at full concurrency THROUGH that
-     *         winning Anti-DPI engine (unlocking Akamai IPs even when raw TLS ClientHello is blocked!).
-     *
-     *  - **Track B (`IPs → Anti-DPI on top best-ping IPs ONLY`)**:
-     *      1) Immediately scans Akamai PRIORITY CIDRs + BuiltWith Iran SNIs at full concurrency via
-     *         direct TLS, collecting ALL clean IPs (whether 1 IP or 100+ IPs!).
-     *      2) Benchmarks ALL 6 Anti-DPI engines ONLY on the top 2 lowest-ping clean IPs (~350–700ms)
-     *         so zero time is wasted testing Anti-DPI on all 100 IPs!
-     *
-     *  - **Winner & Full Pool Activation**:
-     *      - Merges & activates 100% of ALL clean IPs found by BOTH tracks (1 up to 100+ IPs, sorted
-     *        fastest-ping-first — ZERO truncation!).
-     *      - Selects whichever track achieved the better real verified latency & match as Strategy #1,
-     *        with the runner-up track immediately queued as Strategy #2!
-     */
-    suspend fun discoverDualTrackStrategies(
-        context: Context,
-        baseSettings: PhoenixSettings,
-        cachedSeedIps: List<String> = emptyList(),
-        preferAlternateCdns: Boolean = false,
-        onScanProgress: ((scanned: Int, total: Int, cleanFound: Int, threads: Int, bestLatencyMs: Long, liveHits: List<ScannedIpResult>) -> Unit)? = null,
-    ): AutoDiscoveryResult {
-        val profile = detectDeviceProfile(context)
-        val totalThreads = profile.probeThreads.coerceIn(16, 32)
-        val perTrackThreads = (totalThreads / 2).coerceIn(8, 16)
-        val totalSamples = profile.akamaiSampleCount.coerceIn(64, 96)
-        val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
-        val directNetwork = NetworkUtils.findDirectPhysicalNetwork(context)
-        val probeDispatcher = getFreshScoutDispatcher(totalThreads)
-
-        val akamaiCidrs = if (preferAlternateCdns) {
-            (AkamaiIpRanges.PRIORITY_CIDRS.shuffled() + AkamaiIpRanges.ALL_CIDRS.shuffled().take(16)).distinct()
-        } else {
-            AkamaiIpRanges.PRIORITY_CIDRS.shuffled()
-        }
-        val allSamples = FrontingIpScanner.sampleIpsPer24(
-            cidrs = akamaiCidrs,
-            maxTargets = totalSamples,
-        )
-        // Split samples cleanly across Track B (direct IP scan) and Track A (Anti-DPI-assisted IP scan),
-        // interleaving cached seed IPs right at the front so known fast edges respond immediately!
-        val cachedPairs = cachedSeedIps
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-            .distinct()
-            .take(16)
-            .map { it to "cached" }
-        val trackBSamples = (cachedPairs + allSamples.filterIndexed { i, _ -> i % 2 == 0 }).distinctBy { it.first }
-        val trackASamples = (cachedPairs + allSamples.filterIndexed { i, _ -> i % 2 == 1 }).distinctBy { it.first }
-        val combinedTotalTargets = (trackBSamples.size + trackASamples.size).coerceAtLeast(1)
-
-        val globalSnis = FrontingCdnProvider.AKAMAI.sniPresets
-        val iranSnis = FrontingCdnProvider.AKAMAI.iranSniPresets.shuffled()
-        val scanSnis: List<String> = if (preferAlternateCdns) {
-            listOf("") + iranSnis + globalSnis
-        } else {
-            buildList {
-                add("")
-                val maxLen = maxOf(globalSnis.size, iranSnis.size)
-                for (i in 0 until maxLen) {
-                    if (i < iranSnis.size) add(iranSnis[i])
-                    if (i % 2 == 0) add(globalSnis[(i / 2) % globalSnis.size])
-                }
-            }
-        }
-
-        // Shared live progress aggregation across BOTH parallel tracks
-        val sharedHitsByIp = ConcurrentHashMap<String, ScannedIpResult>()
-        val sharedScanned = AtomicInteger(0)
-        val sharedBestMs = AtomicLong(Long.MAX_VALUE)
-        val lastUiEmitMs = AtomicLong(0L)
-
-        fun emitCombinedProgress(force: Boolean = false) {
-            val now = System.currentTimeMillis()
-            val prev = lastUiEmitMs.get()
-            if (!force && (now - prev) < 70L) return
-            if (!force && !lastUiEmitMs.compareAndSet(prev, now)) return
-            val snapshot = sharedHitsByIp.values
-                .sortedWith(
-                    compareByDescending<ScannedIpResult> { it.isClusterMatch }
-                        .thenBy { it.latencyMs },
-                )
-            val best = sharedBestMs.get().let { if (it == Long.MAX_VALUE) 0L else it }
-            onScanProgress?.invoke(
-                sharedScanned.get().coerceAtMost(combinedTotalTargets),
-                combinedTotalTargets,
-                snapshot.size,
-                totalThreads,
-                best,
-                snapshot,
-            )
-        }
-
-        fun recordHit(hit: ScannedIpResult) {
-            sharedHitsByIp.compute(hit.ip) { _, existing ->
-                when {
-                    existing == null -> hit
-                    hit.isClusterMatch && !existing.isClusterMatch -> hit
-                    existing.isClusterMatch && !hit.isClusterMatch -> existing
-                    hit.latencyMs < existing.latencyMs -> hit
-                    else -> existing
-                }
-            }
-            updateMinAtomic(sharedBestMs, hit.latencyMs)
-        }
-
-        onScanProgress?.invoke(0, combinedTotalTargets, 0, totalThreads, 0L, emptyList())
-
-        suspend fun runAkamaiSweep(
-            samples: List<Pair<String, String>>,
-            workerThreads: Int,
-            localProxyPort: Int,
-            budgetMs: Long,
-        ): Pair<List<ScannedIpResult>, Int> {
-            if (samples.isEmpty()) return emptyList<ScannedIpResult>() to 0
-            val localHits = ConcurrentLinkedQueue<ScannedIpResult>()
-            val completed = AtomicInteger(0)
-            val nextIdx = AtomicInteger(0)
-            val activeSockets = ConcurrentHashMap.newKeySet<Socket>()
-            val baseCfg = FrontingScanConfig(
-                provider = FrontingCdnProvider.AKAMAI,
-                cidrs = akamaiCidrs,
-                sniDomain = FrontingCdnProvider.AKAMAI.defaultSni,
-                emptySni = false,
-                meekFrontingHost = "",
-                maxTargets = samples.size,
-                timeoutMs = 1_450,
-                concurrency = workerThreads,
-                directNetwork = directNetwork,
-                localHttpProxyPort = localProxyPort,
-            )
-            val emptyCfg = baseCfg.copy(sniDomain = "", emptySni = true)
-            val workers = workerThreads.coerceAtMost(samples.size)
-
-            try {
-                withTimeoutOrNull(budgetMs) {
-                    coroutineScope {
-                        val jobs = (0 until workers).map { workerIdx ->
-                            launch(probeDispatcher) {
-                                // Smooth 1ms micro-ramp per 8 workers keeps high throughput without stalls
-                                val rampMs = (workerIdx / 8).toLong()
-                                if (rampMs > 0L) delay(rampMs)
-                                while (true) {
-                                    coroutineContext.ensureActive()
-                                    val idx = nextIdx.getAndIncrement()
-                                    if (idx >= samples.size) break
-                                    val (ip, cidr) = samples[idx]
-                                    val sni = scanSnis[idx % scanSnis.size]
-                                    val cfg = if (sni.isBlank()) {
-                                        emptyCfg
-                                    } else {
-                                        baseCfg.copy(sniDomain = sni, emptySni = false)
-                                    }
-                                    val hit = FrontingIpScanner.probeFrontingIp(
-                                        ip = ip,
-                                        cidr = cidr,
-                                        config = cfg,
-                                        sslFactory = sslFactory,
-                                        activeSockets = activeSockets,
-                                    )
-                                    if (hit != null) {
-                                        localHits.add(hit)
-                                        recordHit(hit)
-                                    }
-                                    completed.incrementAndGet()
-                                    sharedScanned.incrementAndGet()
-                                    emitCombinedProgress(force = hit != null && localHits.size <= 3)
-                                }
-                            }
-                        }
-                        jobs.forEach { it.join() }
-                    }
-                }
-            } finally {
-                activeSockets.forEach { s -> runCatching { s.close() } }
-                activeSockets.clear()
-            }
-
-            val ranked = localHits
-                .distinctBy { it.ip }
-                .sortedWith(
-                    compareByDescending<ScannedIpResult> { it.isClusterMatch }
-                        .thenBy { it.latencyMs },
-                )
-            return ranked to completed.get()
-        }
-
-        // Seed IPs for Track A's immediate Anti-DPI-first benchmark (top cached IPs + golden Akamai edges)
-        val seedEdgeIps = (
-            cachedSeedIps.take(2) +
-                listOf("23.212.248.10", "2.16.186.10", "23.36.32.10")
-            ).distinct().take(2)
-
-        // RACE TRACK A (Anti-DPI → IPs) AND TRACK B (IPs → Anti-DPI on top best-ping IPs) SIMULTANEOUSLY!
-        val (trackA, trackB) = coroutineScope {
-            val trackADeferred = async {
-                // Step A1: Benchmark ALL 6 Anti-DPI modes FIRST (~350-750ms)
-                val seedDpi = benchmarkOptimalDpiOnTopIps(
-                    targetIps = seedEdgeIps,
-                    sniDomain = FrontingCdnProvider.AKAMAI.defaultSni,
-                    emptySni = false,
-                    directNetwork = directNetwork,
-                    sslFactory = sslFactory,
-                    includeOffBaseline = true,
-                )
-                // Step A2: Scan Akamai IPs THROUGH Track A's winning Anti-DPI profile!
-                var tempProxy: PhoenixDpiEvasionProxy? = null
-                val (aHits, aScanned) = try {
-                    val proxyPort = if (seedDpi.mode != DpiEvasionMode.OFF) {
-                        val proxy = PhoenixDpiEvasionProxy(
-                            mode = seedDpi.mode,
-                            fragmentSize = seedDpi.fragmentSize,
-                            jitterMs = seedDpi.jitterMs,
-                            multiProfileRace = false,
-                            suppressNoiseFlow = true,
-                            connectTimeoutMs = 1_400,
-                            directNetwork = directNetwork,
-                            protectSocket = { true },
-                            onLog = { _, _ -> },
-                        )
-                        tempProxy = proxy
-                        runCatching { proxy.start() }.getOrDefault(0)
-                    } else {
-                        0
-                    }
-                    runAkamaiSweep(
-                        samples = trackASamples,
-                        workerThreads = perTrackThreads,
-                        localProxyPort = proxyPort,
-                        budgetMs = 2_200L,
-                    )
-                } finally {
-                    runCatching { tempProxy?.stop() }
-                }
-                val bestHitMs = aHits.firstOrNull()?.latencyMs ?: seedDpi.latencyMs
-                TrackBenchmarkResult(
-                    trackName = "Track A (DPI→IP)",
-                    dpiProfile = seedDpi.copy(latencyMs = bestHitMs),
-                    hits = aHits,
-                    bestLatencyMs = bestHitMs,
-                    scannedCount = aScanned,
-                )
-            }
-
-            val trackBDeferred = async {
-                // Step B1: Scan Akamai IPs FIRST at full concurrency (collecting ALL 1..100+ clean IPs!)
-                val (bHits, bScanned) = runAkamaiSweep(
-                    samples = trackBSamples,
-                    workerThreads = perTrackThreads,
-                    localProxyPort = 0,
-                    budgetMs = 2_300L,
-                )
-                // Step B2: Benchmark ALL 6 Anti-DPI modes ONLY on the top 2 lowest-ping discovered IPs!
-                val topBestIps = bHits.take(2).map { it.ip }.ifEmpty { seedEdgeIps }
-                val leadSni = bHits.firstOrNull()?.matchedSni
-                    ?.takeIf { it.isNotBlank() && !it.equals("EMPTY", ignoreCase = true) }
-                    ?: FrontingCdnProvider.AKAMAI.defaultSni
-                val leadEmptySni = bHits.firstOrNull()?.matchedSni.equals("EMPTY", ignoreCase = true)
-                val bDpi = benchmarkOptimalDpiOnTopIps(
-                    targetIps = topBestIps,
-                    sniDomain = leadSni,
-                    emptySni = leadEmptySni,
-                    directNetwork = directNetwork,
-                    sslFactory = sslFactory,
-                    includeOffBaseline = true,
-                )
-                val bestCombinedMs = if (bHits.isNotEmpty()) {
-                    minOf(bDpi.latencyMs, bHits.first().latencyMs)
-                } else {
-                    bDpi.latencyMs
-                }
-                TrackBenchmarkResult(
-                    trackName = "Track B (IP→DPI)",
-                    dpiProfile = bDpi,
-                    hits = bHits,
-                    bestLatencyMs = bestCombinedMs,
-                    scannedCount = bScanned,
-                )
-            }
-
-            trackADeferred.await() to trackBDeferred.await()
-        }
-
-        // Merge & deduplicate 100% of ALL clean IPs discovered by BOTH Track A and Track B (1 to 100+ IPs!)
-        val allMergedHits = sharedHitsByIp.values
-            .sortedWith(
-                compareByDescending<ScannedIpResult> { it.isClusterMatch }
-                    .thenBy { it.latencyMs },
-            )
-        val finalScanned = sharedScanned.get().coerceAtMost(combinedTotalTargets)
-        val finalBestMs = allMergedHits.firstOrNull()?.latencyMs ?: minOf(trackA.bestLatencyMs, trackB.bestLatencyMs)
-        emitCombinedProgress(force = true)
-
-        if (allMergedHits.isNotEmpty()) {
-            // Pick the winning track between Track A (DPI→IP) and Track B (IP→DPI) based on real hits & latency!
-            fun trackScore(t: TrackBenchmarkResult): Long {
-                if (t.hits.isEmpty()) return 100_000L + t.dpiProfile.latencyMs
-                val clusterBonus = if (t.hits.any { it.isClusterMatch }) -25L else 0L
-                return t.dpiProfile.latencyMs + clusterBonus
-            }
-            val scoreA = trackScore(trackA)
-            val scoreB = trackScore(trackB)
-            val winnerTrack = if (scoreA <= scoreB) trackA else trackB
-            val runnerUpTrack = if (scoreA <= scoreB) trackB else trackA
-
-            val summary = buildString {
-                append("Winner=${winnerTrack.trackName} [${winnerTrack.dpiProfile.shortLabel()} • ${winnerTrack.dpiProfile.latencyMs}ms]")
-                append(" vs ${runnerUpTrack.trackName} [${runnerUpTrack.dpiProfile.shortLabel()} • ${runnerUpTrack.dpiProfile.latencyMs}ms]")
-                append(" | ActiveIPs=${allMergedHits.size} (A=${trackA.hits.size}, B=${trackB.hits.size})")
-            }
-
-            val strategies = buildDualTrackWinningStrategies(
-                baseSettings = baseSettings,
-                allCleanHits = allMergedHits,
-                winner = winnerTrack,
-                runnerUp = runnerUpTrack,
-            )
-
-            val result = AutoDiscoveryResult(
-                strategies = strategies,
-                discoveredHits = allMergedHits,
-                bestLatencyMs = finalBestMs,
-                scannedCount = finalScanned,
-                totalCount = combinedTotalTargets,
-                optimalDpiProfile = winnerTrack.dpiProfile,
-                networkReport = null,
-                winningTrackSummary = summary,
-            )
-            lastPrescanResult = result
-            lastPrescanTimestampMs = System.currentTimeMillis()
-            return result
-        }
-
-        // Zero Akamai IP hits on both tracks: still use the winning Anti-DPI profile found in Track A/B
-        // for Domain-Fronting + Direct rescue!
-        val bestDpi = if (trackA.dpiProfile.latencyMs <= trackB.dpiProfile.latencyMs) {
-            trackA.dpiProfile
-        } else {
-            trackB.dpiProfile
-        }
-        val directProbe = probeDirectNetworkHealth(sslFactory)
-        val summary = "0 clean Akamai IPs | Best Anti-DPI=${bestDpi.shortLabel()} (${bestDpi.latencyMs}ms)"
-        return AutoDiscoveryResult(
-            strategies = buildAkamaiRescueStrategies(
-                baseSettings = baseSettings,
-                directProbe = directProbe,
-                optimalDpi = bestDpi,
-                networkReport = null,
-            ),
-            discoveredHits = emptyList(),
-            bestLatencyMs = if (directProbe.reachable) directProbe.latencyMs else bestDpi.latencyMs,
-            scannedCount = finalScanned,
-            totalCount = combinedTotalTargets,
-            optimalDpiProfile = bestDpi,
-            networkReport = null,
-            winningTrackSummary = summary,
-        )
-    }
-
-    /**
-     * Dedicated Pool B ("phoenix-fresh-scout-*"): runs a pre-warmed high-concurrency Akamai sweep
-     * measuring true TLS+HTTP RTT ping on every IP and activating ALL clean discovered IPs!
+     * Dedicated Pool B ("phoenix-fresh-scout-*"): runs a pre-warmed 256–384 thread Akamai sweep
+     * measuring true TLS+HTTP RTT ping on every IP, reporting live progress + best ping in ms,
+     * and early-exiting as soon as enough low-ping clean Akamai IPs arrive (~0.6–1.2s).
      */
     suspend fun discoverRankedStrategies(
         context: Context,
@@ -988,10 +611,10 @@ object AutoModeOptimizer {
         onScanProgress: ((scanned: Int, total: Int, cleanFound: Int, threads: Int, bestLatencyMs: Long, liveHits: List<ScannedIpResult>) -> Unit)? = null,
     ): AutoDiscoveryResult {
         val profile = detectDeviceProfile(context)
-        val effectiveThreads = (networkReport?.recommendedScanThreads ?: profile.probeThreads).coerceIn(16, 32)
-        val targetSampleCount = profile.akamaiSampleCount.coerceIn(64, 96)
-        val effectiveProbeTimeoutMs = (networkReport?.recommendedProbeTimeoutMs ?: PROBE_TIMEOUT_MS).coerceIn(1_000, 2_200)
-        val effectiveSweepBudgetMs = (effectiveProbeTimeoutMs.toLong() + 900L).coerceAtLeast(AKAMAI_SWEEP_BUDGET_MS)
+        val effectiveThreads = (networkReport?.recommendedScanThreads ?: profile.probeThreads).coerceIn(24, 48)
+        val targetSampleCount = profile.akamaiSampleCount.coerceIn(80, 120)
+        val effectiveProbeTimeoutMs = (networkReport?.recommendedProbeTimeoutMs ?: PROBE_TIMEOUT_MS).coerceIn(1_200, 2_600)
+        val effectiveSweepBudgetMs = (effectiveProbeTimeoutMs.toLong() + 1_100L).coerceAtLeast(AKAMAI_SWEEP_BUDGET_MS)
         val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
         val directNetwork = NetworkUtils.findDirectPhysicalNetwork(context)
         val probeDispatcher = getFreshScoutDispatcher(effectiveThreads)
@@ -1000,9 +623,9 @@ object AutoModeOptimizer {
         var totalTargets = targetSampleCount
 
         // CRITICAL FIX: Scan the 12 golden PRIORITY_CIDRS (2.16.0.0/13, 23.x, etc.) directly — NEVER dilute
-        // targets across 266 dead/non-priority CIDRs!
+        // 160-200 targets across 266 dead/non-priority CIDRs (which previously left only ~5 priority probes!).
         val akamaiCidrsToScan = if (preferAlternateCdns) {
-            (AkamaiIpRanges.PRIORITY_CIDRS.shuffled() + AkamaiIpRanges.ALL_CIDRS.shuffled().take(12)).distinct()
+            (AkamaiIpRanges.PRIORITY_CIDRS.shuffled() + AkamaiIpRanges.ALL_CIDRS.shuffled().take(16)).distinct()
         } else {
             AkamaiIpRanges.PRIORITY_CIDRS.shuffled()
         }
@@ -1029,9 +652,6 @@ object AutoModeOptimizer {
             }
         }
 
-        // CRITICAL FIX: Probe fast Akamai edge host (www.adobe.com / sniHost) directly at the edge
-        // (~90-150ms) instead of forcing Akamai edges to open a backend Meek origin request to
-        // *.psiphon3.com (which expects POST + X-Session-Id and times out on HEAD /!).
         val baseAkamaiConfig = FrontingScanConfig(
             provider = FrontingCdnProvider.AKAMAI,
             cidrs = akamaiCidrsToScan,
@@ -1052,6 +672,7 @@ object AutoModeOptimizer {
         val altBurstTriggered = AtomicBoolean(false)
         val sweepActiveSockets = ConcurrentHashMap.newKeySet<Socket>()
         val sweepStartMs = System.currentTimeMillis()
+        val earlyExitTarget = 8.coerceAtMost(totalTargets.coerceAtLeast(1))
         val workerCount = effectiveThreads.coerceAtMost(totalTargets.coerceAtLeast(1))
 
         onScanProgress?.invoke(0, totalTargets, 0, workerCount, 0L, emptyList())
@@ -1061,7 +682,7 @@ object AutoModeOptimizer {
                 coroutineScope {
                     val workerJobs = (0 until workerCount).map { workerIdx ->
                         launch(probeDispatcher) {
-                            val rampDelayMs = (workerIdx / 4).toLong() * 4L
+                            val rampDelayMs = (workerIdx / 4).toLong() * 2L
                             if (rampDelayMs > 0L) delay(rampDelayMs)
                             while (true) {
                                 coroutineContext.ensureActive()
@@ -1118,10 +739,10 @@ object AutoModeOptimizer {
                             }
 
                             if (elapsed >= AKAMAI_SNI_FALLBACK_AT_MS && found == 0 && altBurstTriggered.compareAndSet(false, true)) {
-                                // Pivot immediately to BuiltWith Iran SNIs + Empty-SNI across 16 Akamai IPs
-                                akamaiSamples.take(16).forEachIndexed { altIdx, (ip, cidr) ->
+                                // Pivot immediately to BuiltWith Iran SNIs + Empty-SNI across 32 Akamai IPs
+                                akamaiSamples.take(32).forEachIndexed { altIdx, (ip, cidr) ->
                                     launch(probeDispatcher) {
-                                        val d = (altIdx / 4).toLong() * 4L
+                                        val d = (altIdx / 4).toLong() * 2L
                                         if (d > 0L) delay(d)
                                         coroutineContext.ensureActive()
                                         val altSni = if (altIdx % 4 == 0) "" else iranSnis[altIdx % iranSnis.size]
@@ -1325,107 +946,23 @@ object AutoModeOptimizer {
     }
 
     /**
-     * Activates 100% of ALL clean discovered Akamai IPs (whether 1 IP or 100+ IPs!), sorted strictly
-     * fastest-ping-first so every single scanned clean IP is live in Psiphon's fronting pool.
+     * Selects an ultra-tight low-ping IP band so slow-tail IPs NEVER drag down the active tunnel pool.
      */
-    private fun selectAllRankedCleanIps(
+    private fun selectLowPingCleanPool(
         rankedHits: List<ScannedIpResult>,
+        profile: DeviceCapabilityProfile,
     ): List<String> {
         if (rankedHits.isEmpty()) return emptyList()
-        return rankedHits.map { it.ip }.distinct()
-    }
-
-    private fun buildDualTrackWinningStrategies(
-        baseSettings: PhoenixSettings,
-        allCleanHits: List<ScannedIpResult>,
-        winner: TrackBenchmarkResult,
-        runnerUp: TrackBenchmarkResult,
-    ): List<AutoModeStrategy> {
-        // Put ALL clean IPs (1 up to 100+!) active, ordered cluster-match + lowest ping first!
-        val allActiveIps = selectAllRankedCleanIps(allCleanHits)
-        val activeIpPayload = allActiveIps.joinToString("\n")
-        val liveMatchedSnis = allCleanHits
-            .map { it.matchedSni.trim() }
-            .filter { it.isNotEmpty() }
-            .distinct()
-            .take(8)
-        val primarySniHeader = (
-            liveMatchedSnis +
-                listOf("EMPTY", "www.adobe.com", "www.apple.com", "www.microsoft.com")
-            ).distinct().take(10).joinToString(",")
-        val secondarySniHeader = (
-            listOf("EMPTY", "www.adobe.com", "www.apple.com", "www.microsoft.com") +
-                liveMatchedSnis
-            ).distinct().take(10).joinToString(",")
-
-        val winDpi = winner.dpiProfile
-        val strategy1 = AutoModeStrategy(
-            name = "${winner.trackName}: ${winDpi.shortLabel()} (${allActiveIps.size} IPs)",
-            scoreMs = winDpi.latencyMs,
-            discoveredCleanIps = allActiveIps.size,
-            settings = baseSettings.copy(
-                domainFrontingEnabled = true,
-                ipFrontingEnabled = true,
-                multiConnectionEnabled = false,
-                multiConnectionCount = 1,
-                muxConcurrency = 8,
-                frontingCdnProvider = FrontingCdnProvider.AKAMAI,
-                frontingSniDomain = primarySniHeader,
-                frontingEmptySni = false,
-                frontingCleanIp = activeIpPayload,
-                tunnelProtocolPreset = TunnelProtocolPreset.AUTO,
-                tlsProfilePreset = TlsProfilePreset.RANDOMIZED,
-                dpiEvasionMode = winDpi.mode,
-                dpiFragmentSize = winDpi.fragmentSize.coerceIn(4, 32),
-                dpiFragmentJitterMs = winDpi.jitterMs.coerceIn(0, 5),
-                networkLatencyMultiplier = MAX_LATENCY_MULTIPLIER,
-                disableTimeouts = false,
-            ),
-        )
-
-        // Runner-up strategy: use the other track's Anti-DPI profile (or contrast OFF vs STEALTH if identical!)
-        val runDpi = if (runnerUp.dpiProfile.mode != winDpi.mode || runnerUp.dpiProfile.fragmentSize != winDpi.fragmentSize) {
-            runnerUp.dpiProfile
-        } else if (winDpi.mode == DpiEvasionMode.OFF) {
-            OptimalDpiProfile(DpiEvasionMode.STEALTH, 16, 0, winDpi.latencyMs + 15L)
+        val bestMs = rankedHits.first().latencyMs
+        val maxBandMs = minOf((bestMs * 1.35).toLong(), bestMs + 45L).coerceAtLeast(bestMs + 15L)
+        val fastBand = rankedHits.filter { it.latencyMs <= maxBandMs }
+        val minPoolTarget = maxOf(profile.maxParallelTunnels, 6)
+        val chosen = if (fastBand.size >= minPoolTarget) {
+            fastBand
         } else {
-            OptimalDpiProfile(DpiEvasionMode.OFF, 16, 0, winDpi.latencyMs + 15L)
+            rankedHits.take(minPoolTarget)
         }
-        val strategy2 = AutoModeStrategy(
-            name = "${runnerUp.trackName}: ${runDpi.shortLabel()} (${allActiveIps.size} IPs)",
-            scoreMs = runDpi.latencyMs,
-            discoveredCleanIps = allActiveIps.size,
-            settings = strategy1.settings.copy(
-                frontingSniDomain = secondarySniHeader,
-                dpiEvasionMode = runDpi.mode,
-                dpiFragmentSize = runDpi.fragmentSize.coerceIn(4, 32),
-                dpiFragmentJitterMs = runDpi.jitterMs.coerceIn(0, 5),
-            ),
-        )
-
-        // Strategy 3: Pure Unfronted Direct Clean fallback
-        val strategy3 = AutoModeStrategy(
-            name = "Psiphon Direct Unfronted (Fronting=OFF)",
-            scoreMs = (allCleanHits.firstOrNull()?.latencyMs ?: 200L) + 60L,
-            discoveredCleanIps = 0,
-            settings = baseSettings.copy(
-                domainFrontingEnabled = false,
-                ipFrontingEnabled = false,
-                multiConnectionEnabled = false,
-                multiConnectionCount = 1,
-                muxConcurrency = 8,
-                frontingCdnProvider = FrontingCdnProvider.AKAMAI,
-                tunnelProtocolPreset = TunnelProtocolPreset.AUTO,
-                tlsProfilePreset = TlsProfilePreset.RANDOMIZED,
-                dpiEvasionMode = DpiEvasionMode.OFF,
-                dpiFragmentSize = 16,
-                dpiFragmentJitterMs = 0,
-                networkLatencyMultiplier = MAX_LATENCY_MULTIPLIER,
-                disableTimeouts = false,
-            ),
-        )
-
-        return listOf(strategy1, strategy2, strategy3)
+        return chosen.take(profile.maxCleanIpsInPool).map { it.ip }
     }
 
     private fun buildAkamaiPriorityStrategies(
@@ -1435,31 +972,36 @@ object AutoModeOptimizer {
         optimalDpi: OptimalDpiProfile? = null,
         networkReport: NetworkQualityReport? = null,
     ): List<AutoModeStrategy> {
-        val selectedIps = selectAllRankedCleanIps(akamaiHits)
-        val bestMs = akamaiHits.first().latencyMs
+        val clusterHits = akamaiHits.filter { it.isClusterMatch }
+        val rankedPool = if (clusterHits.isNotEmpty()) clusterHits else akamaiHits
+
+        val selectedIps = selectLowPingCleanPool(rankedPool, profile)
+        val bestMs = rankedPool.first().latencyMs
         val benchDpi = optimalDpi?.mode ?: DpiEvasionMode.OFF
         val primaryFrag = (optimalDpi?.fragmentSize ?: 16).coerceIn(4, 32)
         val primaryJitter = (optimalDpi?.jitterMs ?: 0).coerceIn(0, 5)
         val evasionFallbackMode = if (benchDpi != DpiEvasionMode.OFF) benchDpi else DpiEvasionMode.STEALTH
 
         // Put the live-verified BuiltWith Iran SNIs + EMPTY FIRST followed by proven global Akamai SNIs
-        val liveMatchedSnis = akamaiHits
+        val liveMatchedSnis = rankedPool
             .map { it.matchedSni.trim() }
             .filter { it.isNotEmpty() }
             .distinct()
-            .take(8)
+            .take(6)
         val primarySniHeader = (
             liveMatchedSnis +
                 listOf("EMPTY", "www.adobe.com", "www.apple.com", "www.microsoft.com")
-            ).distinct().take(10).joinToString(",")
+            ).distinct().take(8).joinToString(",")
         val secondarySniHeader = (
             listOf("EMPTY", "www.adobe.com", "www.apple.com", "www.microsoft.com") +
                 liveMatchedSnis
-            ).distinct().take(10).joinToString(",")
+            ).distinct().take(8).joinToString(",")
 
-        val primaryStrategy = AutoModeStrategy(
-            name = "Akamai ${benchDpi.name} ${primaryFrag}B (${selectedIps.size} IPs)",
-            scoreMs = optimalDpi?.latencyMs ?: bestMs,
+        // Strategy 1 (Proven Fastest: Native Direct Psiphon Anti-DPI=OFF + All-Proto + Clean Akamai IPs):
+        // Avoids local HTTP CONNECT proxy overhead & lets Psiphon's native Go dialer race ALL protocols cleanly!
+        val akamaiDirectPrimary = AutoModeStrategy(
+            name = "Akamai Direct (OFF) + All-Proto (${selectedIps.size} IPs)",
+            scoreMs = bestMs,
             discoveredCleanIps = selectedIps.size,
             settings = baseSettings.copy(
                 domainFrontingEnabled = true,
@@ -1473,7 +1015,23 @@ object AutoModeOptimizer {
                 frontingCleanIp = selectedIps.joinToString("\n"),
                 tunnelProtocolPreset = TunnelProtocolPreset.AUTO,
                 tlsProfilePreset = TlsProfilePreset.RANDOMIZED,
-                dpiEvasionMode = benchDpi,
+                dpiEvasionMode = DpiEvasionMode.OFF,
+                dpiFragmentSize = primaryFrag,
+                dpiFragmentJitterMs = 0,
+                networkLatencyMultiplier = MAX_LATENCY_MULTIPLIER,
+                disableTimeouts = false,
+            ),
+        )
+
+        // Strategy 2 (Lowest-Latency Anti-DPI STEALTH/FRAGMENT + All-Proto Akamai + BuiltWith Iran SNIs):
+        val akamaiEvasionSecondary = AutoModeStrategy(
+            name = "Akamai ${evasionFallbackMode.name} ${primaryFrag}B All-Proto (${selectedIps.size} IPs)",
+            scoreMs = bestMs + 25L,
+            discoveredCleanIps = selectedIps.size,
+            settings = akamaiDirectPrimary.settings.copy(
+                frontingSniDomain = secondarySniHeader,
+                tunnelProtocolPreset = TunnelProtocolPreset.AUTO,
+                dpiEvasionMode = evasionFallbackMode,
                 dpiFragmentSize = primaryFrag,
                 dpiFragmentJitterMs = primaryJitter,
                 networkLatencyMultiplier = MAX_LATENCY_MULTIPLIER,
@@ -1481,19 +1039,7 @@ object AutoModeOptimizer {
             ),
         )
 
-        val secondaryMode = if (benchDpi == DpiEvasionMode.OFF) evasionFallbackMode else DpiEvasionMode.OFF
-        val secondaryStrategy = AutoModeStrategy(
-            name = "Akamai ${secondaryMode.name} ${primaryFrag}B (${selectedIps.size} IPs)",
-            scoreMs = bestMs + 25L,
-            discoveredCleanIps = selectedIps.size,
-            settings = primaryStrategy.settings.copy(
-                frontingSniDomain = secondarySniHeader,
-                dpiEvasionMode = secondaryMode,
-                dpiFragmentSize = primaryFrag,
-                dpiFragmentJitterMs = if (secondaryMode == DpiEvasionMode.OFF) 0 else primaryJitter,
-            ),
-        )
-
+        // Strategy 3 (Pure Unfronted Direct Clean — keeps original ServerEntrySignaturePublicKey & full native Psiphon):
         val unfrontedClean = AutoModeStrategy(
             name = "Psiphon Direct Unfronted (Fronting=OFF)",
             scoreMs = bestMs + 60L,
@@ -1515,7 +1061,7 @@ object AutoModeOptimizer {
             ),
         )
 
-        return listOf(primaryStrategy, secondaryStrategy, unfrontedClean)
+        return listOf(akamaiDirectPrimary, akamaiEvasionSecondary, unfrontedClean)
     }
 
     private fun buildAkamaiRescueStrategies(
@@ -1600,104 +1146,91 @@ object AutoModeOptimizer {
     }
 
     /**
-     * Benchmarks ALL 6 Anti-DPI modes (`OFF`, `FRAGMENT`, `STEALTH`, `ANF`, `TSFI`, `ANF_TSFI`)
-     * concurrently ONLY on the top best-ping IP(s) (1–2 IPs max so zero time is wasted on 100 IPs!),
-     * cleanly closing all sockets on early-exit and returning the exact lowest-latency winner!
+     * Benchmarks ALL FRAGMENT & STEALTH fragment sizes & jitters (plus OFF Direct) concurrently
+     * against the fastest discovered Akamai IP in a single ~400–1100ms parallel wave, and immediately
+     * returns the exact lowest-latency working profile so zero user time is wasted.
      */
-    suspend fun benchmarkOptimalDpiOnTopIps(
-        targetIps: List<String>,
+    suspend fun benchmarkOptimalDpiFragment(
+        targetIp: String,
         sniDomain: String,
         emptySni: Boolean,
         directNetwork: Network?,
         sslFactory: SSLSocketFactory = SSLSocketFactory.getDefault() as SSLSocketFactory,
-        includeOffBaseline: Boolean = true,
     ): OptimalDpiProfile {
-        val topIps = targetIps.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(2)
-        if (topIps.isEmpty()) {
-            return OptimalDpiProfile(DpiEvasionMode.STEALTH, 16, 0, 900L)
-        }
-        val candidates = buildList {
-            if (includeOffBaseline) add(Triple(DpiEvasionMode.OFF, 16, 0))
-            add(Triple(DpiEvasionMode.FRAGMENT, 4, 0))
-            add(Triple(DpiEvasionMode.FRAGMENT, 8, 0))
-            add(Triple(DpiEvasionMode.FRAGMENT, 16, 0))
-            add(Triple(DpiEvasionMode.FRAGMENT, 32, 0))
-            add(Triple(DpiEvasionMode.FRAGMENT, 8, 1))
-            add(Triple(DpiEvasionMode.STEALTH, 4, 0))
-            add(Triple(DpiEvasionMode.STEALTH, 8, 0))
-            add(Triple(DpiEvasionMode.STEALTH, 16, 0))
-            add(Triple(DpiEvasionMode.STEALTH, 32, 0))
-            add(Triple(DpiEvasionMode.STEALTH, 8, 1))
-            add(Triple(DpiEvasionMode.ANF, 8, 1))
-            add(Triple(DpiEvasionMode.TSFI, 16, 0))
-            add(Triple(DpiEvasionMode.ANF_TSFI, 8, 1))
-        }
+        val candidates = listOf(
+            Triple(DpiEvasionMode.OFF, 16, 0),
+            Triple(DpiEvasionMode.FRAGMENT, 4, 0),
+            Triple(DpiEvasionMode.FRAGMENT, 8, 0),
+            Triple(DpiEvasionMode.FRAGMENT, 16, 0),
+            Triple(DpiEvasionMode.FRAGMENT, 32, 0),
+            Triple(DpiEvasionMode.FRAGMENT, 8, 1),
+            Triple(DpiEvasionMode.STEALTH, 4, 0),
+            Triple(DpiEvasionMode.STEALTH, 8, 0),
+            Triple(DpiEvasionMode.STEALTH, 16, 0),
+            Triple(DpiEvasionMode.STEALTH, 32, 0),
+            Triple(DpiEvasionMode.STEALTH, 8, 1),
+            Triple(DpiEvasionMode.STEALTH, 16, 1),
+        )
         val dispatcher = getCacheVerifyDispatcher()
         val results = ConcurrentLinkedQueue<OptimalDpiProfile>()
         val completed = AtomicInteger(0)
-        val benchSockets = ConcurrentHashMap.newKeySet<Socket>()
         val startMs = System.currentTimeMillis()
 
-        try {
-            withTimeoutOrNull(1_150L) {
-                coroutineScope {
-                    val jobs = candidates.mapIndexed { idx, (mode, fragSize, jitterMs) ->
-                        launch(dispatcher) {
-                            coroutineContext.ensureActive()
-                            // Distribute across the top 1–2 lowest-ping IPs so one bad edge cannot skew results
-                            val targetIp = topIps[idx % topIps.size]
-                            val rtt = probeSingleDpiProfile(
-                                targetIp = targetIp,
-                                sniDomain = sniDomain,
-                                emptySni = emptySni,
-                                mode = mode,
-                                fragmentSize = fragSize,
-                                jitterMs = jitterMs,
-                                directNetwork = directNetwork,
-                                sslFactory = sslFactory,
-                                activeSockets = benchSockets,
+        withTimeoutOrNull(1_150L) {
+            coroutineScope {
+                val jobs = candidates.map { (mode, fragSize, jitterMs) ->
+                    launch(dispatcher) {
+                        coroutineContext.ensureActive()
+                        val rtt = probeSingleDpiProfile(
+                            targetIp = targetIp,
+                            sniDomain = sniDomain,
+                            emptySni = emptySni,
+                            mode = mode,
+                            fragmentSize = fragSize,
+                            jitterMs = jitterMs,
+                            directNetwork = directNetwork,
+                            sslFactory = sslFactory,
+                        )
+                        if (rtt != null) {
+                            results.add(
+                                OptimalDpiProfile(
+                                    mode = mode,
+                                    fragmentSize = fragSize,
+                                    jitterMs = jitterMs,
+                                    latencyMs = rtt,
+                                ),
                             )
-                            if (rtt != null) {
-                                results.add(
-                                    OptimalDpiProfile(
-                                        mode = mode,
-                                        fragmentSize = fragSize,
-                                        jitterMs = jitterMs,
-                                        latencyMs = rtt,
-                                    ),
-                                )
-                            }
-                            completed.incrementAndGet()
                         }
+                        completed.incrementAndGet()
                     }
-                    val watcher = launch {
-                        while (completed.get() < candidates.size) {
-                            delay(25L)
-                            val elapsed = System.currentTimeMillis() - startMs
-                            val snap = results.toList()
-                            val distinctModes = snap.map { it.mode }.toSet().size
-                            if (elapsed >= 420L && snap.size >= 6 && distinctModes >= 3) {
-                                jobs.forEach { it.cancel() }
-                                benchSockets.forEach { s -> runCatching { s.close() } }
-                                break
-                            }
-                        }
-                    }
-                    jobs.forEach { it.join() }
-                    watcher.cancel()
                 }
+                val watcher = launch {
+                    while (completed.get() < candidates.size) {
+                        delay(25L)
+                        val elapsed = System.currentTimeMillis() - startMs
+                        val snap = results.toList()
+                        val hasFrag = snap.any { it.mode == DpiEvasionMode.FRAGMENT }
+                        val hasStealth = snap.any { it.mode == DpiEvasionMode.STEALTH }
+                        // Fast early-exit once both FRAGMENT & STEALTH have returned low-latency winners
+                        if (elapsed >= 380L && snap.size >= 5 && hasFrag && hasStealth) {
+                            jobs.forEach { it.cancel() }
+                            break
+                        }
+                    }
+                }
+                jobs.forEach { it.join() }
+                watcher.cancel()
             }
-        } finally {
-            benchSockets.forEach { s -> runCatching { s.close() } }
-            benchSockets.clear()
         }
 
+        // Match the absolute lowest-latency responding FRAGMENT/STEALTH/OFF profile
         val sorted = results.sortedBy { it.latencyMs }
         val fastest = sorted.firstOrNull()
         if (fastest != null) {
             if (fastest.mode == DpiEvasionMode.OFF) {
+                // Only prefer 0ms STEALTH/FRAGMENT over OFF if virtually identical RTT (<= 6ms)
                 val closeZeroJitter = sorted.firstOrNull {
-                    it.mode != DpiEvasionMode.OFF && it.jitterMs == 0 && (it.latencyMs - fastest.latencyMs) <= 8L
+                    it.mode != DpiEvasionMode.OFF && it.jitterMs == 0 && (it.latencyMs - fastest.latencyMs) <= 6L
                 }
                 if (closeZeroJitter != null) return closeZeroJitter
             }
@@ -1711,21 +1244,6 @@ object AutoModeOptimizer {
         )
     }
 
-    suspend fun benchmarkOptimalDpiFragment(
-        targetIp: String,
-        sniDomain: String,
-        emptySni: Boolean,
-        directNetwork: Network?,
-        sslFactory: SSLSocketFactory = SSLSocketFactory.getDefault() as SSLSocketFactory,
-    ): OptimalDpiProfile = benchmarkOptimalDpiOnTopIps(
-        targetIps = listOf(targetIp),
-        sniDomain = sniDomain,
-        emptySni = emptySni,
-        directNetwork = directNetwork,
-        sslFactory = sslFactory,
-        includeOffBaseline = true,
-    )
-
     private fun probeSingleDpiProfile(
         targetIp: String,
         sniDomain: String,
@@ -1735,16 +1253,14 @@ object AutoModeOptimizer {
         jitterMs: Int,
         directNetwork: Network?,
         sslFactory: SSLSocketFactory,
-        activeSockets: MutableSet<Socket>? = null,
     ): Long? {
-        val timeoutMs = 1_100
+        val timeoutMs = 1_300
         if (mode == DpiEvasionMode.OFF) {
             var tcp: Socket? = null
             var ssl: SSLSocket? = null
             return try {
                 val start = System.currentTimeMillis()
                 tcp = directNetwork?.socketFactory?.createSocket() ?: Socket()
-                activeSockets?.add(tcp)
                 tcp.tcpNoDelay = true
                 tcp.connect(InetSocketAddress(targetIp, 443), timeoutMs)
                 tcp.soTimeout = timeoutMs
@@ -1763,7 +1279,6 @@ object AutoModeOptimizer {
             } catch (_: Exception) {
                 null
             } finally {
-                tcp?.let { activeSockets?.remove(it) }
                 runCatching { ssl?.close() }
                 runCatching { tcp?.close() }
             }
@@ -1789,17 +1304,13 @@ object AutoModeOptimizer {
                 try {
                     val c = srv.accept()
                     accepted = c
-                    activeSockets?.add(c)
                     c.tcpNoDelay = true
                     c.soTimeout = timeoutMs
 
                     val r = directNetwork?.socketFactory?.createSocket() ?: Socket()
                     remote = r
-                    activeSockets?.add(r)
                     r.tcpNoDelay = true
-                    val rttStart = System.currentTimeMillis()
                     r.connect(InetSocketAddress(targetIp, 443), timeoutMs)
-                    val connectRttMs = (System.currentTimeMillis() - rttStart).coerceAtLeast(1L)
                     r.soTimeout = timeoutMs
 
                     val cin = c.getInputStream()
@@ -1833,7 +1344,6 @@ object AutoModeOptimizer {
                             mode = mode,
                             fragmentSize = fragmentSize,
                             jitterMs = jitterMs,
-                            connectRttMs = connectRttMs,
                         )
                         val upBuf = ByteArray(8192)
                         while (true) {
@@ -1846,8 +1356,6 @@ object AutoModeOptimizer {
                     down.interrupt()
                 } catch (_: Exception) {
                 } finally {
-                    remote?.let { activeSockets?.remove(it) }
-                    accepted?.let { activeSockets?.remove(it) }
                     runCatching { remote?.close() }
                     runCatching { accepted?.close() }
                 }
@@ -1862,7 +1370,6 @@ object AutoModeOptimizer {
                 connect(InetSocketAddress("127.0.0.1", localPort), timeoutMs)
                 soTimeout = timeoutMs
             }
-            activeSockets?.add(localClient)
             val sniHost = if (emptySni) "" else sniDomain.trim()
             ssl = sslFactory.createSocket(localClient, sniHost.ifEmpty { targetIp }, 443, true) as SSLSocket
             ssl.soTimeout = timeoutMs
@@ -1878,9 +1385,6 @@ object AutoModeOptimizer {
         } catch (_: Exception) {
             null
         } finally {
-            localClient?.let { activeSockets?.remove(it) }
-            remote?.let { activeSockets?.remove(it) }
-            accepted?.let { activeSockets?.remove(it) }
             runCatching { ssl?.close() }
             runCatching { localClient?.close() }
             runCatching { remote?.close() }

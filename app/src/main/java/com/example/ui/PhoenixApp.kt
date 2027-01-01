@@ -46,6 +46,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
@@ -120,18 +121,6 @@ fun PhoenixApp(
 ) {
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val telemetry by viewModel.telemetry.collectAsStateWithLifecycle()
-    val logs by viewModel.logs.collectAsStateWithLifecycle()
-    val installedApps by viewModel.installedApps.collectAsStateWithLifecycle()
-    val isLoadingApps by viewModel.isLoadingApps.collectAsStateWithLifecycle()
-    val lanIp by viewModel.lanIp.collectAsStateWithLifecycle()
-    val elapsedSeconds by viewModel.elapsedSeconds.collectAsStateWithLifecycle()
-    val upstreamTestState by viewModel.upstreamTestState.collectAsStateWithLifecycle()
-    val scanProgress by viewModel.scanProgress.collectAsStateWithLifecycle()
-    val bootstrapStatus by viewModel.bootstrapStatus.collectAsStateWithLifecycle()
-    val connectionStage by viewModel.connectionStage.collectAsStateWithLifecycle()
-    val realDelayState by viewModel.realDelayState.collectAsStateWithLifecycle()
-    val cfProxyScanState by viewModel.cfProxyScanState.collectAsStateWithLifecycle()
-    val countryRaceState by viewModel.countryRaceState.collectAsStateWithLifecycle()
 
     val resolvedLanguage = settings.language
     val strings = remember(resolvedLanguage) { AppStringsProvider.get(resolvedLanguage) }
@@ -334,7 +323,9 @@ fun PhoenixApp(
                                         shape = RoundedCornerShape(12.dp),
                                         color = cs.surfaceContainer.copy(alpha = 0.82f),
                                         border = BorderStroke(1.dp, cs.outline.copy(alpha = 0.40f)),
-                                        modifier = Modifier.testTag("top_language_button"),
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("top_language_button"),
                                     ) {
                                         Row(
                                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
@@ -501,7 +492,8 @@ fun PhoenixApp(
 
                         HorizontalPager(
                             state = pagerState,
-                            beyondViewportPageCount = 1,
+                            beyondViewportPageCount = 0,
+                            userScrollEnabled = pagerState.currentPage != PAGE_SETTINGS,
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxHeight()
@@ -509,6 +501,12 @@ fun PhoenixApp(
                         ) { page ->
                             when (page) {
                                 PAGE_TUNNEL -> {
+                                    val elapsedSeconds by viewModel.elapsedSeconds.collectAsStateWithLifecycle()
+                                    val connectionStage by viewModel.connectionStage.collectAsStateWithLifecycle()
+                                    val realDelayState by viewModel.realDelayState.collectAsStateWithLifecycle()
+                                    val countryRaceState by viewModel.countryRaceState.collectAsStateWithLifecycle()
+                                    val bootstrapStatus by viewModel.bootstrapStatus.collectAsStateWithLifecycle()
+                                    val lanIp by viewModel.lanIp.collectAsStateWithLifecycle()
                                     TunnelDashboardScreen(
                                         settings = settings,
                                         telemetry = telemetry,
@@ -538,6 +536,11 @@ fun PhoenixApp(
                                     )
                                 }
                                 PAGE_SETTINGS -> {
+                                    val bootstrapStatus by viewModel.bootstrapStatus.collectAsStateWithLifecycle()
+                                    val lanIp by viewModel.lanIp.collectAsStateWithLifecycle()
+                                    val upstreamTestState by viewModel.upstreamTestState.collectAsStateWithLifecycle()
+                                    val scanProgress by viewModel.scanProgress.collectAsStateWithLifecycle()
+                                    val cfProxyScanState by viewModel.cfProxyScanState.collectAsStateWithLifecycle()
                                     ProxySettingsScreen(
                                         settings = settings,
                                         bootstrapStatus = bootstrapStatus,
@@ -660,6 +663,8 @@ fun PhoenixApp(
                                     )
                                 }
                                 PAGE_APPS -> {
+                                    val installedApps by viewModel.installedApps.collectAsStateWithLifecycle()
+                                    val isLoadingApps by viewModel.isLoadingApps.collectAsStateWithLifecycle()
                                     PerAppRoutingScreen(
                                         settings = settings,
                                         installedApps = installedApps,
@@ -672,6 +677,7 @@ fun PhoenixApp(
                                     )
                                 }
                                 PAGE_LOGS -> {
+                                    val logs by viewModel.logs.collectAsStateWithLifecycle()
                                     LogsScreen(
                                         logs = logs,
                                         onCopyLogs = copyToClipboard,
