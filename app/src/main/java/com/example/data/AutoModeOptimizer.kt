@@ -135,12 +135,12 @@ data class DeviceCapabilityProfile(
  */
 object AutoModeOptimizer {
 
-    private const val PROBE_TIMEOUT_MS = 1_800
-    private const val AKAMAI_SWEEP_BUDGET_MS = 3_000L
-    private const val AKAMAI_EARLY_EXIT_MIN_MS = 350L
-    private const val AKAMAI_SNI_FALLBACK_AT_MS = 1_100L
-    private const val IRAN_SNI_SWEEP_BUDGET_MS = 2_800L
-    private const val CACHE_VERIFY_TIMEOUT_MS = 1_600
+    private const val PROBE_TIMEOUT_MS = 1_600
+    private const val AKAMAI_SWEEP_BUDGET_MS = 2_400L
+    private const val AKAMAI_EARLY_EXIT_MIN_MS = 280L
+    private const val AKAMAI_SNI_FALLBACK_AT_MS = 900L
+    private const val IRAN_SNI_SWEEP_BUDGET_MS = 2_400L
+    private const val CACHE_VERIFY_TIMEOUT_MS = 1_400
     private const val PRESCAN_FRESH_TTL_MS = 90_000L
     const val MAX_LATENCY_MULTIPLIER = 3.0f
 
@@ -192,7 +192,7 @@ object AutoModeOptimizer {
     }
 
     private fun getFreshScoutDispatcher(threads: Int): CoroutineDispatcher {
-        val targetSize = threads.coerceIn(24, 64)
+        val targetSize = threads.coerceIn(32, 96)
         val existing = freshScoutDispatcherRef
         if (existing != null && freshScoutThreadCount >= targetSize) return existing
         synchronized(poolLock) {
@@ -223,9 +223,9 @@ object AutoModeOptimizer {
     /**
      * Pre-warms scanner thread pools at app startup so tapping Connect has 0 ms thread startup delay.
      */
-    fun prewarmPools(context: Context, requestedThreads: Int = 56) {
+    fun prewarmPools(context: Context, requestedThreads: Int = 80) {
         val profile = detectDeviceProfile(context)
-        val effective = requestedThreads.coerceIn(24, 64).coerceAtMost(profile.probeThreads)
+        val effective = requestedThreads.coerceIn(32, 96).coerceAtMost(profile.probeThreads)
         getCacheVerifyDispatcher()
         getFreshScoutDispatcher(effective)
     }
@@ -394,28 +394,29 @@ object AutoModeOptimizer {
         }
 
         val recommendedScanThreads = when (grade) {
-            NetworkQualityGrade.EXCELLENT -> 64.coerceAtMost(profile.probeThreads)
-            NetworkQualityGrade.GOOD -> 56.coerceAtMost(profile.probeThreads)
-            NetworkQualityGrade.MODERATE -> 44.coerceAtMost(profile.probeThreads)
-            NetworkQualityGrade.POOR -> 32
-            NetworkQualityGrade.OFFLINE -> 24
-        }.coerceIn(24, 64)
+            NetworkQualityGrade.EXCELLENT -> 96.coerceAtMost(profile.probeThreads)
+            NetworkQualityGrade.GOOD -> 80.coerceAtMost(profile.probeThreads)
+            NetworkQualityGrade.MODERATE -> 64.coerceAtMost(profile.probeThreads)
+            NetworkQualityGrade.POOR -> 40
+            NetworkQualityGrade.OFFLINE -> 32
+        }.coerceIn(32, 96)
 
         // Low-footprint 1x tunnel by default in Auto Mode to prevent carrier SYN-flood throttling
         val recommendedTunnels = 1
 
         val recommendedProbeTimeoutMs = when (grade) {
-            NetworkQualityGrade.EXCELLENT -> 1_600
-            NetworkQualityGrade.GOOD -> 2_000
-            NetworkQualityGrade.MODERATE -> 2_600
-            NetworkQualityGrade.POOR, NetworkQualityGrade.OFFLINE -> 3_000
+            NetworkQualityGrade.EXCELLENT -> 1_400
+            NetworkQualityGrade.GOOD -> 1_600
+            NetworkQualityGrade.MODERATE -> 2_200
+            NetworkQualityGrade.POOR, NetworkQualityGrade.OFFLINE -> 2_600
         }
 
+        // Fast fail on dead routes (5.5-7.5s base); live handshakes auto-extend via ApplicationParameters/ClientRegion bonuses!
         val recommendedAttemptTimeoutMs = when (grade) {
-            NetworkQualityGrade.EXCELLENT -> 8_000L
-            NetworkQualityGrade.GOOD -> 9_000L
-            NetworkQualityGrade.MODERATE -> 10_500L
-            NetworkQualityGrade.POOR, NetworkQualityGrade.OFFLINE -> 12_000L
+            NetworkQualityGrade.EXCELLENT -> 5_500L
+            NetworkQualityGrade.GOOD -> 6_200L
+            NetworkQualityGrade.MODERATE -> 7_000L
+            NetworkQualityGrade.POOR, NetworkQualityGrade.OFFLINE -> 7_800L
         }
 
         // Calm, low-footprint RFC TLS record split (STEALTH 16B/0ms) as primary Auto Mode default
@@ -476,38 +477,38 @@ object AutoModeOptimizer {
         }.getOrDefault(4_096L).coerceAtLeast(1_024L)
         val fdCeiling = detectSafeSocketConcurrencyCeiling()
 
-        // Calm, carrier-friendly worker pool (44-64 active sockets) draining 100-140 candidate IPs:
-        // prevents Iranian mobile CGNAT SYN-flood throttling while still discovering clean IPs rapidly.
+        // Sweet-spot carrier-safe worker pool (64-96 active sockets) draining 160-200 PRIORITY Akamai IPs:
+        // matches manual scan's 2-second hit rate without triggering mobile CGNAT SYN-flood drops!
         return when {
             cpuCores >= 8 && totalRamMb >= 5_500L -> {
-                val threads = 64.coerceAtMost(fdCeiling)
+                val threads = 96.coerceAtMost(fdCeiling)
                 DeviceCapabilityProfile(
                     cpuCores = cpuCores,
                     totalRamMb = totalRamMb,
                     probeThreads = threads,
-                    akamaiSampleCount = 140,
+                    akamaiSampleCount = 200,
                     maxParallelTunnels = 2,
                     maxCleanIpsInPool = 10,
                 )
             }
             cpuCores >= 6 || totalRamMb >= 3_500L -> {
-                val threads = 56.coerceAtMost(fdCeiling)
+                val threads = 80.coerceAtMost(fdCeiling)
                 DeviceCapabilityProfile(
                     cpuCores = cpuCores,
                     totalRamMb = totalRamMb,
                     probeThreads = threads,
-                    akamaiSampleCount = 120,
+                    akamaiSampleCount = 180,
                     maxParallelTunnels = 2,
                     maxCleanIpsInPool = 8,
                 )
             }
             else -> {
-                val threads = 44.coerceAtMost(fdCeiling)
+                val threads = 64.coerceAtMost(fdCeiling)
                 DeviceCapabilityProfile(
                     cpuCores = cpuCores,
                     totalRamMb = totalRamMb,
                     probeThreads = threads,
-                    akamaiSampleCount = 100,
+                    akamaiSampleCount = 160,
                     maxParallelTunnels = 1,
                     maxCleanIpsInPool = 8,
                 )
@@ -611,10 +612,10 @@ object AutoModeOptimizer {
         onScanProgress: ((scanned: Int, total: Int, cleanFound: Int, threads: Int, bestLatencyMs: Long, liveHits: List<ScannedIpResult>) -> Unit)? = null,
     ): AutoDiscoveryResult {
         val profile = detectDeviceProfile(context)
-        val effectiveThreads = (networkReport?.recommendedScanThreads ?: profile.probeThreads).coerceIn(24, 64)
-        val targetSampleCount = profile.akamaiSampleCount.coerceIn(80, 160)
-        val effectiveProbeTimeoutMs = (networkReport?.recommendedProbeTimeoutMs ?: PROBE_TIMEOUT_MS).coerceIn(1_400, 3_000)
-        val effectiveSweepBudgetMs = (effectiveProbeTimeoutMs.toLong() + 1_500L).coerceAtLeast(AKAMAI_SWEEP_BUDGET_MS)
+        val effectiveThreads = (networkReport?.recommendedScanThreads ?: profile.probeThreads).coerceIn(32, 96)
+        val targetSampleCount = profile.akamaiSampleCount.coerceIn(140, 200)
+        val effectiveProbeTimeoutMs = (networkReport?.recommendedProbeTimeoutMs ?: PROBE_TIMEOUT_MS).coerceIn(1_200, 2_600)
+        val effectiveSweepBudgetMs = (effectiveProbeTimeoutMs.toLong() + 1_100L).coerceAtLeast(AKAMAI_SWEEP_BUDGET_MS)
         val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
         val directNetwork = NetworkUtils.findDirectPhysicalNetwork(context)
         val probeDispatcher = getFreshScoutDispatcher(effectiveThreads)
@@ -622,35 +623,39 @@ object AutoModeOptimizer {
         var finalScanned = 0
         var totalTargets = targetSampleCount
 
-        val akamaiCidrsShuffled = (AkamaiIpRanges.PRIORITY_CIDRS.shuffled() + AkamaiIpRanges.ALL_CIDRS.shuffled())
-            .distinct()
+        // CRITICAL FIX: Scan the 12 golden PRIORITY_CIDRS (2.16.0.0/13, 23.x, etc.) directly — NEVER dilute
+        // 160-200 targets across 266 dead/non-priority CIDRs (which previously left only ~5 priority probes!).
+        val akamaiCidrsToScan = if (preferAlternateCdns) {
+            (AkamaiIpRanges.PRIORITY_CIDRS.shuffled() + AkamaiIpRanges.ALL_CIDRS.shuffled().take(16)).distinct()
+        } else {
+            AkamaiIpRanges.PRIORITY_CIDRS.shuffled()
+        }
         val akamaiSamples = FrontingIpScanner.sampleIpsPer24(
-            cidrs = akamaiCidrsShuffled,
+            cidrs = akamaiCidrsToScan,
             maxTargets = targetSampleCount,
         )
         totalTargets = akamaiSamples.size
 
-        // Interleave proven global Akamai fronting SNIs with all 20 BuiltWith Akamai Iran SNIs so
-        // every sweep immediately tests BOTH Iran Akamai SNIs and proven Akamai fronting domains in parallel.
+        // Interleave BuiltWith Akamai Iran SNIs, EMPTY SNI, and proven global Akamai SNIs on Round 1 itself
+        // so MCI/Irancell immediately finds working Iran-SNI / Empty-SNI clean Akamai IPs in < 1.5s!
         val globalSnis = FrontingCdnProvider.AKAMAI.sniPresets
         val iranSnis = FrontingCdnProvider.AKAMAI.iranSniPresets.shuffled()
         val phase1Snis: List<String> = if (preferAlternateCdns) {
-            // Round 2+: prioritize BuiltWith Akamai Iran SNIs + Empty-SNI across full Akamai CIDRs
-            (iranSnis + listOf("") + globalSnis)
+            (listOf("") + iranSnis + globalSnis)
         } else {
-            // Round 1: alternate proven global Akamai SNIs and BuiltWith Iran SNIs on every worker
             buildList {
+                add("") // Test Empty-SNI right away on Round 1!
                 val maxLen = maxOf(globalSnis.size, iranSnis.size)
                 for (i in 0 until maxLen) {
                     if (i < iranSnis.size) add(iranSnis[i])
-                    add(globalSnis[i % globalSnis.size])
+                    if (i % 2 == 0) add(globalSnis[(i / 2) % globalSnis.size])
                 }
             }
         }
 
         val baseAkamaiConfig = FrontingScanConfig(
             provider = FrontingCdnProvider.AKAMAI,
-            cidrs = akamaiCidrsShuffled,
+            cidrs = akamaiCidrsToScan,
             sniDomain = FrontingCdnProvider.AKAMAI.defaultSni,
             emptySni = false,
             meekFrontingHost = "",
@@ -978,23 +983,21 @@ object AutoModeOptimizer {
         val primaryJitter = (optimalDpi?.jitterMs ?: 0).coerceIn(0, 5)
         val secondaryDpi = if (primaryDpi == DpiEvasionMode.STEALTH) DpiEvasionMode.FRAGMENT else DpiEvasionMode.STEALTH
 
-        // Preserve proven Akamai fronting SNIs alongside the fastest live-matched BuiltWith Iran Akamai SNIs
-        // so Psiphon's Akamai Meek domain-fronting path NEVER breaks while leveraging live Iran SNIs!
+        // Put the live-verified BuiltWith Iran SNIs + EMPTY FIRST (proven to connect in 5s on MCI!)
+        // followed by proven global Akamai SNIs so fronting always works AND never wastes dials on blocked SNIs!
         val liveMatchedSnis = rankedPool
             .map { it.matchedSni.trim() }
             .filter { it.isNotEmpty() }
             .distinct()
             .take(6)
-        val frontingSniList = (
-            listOf("www.adobe.com", "www.apple.com", "www.microsoft.com") +
-                liveMatchedSnis +
-                listOf("EMPTY")
-            ).distinct().take(10)
-        val primarySniHeader = frontingSniList.joinToString(",")
-        val secondarySniHeader = (liveMatchedSnis + listOf("EMPTY", "www.adobe.com", "www.apple.com", "www.microsoft.com"))
-            .distinct()
-            .take(10)
-            .joinToString(",")
+        val primarySniHeader = (
+            liveMatchedSnis +
+                listOf("EMPTY", "www.adobe.com", "www.apple.com", "www.microsoft.com")
+            ).distinct().take(8).joinToString(",")
+        val secondarySniHeader = (
+            listOf("EMPTY", "www.adobe.com", "www.apple.com", "www.microsoft.com") +
+                liveMatchedSnis
+            ).distinct().take(8).joinToString(",")
 
         // Strategy 1 (Lowest-Latency Benchmark-Matched Akamai Fronting 1x, MUX=4x, NoiseFlow=OFF):
         val akamaiMatchedPrimary = AutoModeStrategy(

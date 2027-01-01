@@ -270,7 +270,18 @@ object FrontingIpScanner {
             if (httpBudget < 60) return null
             sslSocket.soTimeout = httpBudget
 
-            val hostHeader = config.meekFrontingHost.trim().ifBlank { sniHost.ifBlank { config.provider.defaultSni } }
+            // Real Akamai Domain-Fronting probe:
+            // TLS SNI uses the tested front domain (e.g. BuiltWith Iran SNI like karangmotor.ir),
+            // while the encrypted HTTP Host header targets the user's meekFrontingHost or proven
+            // Akamai edge host (www.adobe.com) so AkamaiGHost validates real fronting instead of
+            // returning 400 Invalid URL for non-edge .ir domains!
+            val hostHeader = config.meekFrontingHost.trim().ifBlank {
+                if (sniHost.isNotBlank() && sniHost in FrontingCdnProvider.AKAMAI.sniPresets) {
+                    sniHost
+                } else {
+                    FrontingCdnProvider.AKAMAI.defaultSni
+                }
+            }
             val request = buildString {
                 append("HEAD / HTTP/1.1\r\n")
                 append("Host: ").append(hostHeader).append("\r\n")
@@ -300,13 +311,15 @@ object FrontingIpScanner {
                 linesRead++
             }
 
-            val isClusterMatch = (statusCode in setOf(200, 301, 302, 403, 404) && !isAkamaiInvalidUrl) ||
-                serverHeader.contains("Akamai", ignoreCase = true)
-
-            // Reject Akamai generic 400 Invalid URL when scanning with a custom meekHost
-            if (statusCode == 400 && isAkamaiInvalidUrl) {
+            val isAkamaiServer = serverHeader.contains("Akamai", ignoreCase = true)
+            // Only discard 400 Invalid URL when the user explicitly locked a custom meekFrontingHost
+            // that this edge refused; otherwise an AkamaiGHost 400 proves TLS+SNI passed DPI to a live Akamai IP!
+            if (config.meekFrontingHost.isNotBlank() && statusCode == 400 && isAkamaiInvalidUrl) {
                 return null
             }
+
+            val isClusterMatch = (statusCode in setOf(200, 301, 302, 403, 404) && !isAkamaiInvalidUrl) ||
+                (isAkamaiServer && statusCode != 400)
 
             ScannedIpResult(
                 ip = ip,

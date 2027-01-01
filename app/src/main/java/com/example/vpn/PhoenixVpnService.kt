@@ -445,7 +445,7 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
                 // Launch Anti-DPI Fragmentation Proxy when enabled (or Multi-Profile Race is active) and no custom external upstream proxy is configured
                 if ((params.dpiEvasionMode != DpiEvasionMode.OFF || params.dpiMultiRace) && !params.upstreamEnabled) {
                     val proxy = PhoenixDpiEvasionProxy(
-                        mode = if (params.dpiEvasionMode == DpiEvasionMode.OFF) DpiEvasionMode.FRAGMENT else params.dpiEvasionMode,
+                        mode = params.dpiEvasionMode,
                         fragmentSize = params.dpiFragmentSize,
                         jitterMs = params.dpiJitterMs,
                         multiProfileRace = params.dpiMultiRace,

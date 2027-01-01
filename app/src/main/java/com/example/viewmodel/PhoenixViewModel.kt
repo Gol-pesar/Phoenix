@@ -507,19 +507,21 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                         .ifBlank { cached?.lastConnectedRegion.orEmpty().trim().uppercase() }
                         .ifBlank { storedLastRegion }
 
-                    val cachedIps = cached?.frontingCleanIp
-                        ?.split(',', '\n', ';', ' ')
-                        ?.map { it.trim() }
-                        ?.filter { it.isNotEmpty() }
-                        ?.distinct()
-                        .orEmpty()
+                    val savedManualIps = currentSettings.parsedCleanFrontingIps()
+                    val cachedIps = (
+                        cached?.frontingCleanIp
+                            ?.split(',', '\n', ';', ' ')
+                            ?.map { it.trim() }
+                            ?.filter { it.isNotEmpty() }
+                            .orEmpty() + savedManualIps
+                        ).distinct()
 
-                    val initialScanThreads = profile.probeThreads.coerceIn(24, 64)
+                    val initialScanThreads = profile.probeThreads.coerceIn(32, 96)
                     val bgScoutScanned = AtomicInteger(0)
-                    val bgScoutTotal = AtomicInteger(profile.akamaiSampleCount.coerceIn(80, 160))
+                    val bgScoutTotal = AtomicInteger(profile.akamaiSampleCount.coerceIn(140, 200))
                     val bgScoutFound = AtomicInteger(0)
                     val bgScoutBestMs = java.util.concurrent.atomic.AtomicLong(0L)
-                    val useCacheThisRound = round == 1 && !bypassAutoCache && cached != null && cachedIps.isNotEmpty()
+                    val useCacheThisRound = round == 1 && !bypassAutoCache && cachedIps.isNotEmpty()
                     val showingFreshScan = java.util.concurrent.atomic.AtomicBoolean(!useCacheThisRound)
 
                     // Fire ALL 3 engines simultaneously at t=0ms:
@@ -549,17 +551,17 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                         FrontingCdnProvider.AKAMAI.defaultSni,
                     )
 
-                    if (useCacheThisRound && cached != null) {
+                    if (useCacheThisRound) {
                         TunnelStateHolder.appendLog(
                             LogLevel.INFO,
-                            "Auto Mode [Turbo R$round]: racing NetCheck + Pool A (${cachedIps.size} cached IPs) + Pool B ($initialScanThreads Akamai threads) in parallel…",
+                            "Auto Mode [Turbo R$round]: racing NetCheck + Pool A (${cachedIps.size} saved/cached IPs) + Pool B ($initialScanThreads Akamai priority threads) in parallel…",
                         )
                         liveCachedHitsDeferred = async(Dispatchers.IO) {
                             AutoModeOptimizer.probeCachedIpsFast(
                                 ips = cachedIps,
                                 provider = FrontingCdnProvider.AKAMAI,
                                 sniDomain = probeSniForCache,
-                                emptySni = cached.frontingEmptySni,
+                                emptySni = cached?.frontingEmptySni ?: false,
                                 context = ctx,
                             )
                         }
@@ -666,7 +668,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                     val netReport = netAssessDeferred.await()
                     if (!isActive || userCancelledConnect) return@launch
 
-                    val effectiveScanThreads = netReport.recommendedScanThreads.coerceIn(24, 64)
+                    val effectiveScanThreads = netReport.recommendedScanThreads.coerceIn(32, 96)
                     TunnelStateHolder.appendLog(
                         LogLevel.INFO,
                         "Auto Mode [NetCheck R$round]: ${netReport.summaryLine()}",
@@ -695,8 +697,8 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                     val explicitUserRegion = currentSettings.egressRegion.trim().uppercase()
                     val isDoubleHop = currentSettings.isDoubleHopActive
 
-                    // Step 1 (Pool A): Ultra-fast cached route verification (already ran in parallel!)
-                    if (useCacheThisRound && cached != null && isActive && !userCancelledConnect) {
+                    // Step 1 (Pool A): Ultra-fast saved/cached IP verification (already ran in parallel!)
+                    if (useCacheThisRound && isActive && !userCancelledConnect) {
                         val liveCachedHits = liveCachedHitsDeferred?.await().orEmpty()
                         if (!isActive || userCancelledConnect) return@launch
 
@@ -714,7 +716,12 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                                 )
                             }
                             val cachedTunnels = netReport.recommendedTunnels.coerceIn(1, profile.maxParallelTunnels)
-                            val refinedCached = cached.copy(
+                            val baseCached = cached ?: CachedAutoStrategy.fromSettings(
+                                name = "Saved Akamai IPs",
+                                s = currentSettings,
+                                connectedRegion = preferredRegion,
+                            )
+                            val refinedCached = baseCached.copy(
                                 domainFrontingEnabled = true,
                                 ipFrontingEnabled = true,
                                 multiConnectionEnabled = cachedTunnels > 1,
@@ -1018,9 +1025,9 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                     round++
                     val isThrottled = netReport.grade == NetworkQualityGrade.POOR || netReport.packetLossPercent >= 60
                     val cooldownMs = when {
-                        isThrottled -> 12_000L
-                        netReport.grade == NetworkQualityGrade.MODERATE -> 6_000L
-                        else -> 3_000L
+                        isThrottled -> 10_000L
+                        netReport.grade == NetworkQualityGrade.MODERATE -> 4_000L
+                        else -> 1_200L
                     }
                     _connectionStage.value = ConnectionStage.Retrying(
                         round = round,
@@ -1084,11 +1091,16 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
             // Protect live connecting handshakes so we NEVER kill a tunnel right at the finish line!
             if (snap.handshakeProgress >= 1 && !stage1BonusUsed && effectiveTimeout != Long.MAX_VALUE) {
                 stage1BonusUsed = true
-                effectiveTimeout = maxOf(effectiveTimeout, waitedMs + 4_500L)
+                effectiveTimeout = maxOf(effectiveTimeout, waitedMs + 5_500L)
             }
             if (snap.handshakeProgress >= 2 && !stage2BonusUsed && effectiveTimeout != Long.MAX_VALUE) {
                 stage2BonusUsed = true
                 effectiveTimeout = maxOf(effectiveTimeout, waitedMs + 8_500L)
+            }
+            // Fast fail-over on completely silent/dead attempts (no ApplicationParameters after 4.5s)
+            // so we NEVER waste 9-11s staring at a dead route while a working route is next in line!
+            if (waitedMs >= 4_500L && snap.handshakeProgress == 0 && !snap.hop2Connecting && effectiveTimeout != Long.MAX_VALUE) {
+                return AutoAttemptOutcome.FAILED_OR_TIMEOUT
             }
             // When Hop 1 succeeds and Hop 2 starts chaining in Psiphon-in-Psiphon mode, grant Hop 2 a full 18s window
             if (snap.hop2Connecting && !hop2BonusUsed && effectiveTimeout != Long.MAX_VALUE) {
