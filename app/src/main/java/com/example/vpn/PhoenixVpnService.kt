@@ -1286,40 +1286,11 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
             return cachedSmallBadgeBitmap to cachedLargeFlagBitmap
         }
         val smallBmp = runCatching {
-            val size = 72
-            val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
-            val canvas = Canvas(bmp)
-            val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.WHITE
-                style = Paint.Style.STROKE
-                strokeWidth = 5f
-            }
-            canvas.drawRoundRect(RectF(5f, 10f, size - 5f, size - 10f), 14f, 14f, borderPaint)
-            val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.WHITE
-                textSize = 34f
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-                textAlign = Paint.Align.CENTER
-            }
-            val fm = textPaint.fontMetrics
-            val baseline = size / 2f - (fm.ascent + fm.descent) / 2f
-            canvas.drawText(code, size / 2f, baseline, textPaint)
-            bmp
+            com.example.ui.components.HighResFlagRenderer.renderStatusBarFlagBitmap(code, size = 72)
         }.getOrNull()
 
         val largeBmp = runCatching {
-            val size = 128
-            val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
-            val canvas = Canvas(bmp)
-            val flagEmoji = EgressRegions.flagForCode(code)
-            val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                textSize = 84f
-                textAlign = Paint.Align.CENTER
-            }
-            val fm = paint.fontMetrics
-            val baseline = size / 2f - (fm.ascent + fm.descent) / 2f
-            canvas.drawText(flagEmoji, size / 2f, baseline, paint)
-            bmp
+            com.example.ui.components.HighResFlagRenderer.renderNotificationLargeFlag(code, size = 128)
         }.getOrNull()
 
         cachedFlagRegion = code

@@ -280,4 +280,8 @@ internal object ChineseStrings : PhoenixStrings {
     override val confirmChangeCountryTitle = "切换服务器国家？"
     override val confirmChangeCountryMessage = "确定要将服务器国家切换为「%s」吗？如果当前已连接，Psiphon 将先断开并重新连接到新国家。"
     override val confirmActionBtn = "确认"
+    override val stageTestingCountries = "并发测试国家 %d/%d（%d 个可用）"
+    override val testAllCountriesBtn = "并发测速"
+    override val testingCountriesProgress = "%d/%d…"
+    override val countryUnreachableLabel = "不可达"
 }

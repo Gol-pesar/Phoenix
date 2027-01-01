@@ -256,6 +256,26 @@ data class IpScanProgress(
     val lastError: String? = null,
 )
 
+data class CountryProbeResult(
+    val regionCode: String,
+    val reachable: Boolean,
+    val latencyMs: Long,
+    val transportLabel: String = "",
+    val bestServerIp: String = "",
+    val serverCount: Int = 0,
+    val hasFrontedEntries: Boolean = false,
+)
+
+data class CountryRaceState(
+    val isTesting: Boolean = false,
+    val completedCount: Int = 0,
+    val totalCount: Int = 0,
+    val reachableCount: Int = 0,
+    val fastestRegionCode: String = "",
+    val fastestLatencyMs: Long = 0L,
+    val resultsByRegion: Map<String, CountryProbeResult> = emptyMap(),
+)
+
 enum class TunnelStatus {
     DISCONNECTED,
     CONNECTING,
@@ -598,6 +618,13 @@ sealed class ConnectionStage {
         val cleanFound: Int,
         val tunnels: Int,
         val bestLatencyMs: Long,
+    ) : ConnectionStage()
+    data class TestingCountries(
+        val completed: Int,
+        val total: Int,
+        val reachableCount: Int,
+        val fastestRegion: String = "",
+        val fastestLatencyMs: Long = 0L,
     ) : ConnectionStage()
     data class ConnectingRegion(
         val regionCode: String,

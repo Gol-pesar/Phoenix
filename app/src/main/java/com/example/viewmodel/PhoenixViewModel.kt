@@ -10,17 +10,20 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.AutoModeOptimizer
+import com.example.data.CountryRaceSummary
 import com.example.data.FrontingIpScanner
 import com.example.data.FrontingScanConfig
 import com.example.data.InstalledAppsRepository
 import com.example.data.NetworkQualityGrade
 import com.example.data.NetworkUtils
+import com.example.data.ParallelCountryTester
 import com.example.data.ProxyTestResult
 import com.example.data.SettingsRepository
 import com.example.model.CachedAutoStrategy
 import com.example.model.CfProxyScanState
 import com.example.model.CloudflareProxyCountryGroup
 import com.example.model.ConnectionStage
+import com.example.model.CountryRaceState
 import com.example.model.DpiEvasionMode
 import com.example.model.EgressRegions
 import com.example.model.FrontingCdnProvider
@@ -126,8 +129,12 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
     private val _cfProxyScanState = MutableStateFlow<CfProxyScanState>(CfProxyScanState.Idle)
     val cfProxyScanState: StateFlow<CfProxyScanState> = _cfProxyScanState.asStateFlow()
 
+    private val _countryRaceState = MutableStateFlow(CountryRaceState())
+    val countryRaceState: StateFlow<CountryRaceState> = _countryRaceState.asStateFlow()
+
     private var scanJob: Job? = null
     private var cfProxyScanJob: Job? = null
+    private var countryRaceJob: Job? = null
     private var uploadBatchJob: Job? = null
     private var autoConnectJob: Job? = null
     private var errorRecoveryJob: Job? = null
@@ -315,11 +322,57 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
         runCatching { getApplication<Application>().unregisterReceiver(vpnIpcReceiver) }
         scanJob?.cancel()
         cfProxyScanJob?.cancel()
+        countryRaceJob?.cancel()
         uploadBatchJob?.cancel()
         autoConnectJob?.cancel()
         errorRecoveryJob?.cancel()
         realDelayJob?.cancel()
         super.onCleared()
+    }
+
+    /**
+     * Launches ONE dedicated thread per available country simultaneously to test which countries
+     * can be reached right now, updating [countryRaceState] live as each thread completes.
+     */
+    fun testAllCountriesNow() {
+        val ctx = getApplication<Application>()
+        countryRaceJob?.cancel()
+        countryRaceJob = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val current = settings.value
+                val extraRegions = telemetry.value.availableRegions
+                TunnelStateHolder.appendLog(
+                    LogLevel.INFO,
+                    "Country Race: launching parallel threads (1 thread per available country)…",
+                )
+                val summary = ParallelCountryTester.testAllCountriesInParallel(
+                    context = ctx,
+                    settings = current,
+                    extraAvailableRegions = extraRegions,
+                    connectTimeoutMs = 1_350,
+                    onProgress = { state ->
+                        _countryRaceState.value = state
+                    },
+                )
+                val topPreview = summary.results
+                    .filter { it.reachable }
+                    .take(5)
+                    .joinToString(", ") { "${it.regionCode}(${it.latencyMs}ms)" }
+                    .ifBlank { "none" }
+                TunnelStateHolder.appendLog(
+                    LogLevel.TUNNEL,
+                    "Country Race complete in ${summary.durationMs}ms: ${summary.rankedReachableRegions.size}/${summary.results.size} reachable → Top: $topPreview",
+                )
+            } catch (_: CancellationException) {
+                _countryRaceState.update { it.copy(isTesting = false) }
+            } catch (e: Exception) {
+                _countryRaceState.update { it.copy(isTesting = false) }
+                TunnelStateHolder.appendLog(
+                    LogLevel.WARN,
+                    "Country Race error: ${e.message}",
+                )
+            }
+        }
     }
 
     private fun startSessionTicker() {
@@ -374,6 +427,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
             lastConnectedFromCache = false
             autoConnectJob = viewModelScope.launch(Dispatchers.IO) {
                 var round = 1
+                var lastRaceSummary: CountryRaceSummary? = null
                 try {
                     while (isActive && !userCancelledConnect) {
                         val currentSettings = if (round == 1 && overrideSettings != null) {
@@ -384,8 +438,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                         val manualTunnels = if (currentSettings.multiConnectionEnabled) currentSettings.multiConnectionCount else 1
                         val manualIpCount = currentSettings.parsedCleanFrontingIps().size
                         val lastRegion = settingsRepository.getLastConnectedRegion()
-                        val preferredRegion = currentSettings.egressRegion.trim().uppercase()
-                            .ifBlank { lastRegion }
+                        val explicitRegion = currentSettings.egressRegion.trim().uppercase()
 
                         if (round > 1) {
                             _connectionStage.value = ConnectionStage.Retrying(round = round)
@@ -397,44 +450,80 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                             if (!isActive || userCancelledConnect) return@launch
                         }
 
-                        if (preferredRegion.isNotBlank() && currentSettings.egressRegion.isBlank() && !currentSettings.isDoubleHopActive && round == 1) {
-                            _connectionStage.value = ConnectionStage.ConnectingRegion(
-                                regionCode = preferredRegion,
-                                tunnels = manualTunnels,
-                                ipCount = manualIpCount,
-                            )
+                        // Parallel per-country thread test on Round 1 (and every 2nd retry) instead of
+                        // wasting time waiting sequentially on one dead country after another!
+                        if (!currentSettings.isDoubleHopActive && (round == 1 || round % 2 == 1)) {
                             TunnelStateHolder.appendLog(
                                 LogLevel.INFO,
-                                "Preferring previous exit country ($preferredRegion) with 7s fallback…",
+                                "Country Race [R$round]: testing all available countries simultaneously (1 thread per country)…",
                             )
-                            TunnelStateHolder.updateStatus(TunnelStatus.CONNECTING)
-                            launchVpnWithSettings(
-                                ctx = ctx,
-                                effectiveSettings = currentSettings.copy(egressRegion = preferredRegion),
-                                autoStrategyTag = null,
+                            val raceSummary = ParallelCountryTester.testAllCountriesInParallel(
+                                context = ctx,
+                                settings = currentSettings,
+                                extraAvailableRegions = telemetry.value.availableRegions,
+                                connectTimeoutMs = 1_300,
+                                onProgress = { state ->
+                                    _countryRaceState.value = state
+                                    _connectionStage.value = ConnectionStage.TestingCountries(
+                                        completed = state.completedCount,
+                                        total = state.totalCount,
+                                        reachableCount = state.reachableCount,
+                                        fastestRegion = state.fastestRegionCode,
+                                        fastestLatencyMs = state.fastestLatencyMs,
+                                    )
+                                },
                             )
-                            when (awaitAutoAttemptOutcome(timeoutMs = 7_000L)) {
-                                AutoAttemptOutcome.CONNECTED, AutoAttemptOutcome.CANCELLED -> return@launch
-                                AutoAttemptOutcome.FAILED_OR_TIMEOUT -> Unit
-                            }
-                            _connectionStage.value = ConnectionStage.SwitchingCountry(preferredRegion)
-                            delay(200L)
+                            if (!isActive || userCancelledConnect) return@launch
+                            lastRaceSummary = raceSummary
+                            val topPreview = raceSummary.results
+                                .filter { it.reachable }
+                                .take(5)
+                                .joinToString(", ") { "${it.regionCode}(${it.latencyMs}ms)" }
+                                .ifBlank { "none" }
+                            TunnelStateHolder.appendLog(
+                                LogLevel.TUNNEL,
+                                "Country Race [R$round] finished in ${raceSummary.durationMs}ms: ${raceSummary.rankedReachableRegions.size}/${raceSummary.results.size} reachable → Top: $topPreview",
+                            )
                         }
 
-                        val effectiveManual = if (currentSettings.isDoubleHopActive) {
-                            currentSettings
-                        } else if (round > 1 && currentSettings.egressRegion.isBlank()) {
-                            currentSettings.copy(egressRegion = "")
-                        } else {
-                            currentSettings
+                        val race = lastRaceSummary
+                        val rankedRegions = buildList {
+                            if (lastRegion.isNotBlank() && race?.resultsByRegion?.get(lastRegion)?.reachable == true) {
+                                add(lastRegion)
+                            }
+                            race?.rankedReachableRegions?.forEach { r ->
+                                if (r !in this) add(r)
+                            }
                         }
+                        val verifiedIps = race?.verifiedReachableServerIps.orEmpty()
+
+                        val explicitProbe = explicitRegion.takeIf { it.isNotBlank() }?.let { race?.resultsByRegion?.get(it) }
+                        val effectiveManual = when {
+                            currentSettings.isDoubleHopActive -> currentSettings
+                            explicitRegion.isNotBlank() && explicitProbe != null && !explicitProbe.reachable && rankedRegions.isNotEmpty() -> {
+                                TunnelStateHolder.appendLog(
+                                    LogLevel.INFO,
+                                    "Country Race: $explicitRegion unreachable; immediately prioritizing ${rankedRegions.size} reachable countries (${rankedRegions.take(4).joinToString(",")})…",
+                                )
+                                currentSettings.copy(egressRegion = "")
+                            }
+                            explicitRegion.isBlank() -> currentSettings.copy(egressRegion = "")
+                            else -> currentSettings
+                        }
+
                         _connectionStage.value = ConnectionStage.ConnectingRegion(
                             regionCode = if (effectiveManual.isDoubleHopActive) "" else effectiveManual.egressRegion.trim().uppercase(),
                             tunnels = manualTunnels,
                             ipCount = manualIpCount,
                         )
                         TunnelStateHolder.updateStatus(TunnelStatus.CONNECTING)
-                        launchVpnWithSettings(ctx, effectiveManual, autoStrategyTag = null)
+                        launchVpnWithSettings(
+                            ctx = ctx,
+                            effectiveSettings = effectiveManual,
+                            autoStrategyTag = null,
+                            prioritizedRegions = rankedRegions,
+                            prioritizedServerIps = verifiedIps,
+                        )
 
                         when (awaitAutoAttemptOutcome(timeoutMs = 11_000L)) {
                             AutoAttemptOutcome.CONNECTED, AutoAttemptOutcome.CANCELLED -> return@launch
@@ -467,6 +556,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                 var netAssessDeferred: kotlinx.coroutines.Deferred<com.example.data.NetworkQualityReport>? = null
                 var liveCachedHitsDeferred: kotlinx.coroutines.Deferred<List<com.example.model.ScannedIpResult>>? = null
                 var freshScoutDeferred: kotlinx.coroutines.Deferred<com.example.data.AutoDiscoveryResult>? = null
+                var countryRaceDeferred: kotlinx.coroutines.Deferred<CountryRaceSummary>? = null
                 try {
                     val currentSettings = if (round == 1 && overrideSettings != null) {
                         overrideSettings
@@ -513,6 +603,22 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
 
                     netAssessDeferred = async(Dispatchers.IO) {
                         AutoModeOptimizer.assessNetworkQuality(ctx, currentSettings)
+                    }
+
+                    // Launch 1 dedicated thread per available country in parallel right at t=0ms so
+                    // every country's reachability is known immediately with zero sequential country waiting!
+                    if (!currentSettings.isDoubleHopActive) {
+                        countryRaceDeferred = async(Dispatchers.IO) {
+                            ParallelCountryTester.testAllCountriesInParallel(
+                                context = ctx,
+                                settings = currentSettings,
+                                extraAvailableRegions = telemetry.value.availableRegions,
+                                connectTimeoutMs = 1_250,
+                                onProgress = { state ->
+                                    _countryRaceState.value = state
+                                },
+                            )
+                        }
                     }
 
                     val upgradedSni = (
@@ -653,6 +759,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                     if (netReport.grade == NetworkQualityGrade.OFFLINE) {
                         liveCachedHitsDeferred?.cancel()
                         freshScoutDeferred?.cancel()
+                        countryRaceDeferred?.cancel()
                         _connectionStage.value = ConnectionStage.Retrying(
                             round = round,
                             reason = "Offline",
@@ -672,6 +779,32 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
 
                     val explicitUserRegion = currentSettings.egressRegion.trim().uppercase()
                     val isDoubleHop = currentSettings.isDoubleHopActive
+                    var countryRaceSummary: CountryRaceSummary? = null
+                    var countryRaceLogged = false
+
+                    suspend fun resolveCountryRaceIfReady(maxWaitMs: Long): CountryRaceSummary? {
+                        if (countryRaceSummary != null) return countryRaceSummary
+                        val def = countryRaceDeferred ?: return null
+                        val res = runCatching {
+                            kotlinx.coroutines.withTimeoutOrNull(maxWaitMs) { def.await() }
+                        }.getOrNull()
+                        if (res != null) {
+                            countryRaceSummary = res
+                            if (!countryRaceLogged) {
+                                countryRaceLogged = true
+                                val topPreview = res.results
+                                    .filter { it.reachable }
+                                    .take(5)
+                                    .joinToString(", ") { "${it.regionCode}(${it.latencyMs}ms)" }
+                                    .ifBlank { "none" }
+                                TunnelStateHolder.appendLog(
+                                    LogLevel.TUNNEL,
+                                    "Auto Mode [Country Race R$round] finished in ${res.durationMs}ms: ${res.rankedReachableRegions.size}/${res.results.size} reachable (1 thread/country) → Top: $topPreview",
+                                )
+                            }
+                        }
+                        return countryRaceSummary
+                    }
 
                     // Step 1 (Pool A): Ultra-fast saved/cached IP verification (already ran in parallel!)
                     if (useCacheThisRound && isActive && !userCancelledConnect) {
@@ -718,13 +851,32 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                                 )
                             }
 
+                            val cachedRace = resolveCountryRaceIfReady(maxWaitMs = 900L)
+                            val cachedRankedRegions = buildList {
+                                if (preferredRegion.isNotBlank() && cachedRace?.resultsByRegion?.get(preferredRegion)?.reachable == true) {
+                                    add(preferredRegion)
+                                }
+                                cachedRace?.rankedReachableRegions?.forEach { r -> if (r !in this) add(r) }
+                            }
+                            val cachedVerifiedIps = cachedRace?.verifiedReachableServerIps.orEmpty()
+                            val explicitDeadInPoolA = explicitUserRegion.isNotBlank() &&
+                                !isDoubleHop &&
+                                cachedRace?.resultsByRegion?.get(explicitUserRegion)?.reachable == false &&
+                                cachedRankedRegions.isNotEmpty()
+
                             val cachedBaseTimeout = netReport.recommendedAttemptTimeoutMs.coerceIn(10_000L, 14_000L)
-                            val cachedPhases: List<Pair<String, Long>> = if (explicitUserRegion.isNotBlank() && !isDoubleHop) {
+                            val cachedPhases: List<Pair<String, Long>> = if (explicitUserRegion.isNotBlank() && !isDoubleHop && !explicitDeadInPoolA) {
                                 listOf(explicitUserRegion to cachedBaseTimeout, "" to cachedBaseTimeout)
                             } else if (isDoubleHop) {
                                 // In Psiphon-in-Psiphon, Hop 1 is ALWAYS AUTO ("") while Hop 2 locks onto explicitUserRegion
                                 listOf(explicitUserRegion to (cachedBaseTimeout + 1_000L))
                             } else {
+                                if (explicitDeadInPoolA) {
+                                    TunnelStateHolder.appendLog(
+                                        LogLevel.INFO,
+                                        "Auto Mode [Pool A]: $explicitUserRegion unreachable in parallel test; dialing fastest verified countries (${cachedRankedRegions.take(4).joinToString(",")}) immediately…",
+                                    )
+                                }
                                 listOf("" to cachedBaseTimeout)
                             }
 
@@ -768,11 +920,14 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                                     ctx = ctx,
                                     effectiveSettings = cachedSettings,
                                     autoStrategyTag = "Cached:${refinedCached.name}[$tagRegion]",
+                                    prioritizedRegions = cachedRankedRegions,
+                                    prioritizedServerIps = cachedVerifiedIps,
                                 )
 
                                 when (awaitAutoAttemptOutcome(timeoutMs = phaseTimeoutMs)) {
                                     AutoAttemptOutcome.CONNECTED -> {
                                         freshScoutDeferred?.cancel()
+                                        countryRaceDeferred?.cancel()
                                         lastConnectedFromCache = true
                                         val liveRegion = telemetry.value.connectedRegion.trim().uppercase()
                                             .ifBlank { targetRegion }
@@ -797,6 +952,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                                     }
                                     AutoAttemptOutcome.CANCELLED -> {
                                         freshScoutDeferred?.cancel()
+                                        countryRaceDeferred?.cancel()
                                         return@launch
                                     }
                                     AutoAttemptOutcome.FAILED_OR_TIMEOUT -> {
@@ -899,6 +1055,19 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                         )
                     }
 
+                    val poolBRace = resolveCountryRaceIfReady(maxWaitMs = 1_200L)
+                    val poolBRankedRegions = buildList {
+                        if (preferredRegion.isNotBlank() && poolBRace?.resultsByRegion?.get(preferredRegion)?.reachable == true) {
+                            add(preferredRegion)
+                        }
+                        poolBRace?.rankedReachableRegions?.forEach { r -> if (r !in this) add(r) }
+                    }
+                    val poolBVerifiedIps = poolBRace?.verifiedReachableServerIps.orEmpty()
+                    val explicitDeadInPoolB = explicitUserRegion.isNotBlank() &&
+                        !isDoubleHop &&
+                        poolBRace?.resultsByRegion?.get(explicitUserRegion)?.reachable == false &&
+                        poolBRankedRegions.isNotEmpty()
+
                     val baseAttemptTimeoutMs = netReport.recommendedAttemptTimeoutMs
                     for ((index, strategy) in strategies.withIndex()) {
                         if (!isActive || userCancelledConnect) return@launch
@@ -906,7 +1075,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
 
                         val regionAttempts = when {
                             isDoubleHop -> listOf(explicitUserRegion)
-                            explicitUserRegion.isNotBlank() && index == 0 -> listOf(explicitUserRegion, "")
+                            explicitUserRegion.isNotBlank() && index == 0 && !explicitDeadInPoolB -> listOf(explicitUserRegion, "")
                             else -> listOf("")
                         }
 
@@ -942,6 +1111,8 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                                 ctx = ctx,
                                 effectiveSettings = attemptSettings,
                                 autoStrategyTag = "R$round:${strategy.name} [$regionTag]",
+                                prioritizedRegions = poolBRankedRegions,
+                                prioritizedServerIps = poolBVerifiedIps,
                             )
 
                             val attemptTimeoutMs = when {
@@ -1035,6 +1206,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                     netAssessDeferred?.cancel()
                     liveCachedHitsDeferred?.cancel()
                     freshScoutDeferred?.cancel()
+                    countryRaceDeferred?.cancel()
                 }
             }
         }
@@ -1099,6 +1271,8 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
         ctx: Application,
         effectiveSettings: PhoenixSettings,
         autoStrategyTag: String?,
+        prioritizedRegions: List<String> = emptyList(),
+        prioritizedServerIps: Set<String> = emptySet(),
     ) {
         // Build Hop 1 (and optional Hop 2 for Psiphon-in-Psiphon) config JSON & entries concurrently
         val (bootstrap, ipcPaths, hop2IpcPaths) = kotlinx.coroutines.coroutineScope {
@@ -1109,7 +1283,12 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                 PsiphonConfigBuilder.buildConfigJson(ctx, effectiveSettings)
             }
             val entriesDef = async(Dispatchers.Default) {
-                PsiphonConfigBuilder.resolveEffectiveServerEntries(ctx, effectiveSettings)
+                PsiphonConfigBuilder.resolveEffectiveServerEntries(
+                    context = ctx,
+                    settings = effectiveSettings,
+                    prioritizedRegions = prioritizedRegions,
+                    prioritizedServerIps = prioritizedServerIps,
+                )
             }
             val hop2Def = if (effectiveSettings.psiphonInPsiphonEnabled) {
                 async(Dispatchers.Default) {
@@ -1261,6 +1440,9 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
         errorRecoveryJob = null
         autoConnectJob?.cancel()
         autoConnectJob = null
+        countryRaceJob?.cancel()
+        countryRaceJob = null
+        _countryRaceState.update { it.copy(isTesting = false) }
         realDelayJob?.cancel()
         realDelayJob = null
         _realDelayState.value = RealDelayState.Idle

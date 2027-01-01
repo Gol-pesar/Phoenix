@@ -131,6 +131,7 @@ fun PhoenixApp(
     val connectionStage by viewModel.connectionStage.collectAsStateWithLifecycle()
     val realDelayState by viewModel.realDelayState.collectAsStateWithLifecycle()
     val cfProxyScanState by viewModel.cfProxyScanState.collectAsStateWithLifecycle()
+    val countryRaceState by viewModel.countryRaceState.collectAsStateWithLifecycle()
 
     val resolvedLanguage = settings.language
     val strings = remember(resolvedLanguage) { AppStringsProvider.get(resolvedLanguage) }
@@ -513,6 +514,7 @@ fun PhoenixApp(
                                         telemetry = telemetry,
                                         connectionStage = connectionStage,
                                         realDelayState = realDelayState,
+                                        countryRaceState = countryRaceState,
                                         bootstrapStatus = bootstrapStatus,
                                         lanIp = lanIp,
                                         elapsedSeconds = elapsedSeconds,
@@ -520,6 +522,7 @@ fun PhoenixApp(
                                         onReconnect = { viewModel.reconnectVpnService() },
                                         onKillServer = { viewModel.killVpnServer() },
                                         onTestRealDelay = { viewModel.testRealDelay() },
+                                        onTestAllCountries = { viewModel.testAllCountriesNow() },
                                         onToggleAutoMode = { enabled -> viewModel.setAutoModeEnabled(enabled) },
                                         onTogglePsiphonInPsiphon = { enabled -> viewModel.setPsiphonInPsiphonEnabled(enabled) },
                                         onTogglePsiphonCloudflare = { enabled -> viewModel.setPsiphonCloudflareEnabled(enabled) },

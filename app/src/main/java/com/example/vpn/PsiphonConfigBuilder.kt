@@ -72,6 +72,8 @@ object PsiphonConfigBuilder {
         val isFrontedCapable: Boolean,
         val prefix: String,
         val jsonText: String,
+        val region: String = "",
+        val ipAddress: String = "",
     )
 
     fun loadBundledConfigJson(context: Context): String {
@@ -131,9 +133,19 @@ object PsiphonConfigBuilder {
         }.joinToString("\n")
     }
 
-    fun resolveEffectiveServerEntries(context: Context, settings: PhoenixSettings): String {
+    fun resolveEffectiveServerEntries(
+        context: Context,
+        settings: PhoenixSettings,
+        prioritizedRegions: List<String> = emptyList(),
+        prioritizedServerIps: Set<String> = emptySet(),
+    ): String {
         val combined = resolveRawUnfrontedServerEntries(context, settings)
-        return applyFrontingToServerEntries(combined, settings)
+        return applyFrontingToServerEntries(
+            rawEntries = combined,
+            settings = settings,
+            prioritizedRegions = prioritizedRegions,
+            prioritizedServerIps = prioritizedServerIps,
+        )
     }
 
     fun resolveHop1InternalPorts(userSocksPort: Int, userHttpPort: Int): Pair<Int, Int> {
@@ -551,10 +563,29 @@ object PsiphonConfigBuilder {
      * Ultra-fast RAM-cached fronting patcher: parses & classifies bundled server entries ONCE
      * so subsequent step transitions patch ONLY the few fronted entries in < 10 ms!
      */
-    fun applyFrontingToServerEntries(rawEntries: String, settings: PhoenixSettings): String {
+    fun applyFrontingToServerEntries(
+        rawEntries: String,
+        settings: PhoenixSettings,
+        prioritizedRegions: List<String> = emptyList(),
+        prioritizedServerIps: Set<String> = emptySet(),
+    ): String {
         val trimmed = rawEntries.trim()
         if (trimmed.isBlank()) return ""
-        if (!settings.domainFrontingEnabled && !settings.ipFrontingEnabled) return trimmed
+
+        val regionRankMap = LinkedHashMap<String, Int>(prioritizedRegions.size)
+        prioritizedRegions.forEachIndexed { idx, code ->
+            val clean = code.trim().uppercase(Locale.US)
+            if (clean.length == 2 && clean !in regionRankMap) {
+                regionRankMap[clean] = idx
+            }
+        }
+        val hasPriorityOrder = regionRankMap.isNotEmpty() || prioritizedServerIps.isNotEmpty()
+
+        fun priorityScore(region: String, ip: String): Int {
+            val ipBoost = if (ip.isNotEmpty() && ip in prioritizedServerIps) 0 else 10_000
+            val regRank = regionRankMap[region] ?: 5_000
+            return ipBoost + regRank
+        }
 
         val cleanIps = settings.parsedCleanFrontingIps()
         val sniList = if (settings.frontingEmptySni) {
@@ -577,10 +608,31 @@ object PsiphonConfigBuilder {
 
         val hasExplicitOverride = (settings.domainFrontingEnabled && (settings.frontingEmptySni || sniList.isNotEmpty() || meekHost.isNotBlank())) ||
             (settings.ipFrontingEnabled && cleanIps.isNotEmpty())
-        if (!hasExplicitOverride) return trimmed
 
-        val parsed = getOrParseEntries(trimmed)
-        if (parsed.isEmpty()) return ""
+        if (!settings.domainFrontingEnabled && !settings.ipFrontingEnabled) {
+            if (!hasPriorityOrder) return trimmed
+            val parsedDirect = getOrParseEntries(trimmed)
+            if (parsedDirect.isEmpty()) return trimmed
+            return parsedDirect
+                .sortedBy { priorityScore(it.region, it.ipAddress) }
+                .joinToString("\n") { it.rawLine }
+        }
+        if (!hasExplicitOverride) {
+            if (!hasPriorityOrder) return trimmed
+            val parsedDirect = getOrParseEntries(trimmed)
+            if (parsedDirect.isEmpty()) return trimmed
+            return parsedDirect
+                .sortedBy { priorityScore(it.region, it.ipAddress) }
+                .joinToString("\n") { it.rawLine }
+        }
+
+        val rawParsed = getOrParseEntries(trimmed)
+        if (rawParsed.isEmpty()) return ""
+        val parsed = if (hasPriorityOrder) {
+            rawParsed.sortedBy { priorityScore(it.region, it.ipAddress) }
+        } else {
+            rawParsed
+        }
 
         val frontedLines = ArrayList<String>(48)
         val otherLines = ArrayList<String>(parsed.size)
@@ -625,11 +677,9 @@ object PsiphonConfigBuilder {
             frontedLines.add(encodeHexFast(entry.prefix + patched.toString()))
         }
 
-        // When FRONTED_MEEK is explicitly selected (e.g. Auto Mode Strategy 1) and fronted entries
-        // exist, pass ONLY the patched fronted entries! Passing thousands of unusable unfronted entries
-        // forces Psiphon's BoltDB to fsync megabytes synchronously before dialing.
-        // When AUTO is selected (e.g. Strategy 2 Full-Spectrum), spread 220 evenly strided unfronted
-        // entries alongside the patched fronted entries so Psiphon races all protocols simultaneously.
+        // When FRONTED_MEEK is explicitly selected and fronted entries exist, pass ONLY the patched fronted entries.
+        // When AUTO is selected, place verified reachable countries' unfronted entries FIRST (then strided rest)
+        // alongside the patched fronted entries so Psiphon races the proven fastest countries immediately!
         val onlyFrontedNeeded = settings.tunnelProtocolPreset == com.example.model.TunnelProtocolPreset.FRONTED_MEEK &&
             frontedLines.isNotEmpty()
         val trailingUnfronted = when {
@@ -637,6 +687,13 @@ object PsiphonConfigBuilder {
             frontedLines.isNotEmpty() -> {
                 if (otherLines.size <= 220) {
                     otherLines
+                } else if (hasPriorityOrder) {
+                    // Keep the top 140 highest-ranked reachable-country entries verbatim + 80 strided diversity entries
+                    val topBlock = otherLines.take(140)
+                    val rest = otherLines.drop(140)
+                    val step = rest.size.toDouble() / 80.0
+                    val diverse = List(80) { i -> rest[(i * step).toInt().coerceAtMost(rest.lastIndex)] }
+                    topBlock + diverse
                 } else {
                     val step = otherLines.size.toDouble() / 220.0
                     List(220) { i -> otherLines[(i * step).toInt().coerceAtMost(otherLines.lastIndex)] }
@@ -716,12 +773,16 @@ object PsiphonConfigBuilder {
                 (capabilities != null && (0 until capabilities.length()).any { idx ->
                     capabilities.optString(idx).startsWith("FRONTED-", ignoreCase = true)
                 })
+            val region = decoded.json.optString("region").trim().uppercase(Locale.US)
+            val ipAddress = decoded.json.optString("ipAddress").trim()
             out.add(
                 ParsedServerLine(
                     rawLine = cleanLine,
                     isFrontedCapable = isFrontedCapable,
                     prefix = if (isFrontedCapable) decoded.prefix else "",
                     jsonText = if (isFrontedCapable) decoded.json.toString() else "",
+                    region = region,
+                    ipAddress = ipAddress,
                 ),
             )
         }

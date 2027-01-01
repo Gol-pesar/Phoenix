@@ -81,6 +81,7 @@ import com.example.data.NetworkUtils
 import com.example.i18n.LocalAppStrings
 import com.example.model.AppLanguage
 import com.example.model.ConnectionStage
+import com.example.model.CountryRaceState
 import com.example.model.DpiEvasionMode
 import com.example.model.EgressRegionItem
 import com.example.model.EgressRegions
@@ -100,6 +101,7 @@ fun TunnelDashboardScreen(
     telemetry: TunnelTelemetry,
     connectionStage: ConnectionStage,
     realDelayState: RealDelayState,
+    countryRaceState: CountryRaceState = CountryRaceState(),
     bootstrapStatus: BootstrapConfigStatus,
     lanIp: String,
     elapsedSeconds: Long,
@@ -107,6 +109,7 @@ fun TunnelDashboardScreen(
     onReconnect: () -> Unit,
     onKillServer: () -> Unit,
     onTestRealDelay: () -> Unit,
+    onTestAllCountries: () -> Unit = {},
     onToggleAutoMode: (Boolean) -> Unit,
     onTogglePsiphonInPsiphon: (Boolean) -> Unit,
     onTogglePsiphonCloudflare: (Boolean) -> Unit,
@@ -1130,7 +1133,7 @@ fun TunnelDashboardScreen(
 
     if (showRegionSheet) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-        val combinedRegions = remember(telemetry.availableRegions) {
+        val combinedRegions = remember(telemetry.availableRegions, countryRaceState.resultsByRegion) {
             val baseCodes = EgressRegions.defaultList.map { it.code }.toSet()
             val excludedCodes = setOf("IL", "IR")
             val extra = telemetry.availableRegions
@@ -1139,7 +1142,27 @@ fun TunnelDashboardScreen(
                     up.isNotBlank() && up !in baseCodes && up !in excludedCodes
                 }
                 .map { EgressRegions.findByCode(it) }
-            EgressRegions.defaultList + extra
+            val all = EgressRegions.defaultList + extra
+            val results = countryRaceState.resultsByRegion
+            if (results.isEmpty()) {
+                all
+            } else {
+                val autoItem = all.filter { it.code.isBlank() }
+                val countriesSorted = all.filter { it.code.isNotBlank() }.sortedWith(
+                    compareBy<EgressRegionItem> { item ->
+                        val p = results[item.code.uppercase()]
+                        when {
+                            p == null -> 1
+                            p.reachable -> 0
+                            else -> 2
+                        }
+                    }.thenBy { item ->
+                        val p = results[item.code.uppercase()]
+                        if (p != null && p.reachable) p.latencyMs else Long.MAX_VALUE
+                    },
+                )
+                autoItem + countriesSorted
+            }
         }
         val showCfProxyCountryList = settings.psiphonCloudflareEnabled && cfProxyGroups.isNotEmpty()
 
@@ -1154,6 +1177,7 @@ fun TunnelDashboardScreen(
                     .padding(horizontal = 20.dp),
             ) {
                 Row(
+                    modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
@@ -1174,7 +1198,51 @@ fun TunnelDashboardScreen(
                         },
                         style = MaterialTheme.typography.titleLarge,
                         color = cs.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
                     )
+                    if (!showCfProxyCountryList) {
+                        FilledTonalButton(
+                            onClick = onTestAllCountries,
+                            enabled = !countryRaceState.isTesting,
+                            shape = RoundedCornerShape(50),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            modifier = Modifier.testTag("test_all_countries_button"),
+                        ) {
+                            if (countryRaceState.isTesting) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(14.dp),
+                                    strokeWidth = 2.dp,
+                                    color = cs.primary,
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = String.format(
+                                        strings.testingCountriesProgress,
+                                        countryRaceState.completedCount,
+                                        countryRaceState.totalCount.coerceAtLeast(1),
+                                    ),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = PhoenixIcons.Bolt,
+                                    contentDescription = strings.testAllCountriesBtn,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    text = strings.testAllCountriesBtn,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            }
+                        }
+                    }
                 }
                 Spacer(Modifier.height(4.dp))
                 Text(
@@ -1182,6 +1250,20 @@ fun TunnelDashboardScreen(
                     style = MaterialTheme.typography.bodySmall,
                     color = cs.onSurfaceVariant,
                 )
+                if (!showCfProxyCountryList && countryRaceState.isTesting && countryRaceState.totalCount > 0) {
+                    Spacer(Modifier.height(8.dp))
+                    LinearProgressIndicator(
+                        progress = {
+                            (countryRaceState.completedCount.toFloat() / countryRaceState.totalCount.toFloat()).coerceIn(0f, 1f)
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(4.dp)
+                            .clip(RoundedCornerShape(50)),
+                        color = cs.primary,
+                        trackColor = cs.primary.copy(alpha = 0.18f),
+                    )
+                }
                 Spacer(Modifier.height(12.dp))
 
                 LazyColumn(
@@ -1340,6 +1422,9 @@ fun TunnelDashboardScreen(
                         items(combinedRegions, key = { it.code.ifBlank { "AUTO" } }) { item: EgressRegionItem ->
                             val isSelected = item.code.equals(settings.egressRegion, ignoreCase = true)
                             val primaryName = item.displayName(settings.language)
+                            val probeResult = item.code.takeIf { it.isNotBlank() }?.let {
+                                countryRaceState.resultsByRegion[it.uppercase()]
+                            }
                             val subtitleLine = when {
                                 item.code.isBlank() -> item.nameEn.takeIf { !it.equals(primaryName, ignoreCase = true) }.orEmpty()
                                 settings.language == AppLanguage.EN -> ""
@@ -1402,6 +1487,53 @@ fun TunnelDashboardScreen(
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis,
                                             )
+                                        }
+                                    }
+                                    if (item.code.isNotBlank()) {
+                                        when {
+                                            probeResult != null && probeResult.reachable -> {
+                                                Surface(
+                                                    shape = RoundedCornerShape(8.dp),
+                                                    color = cs.tertiary.copy(alpha = 0.16f),
+                                                    border = BorderStroke(0.8.dp, cs.tertiary.copy(alpha = 0.42f)),
+                                                ) {
+                                                    Text(
+                                                        text = "${probeResult.latencyMs}ms",
+                                                        fontFamily = MonoFontFamily,
+                                                        fontSize = 11.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = cs.tertiary,
+                                                        maxLines = 1,
+                                                        softWrap = false,
+                                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                                    )
+                                                }
+                                            }
+                                            countryRaceState.isTesting && probeResult == null -> {
+                                                CircularProgressIndicator(
+                                                    modifier = Modifier.size(16.dp),
+                                                    strokeWidth = 2.dp,
+                                                    color = cs.primary,
+                                                )
+                                            }
+                                            probeResult != null && !probeResult.reachable -> {
+                                                Surface(
+                                                    shape = RoundedCornerShape(8.dp),
+                                                    color = cs.error.copy(alpha = 0.12f),
+                                                    border = BorderStroke(0.8.dp, cs.error.copy(alpha = 0.35f)),
+                                                ) {
+                                                    Text(
+                                                        text = strings.countryUnreachableLabel,
+                                                        fontFamily = MonoFontFamily,
+                                                        fontSize = 10.5.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = cs.error,
+                                                        maxLines = 1,
+                                                        softWrap = false,
+                                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                                                    )
+                                                }
+                                            }
                                         }
                                     }
                                     if (isSelected) {
@@ -1794,6 +1926,19 @@ private fun ConnectionStageBanner(
             val base = String.format(strings.stageCheckingCache, stage.ipCount)
             if (stage.bgScoutThreads > 0) "$base • +${stage.bgScoutThreads}T" else base
         }
+        is ConnectionStage.TestingCountries -> {
+            val base = String.format(
+                strings.stageTestingCountries,
+                stage.completed,
+                stage.total,
+                stage.reachableCount,
+            )
+            if (stage.fastestRegion.isNotBlank() && stage.fastestLatencyMs > 0L) {
+                "$base • ${EgressRegions.flagForCode(stage.fastestRegion)} ${stage.fastestLatencyMs}ms"
+            } else {
+                base
+            }
+        }
         is ConnectionStage.ConnectingCached -> {
             val base = String.format(
                 strings.stageConnectingCached,
@@ -1857,7 +2002,7 @@ private fun ConnectionStageBanner(
 
     val currentStepIndex = when (stage) {
         is ConnectionStage.AssessingNetwork, is ConnectionStage.CheckingCacheIps -> 1
-        is ConnectionStage.ConnectingCached -> 2
+        is ConnectionStage.TestingCountries, is ConnectionStage.ConnectingCached -> 2
         is ConnectionStage.CacheFallbackToAuto, is ConnectionStage.ScanningAkamai, is ConnectionStage.Retrying -> 3
         is ConnectionStage.SelectingBestRoute -> 4
         is ConnectionStage.ConnectingRegion, is ConnectionStage.SwitchingCountry -> 5
@@ -1931,6 +2076,17 @@ private fun ConnectionStageBanner(
 
             if (stage is ConnectionStage.ScanningAkamai && stage.total > 0) {
                 val fraction = (stage.scanned.toFloat() / stage.total.toFloat()).coerceIn(0f, 1f)
+                LinearProgressIndicator(
+                    progress = { fraction },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(5.dp)
+                        .clip(RoundedCornerShape(50)),
+                    color = bannerTint,
+                    trackColor = bannerTint.copy(alpha = 0.18f),
+                )
+            } else if (stage is ConnectionStage.TestingCountries && stage.total > 0) {
+                val fraction = (stage.completed.toFloat() / stage.total.toFloat()).coerceIn(0f, 1f)
                 LinearProgressIndicator(
                     progress = { fraction },
                     modifier = Modifier

@@ -280,4 +280,8 @@ internal object PersianStrings : PhoenixStrings {
     override val confirmChangeCountryTitle = "تغییر کشور سرور؟"
     override val confirmChangeCountryMessage = "آیا می‌خواهید کشور سرور به «%s» تغییر کند؟ در صورت فعال بودن اتصال، سایفون متوقف شده و دوباره از ابتدا به کشور جدید متصل می‌شود."
     override val confirmActionBtn = "بله، تأیید"
+    override val stageTestingCountries = "تست همزمان %d از %d کشور (%d در دسترس)"
+    override val testAllCountriesBtn = "تست همزمان همه"
+    override val testingCountriesProgress = "%d از %d…"
+    override val countryUnreachableLabel = "مسدود"
 }

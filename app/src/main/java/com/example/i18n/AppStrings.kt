@@ -302,6 +302,10 @@ interface PhoenixStrings {
     val confirmChangeCountryTitle: String
     val confirmChangeCountryMessage: String
     val confirmActionBtn: String
+    val stageTestingCountries: String
+    val testAllCountriesBtn: String
+    val testingCountriesProgress: String
+    val countryUnreachableLabel: String
 
     fun paletteName(palette: PhoenixColorPalette): String = when (palette) {
         PhoenixColorPalette.EMBER -> paletteEmber

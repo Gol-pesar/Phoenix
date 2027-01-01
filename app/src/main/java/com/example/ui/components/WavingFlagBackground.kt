@@ -179,7 +179,7 @@ fun WavingFlagBackground(
     }
 }
 
-private object HighResFlagRenderer {
+internal object HighResFlagRenderer {
     private const val WIDTH = 960
     private const val HEIGHT = 640
 
@@ -191,6 +191,107 @@ private object HighResFlagRenderer {
         val c = AndroidCanvas(bmp)
         drawCountryFlag(c, code, WIDTH.toFloat(), HEIGHT.toFloat())
         return bmp.asImageBitmap().also { cache.put(code, it) }
+    }
+
+    /**
+     * Renders a crisp full-color rounded country flag bitmap for the notification drawer large icon.
+     */
+    fun renderNotificationLargeFlag(code: String, size: Int = 128): Bitmap {
+        val clean = code.trim().uppercase(Locale.US)
+        val out = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val canvas = AndroidCanvas(out)
+        val flagW = (size * 0.88f).roundToInt()
+        val flagH = (flagW * 0.68f).roundToInt()
+        val left = (size - flagW) / 2f
+        val top = (size - flagH) / 2f
+        val corner = size * 0.10f
+
+        val rawFlag = Bitmap.createBitmap(flagW, flagH, Bitmap.Config.ARGB_8888)
+        drawCountryFlag(AndroidCanvas(rawFlag), clean, flagW.toFloat(), flagH.toFloat())
+
+        val clipPath = Path().apply {
+            addRoundRect(RectF(left, top, left + flagW, top + flagH), corner, corner, Path.Direction.CW)
+        }
+        canvas.save()
+        canvas.clipPath(clipPath)
+        canvas.drawBitmap(rawFlag, left, top, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+        canvas.restore()
+        rawFlag.recycle()
+
+        val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0x44000000
+            style = Paint.Style.STROKE
+            strokeWidth = 2f
+        }
+        canvas.drawRoundRect(RectF(left, top, left + flagW, top + flagH), corner, corner, borderPaint)
+        return out
+    }
+
+    /**
+     * Renders the actual country flag for the Android status bar (`setSmallIcon`).
+     * Preserves true RGB colors (for color status bars such as MIUI/HyperOS) while encoding
+     * high-contrast luminance into the alpha channel + crisp flag border so monochrome Android
+     * status bars (Pixel/Samsung/AOSP) render the actual flag pattern (Union Jack, stripes,
+     * stars, crosses) instead of a solid white box or text code like "GB".
+     */
+    fun renderStatusBarFlagBitmap(code: String, size: Int = 72): Bitmap {
+        val clean = code.trim().uppercase(Locale.US)
+        val out = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val canvas = AndroidCanvas(out)
+        val flagW = (size * 0.86f).roundToInt()
+        val flagH = (flagW * 0.68f).roundToInt()
+        val left = (size - flagW) / 2f
+        val top = (size - flagH) / 2f
+        val corner = size * 0.09f
+
+        val rawFlag = Bitmap.createBitmap(flagW, flagH, Bitmap.Config.ARGB_8888)
+        drawCountryFlag(AndroidCanvas(rawFlag), clean, flagW.toFloat(), flagH.toFloat())
+
+        // Dual-mode pixel pass: keep real RGB colors AND map perceptual luminance to crisp alpha bands
+        // so monochrome status bars display distinct light/mid/dark flag bands & symbols cleanly.
+        val pixels = IntArray(flagW * flagH)
+        rawFlag.getPixels(pixels, 0, flagW, 0, 0, flagW, flagH)
+        for (i in pixels.indices) {
+            val px = pixels[i]
+            val srcA = (px ushr 24) and 0xFF
+            if (srcA == 0) continue
+            val r = (px ushr 16) and 0xFF
+            val g = (px ushr 8) and 0xFF
+            val b = px and 0xFF
+            val lum = (0.299f * r + 0.587f * g + 0.114f * b) / 255f
+            val mappedAlpha = when {
+                lum >= 0.78f -> 255
+                lum >= 0.45f -> 185
+                lum >= 0.24f -> 125
+                else -> 58
+            }
+            val finalA = ((mappedAlpha * srcA) / 255).coerceIn(0, 255)
+            pixels[i] = (finalA shl 24) or (r shl 16) or (g shl 8) or b
+        }
+        rawFlag.setPixels(pixels, 0, flagW, 0, 0, flagW, flagH)
+
+        val clipPath = Path().apply {
+            addRoundRect(RectF(left, top, left + flagW, top + flagH), corner, corner, Path.Direction.CW)
+        }
+        canvas.save()
+        canvas.clipPath(clipPath)
+        canvas.drawBitmap(rawFlag, left, top, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+        canvas.restore()
+        rawFlag.recycle()
+
+        // Crisp flag border ensures even dark-edged flags (e.g. DE black top stripe) hold a clean flag frame
+        val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xE6FFFFFF.toInt()
+            style = Paint.Style.STROKE
+            strokeWidth = 2.6f
+        }
+        canvas.drawRoundRect(
+            RectF(left + 1f, top + 1f, left + flagW - 1f, top + flagH - 1f),
+            corner,
+            corner,
+            borderPaint,
+        )
+        return out
     }
 
     private fun paint(colorInt: Int, style: Paint.Style = Paint.Style.FILL, strokeW: Float = 0f): Paint =
