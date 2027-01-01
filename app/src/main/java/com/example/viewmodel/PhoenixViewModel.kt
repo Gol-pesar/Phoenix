@@ -55,6 +55,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
@@ -197,51 +198,11 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
     private fun prewarmAutoModeEngine() {
         viewModelScope.launch(Dispatchers.IO) {
             val ctx = getApplication<Application>()
+            // Pre-warm thread pools & load bundled config/entries into RAM (ZERO unsolicited network
+            // scan traffic on app launch so mobile carriers NEVER throttle us before Connect is tapped!)
             AutoModeOptimizer.prewarmPools(ctx, settings.value.ipScanConcurrency)
-            // Also pre-load bundled config & server entries into RAM so first connect takes 0 ms
             PsiphonConfigBuilder.loadBundledConfigJson(ctx)
             PsiphonConfigBuilder.loadBundledServerEntries(ctx)
-
-            // Wait briefly for initial settings flow to settle, then quietly pre-scan Akamai IPs & pings
-            delay(350L)
-            val current = settings.value
-            if (current.autoModeEnabled && telemetry.value.status == TunnelStatus.DISCONNECTED) {
-                runCatching {
-                    val discovery = AutoModeOptimizer.discoverRankedStrategies(
-                        context = ctx,
-                        baseSettings = current,
-                        onScanProgress = { scanned, total, cleanFound, _, _, liveHits ->
-                            if (scanJob?.isActive != true) {
-                                _scanProgress.value = IpScanProgress(
-                                    isScanning = scanned < total && cleanFound < 20,
-                                    scannedCount = scanned,
-                                    totalCount = total,
-                                    cleanCount = cleanFound,
-                                    currentIp = liveHits.firstOrNull()?.ip.orEmpty(),
-                                    results = liveHits,
-                                )
-                            }
-                        },
-                    )
-                    if (scanJob?.isActive != true && discovery.discoveredHits.isNotEmpty()) {
-                        _scanProgress.value = IpScanProgress(
-                            isScanning = false,
-                            scannedCount = discovery.scannedCount,
-                            totalCount = discovery.totalCount,
-                            cleanCount = discovery.discoveredHits.size,
-                            currentIp = "",
-                            results = discovery.discoveredHits,
-                        )
-                        val dpiTag = discovery.optimalDpiProfile?.let {
-                            " • Best DPI: ${it.shortLabel()} (${it.latencyMs}ms)"
-                        }.orEmpty()
-                        TunnelStateHolder.appendLog(
-                            LogLevel.INFO,
-                            "Auto Mode pre-scan ready: ${discovery.discoveredHits.size} clean Akamai IPs (best ping ${discovery.bestLatencyMs} ms)$dpiTag.",
-                        )
-                    }
-                }
-            }
         }
     }
 
@@ -393,7 +354,10 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun startVpnService(bypassAutoCache: Boolean = false) {
+    fun startVpnService(
+        bypassAutoCache: Boolean = false,
+        overrideSettings: PhoenixSettings? = null,
+    ) {
         val ctx = getApplication<Application>()
         refreshLanIp()
 
@@ -405,13 +369,18 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
 
         TunnelStateHolder.updateStatus(TunnelStatus.CONNECTING)
 
-        if (!settings.value.autoModeEnabled) {
+        val initialAutoMode = overrideSettings?.autoModeEnabled ?: settings.value.autoModeEnabled
+        if (!initialAutoMode) {
             lastConnectedFromCache = false
             autoConnectJob = viewModelScope.launch(Dispatchers.IO) {
                 var round = 1
                 try {
                     while (isActive && !userCancelledConnect) {
-                        val currentSettings = settings.value
+                        val currentSettings = if (round == 1 && overrideSettings != null) {
+                            overrideSettings
+                        } else {
+                            settingsRepository.settingsFlow.first()
+                        }
                         val manualTunnels = if (currentSettings.multiConnectionEnabled) currentSettings.multiConnectionCount else 1
                         val manualIpCount = currentSettings.parsedCleanFrontingIps().size
                         val lastRegion = settingsRepository.getLastConnectedRegion()
@@ -499,7 +468,11 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                 var liveCachedHitsDeferred: kotlinx.coroutines.Deferred<List<com.example.model.ScannedIpResult>>? = null
                 var freshScoutDeferred: kotlinx.coroutines.Deferred<com.example.data.AutoDiscoveryResult>? = null
                 try {
-                    val currentSettings = settings.value
+                    val currentSettings = if (round == 1 && overrideSettings != null) {
+                        overrideSettings
+                    } else {
+                        settingsRepository.settingsFlow.first()
+                    }
                     val profile = AutoModeOptimizer.detectDeviceProfile(ctx)
                     val cached = if (round == 1) settingsRepository.getLastSuccessfulAutoStrategy() else null
                     val storedLastRegion = settingsRepository.getLastConnectedRegion()
@@ -509,16 +482,17 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
 
                     val savedManualIps = currentSettings.parsedCleanFrontingIps()
                     val cachedIps = (
-                        cached?.frontingCleanIp
-                            ?.split(',', '\n', ';', ' ')
-                            ?.map { it.trim() }
-                            ?.filter { it.isNotEmpty() }
-                            .orEmpty() + savedManualIps
+                        savedManualIps +
+                            cached?.frontingCleanIp
+                                ?.split(',', '\n', ';', ' ')
+                                ?.map { it.trim() }
+                                ?.filter { it.isNotEmpty() }
+                                .orEmpty()
                         ).distinct()
 
-                    val initialScanThreads = profile.probeThreads.coerceIn(32, 96)
+                    val initialScanThreads = profile.probeThreads.coerceIn(24, 48)
                     val bgScoutScanned = AtomicInteger(0)
-                    val bgScoutTotal = AtomicInteger(profile.akamaiSampleCount.coerceIn(140, 200))
+                    val bgScoutTotal = AtomicInteger(profile.akamaiSampleCount.coerceIn(80, 120))
                     val bgScoutFound = AtomicInteger(0)
                     val bgScoutBestMs = java.util.concurrent.atomic.AtomicLong(0L)
                     val useCacheThisRound = round == 1 && !bypassAutoCache && cachedIps.isNotEmpty()
@@ -542,9 +516,8 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                     }
 
                     val upgradedSni = (
-                        listOf("www.adobe.com", "www.apple.com", "www.microsoft.com") +
-                            FrontingCdnProvider.AKAMAI.iranSniPresets.take(4) +
-                            listOf("EMPTY")
+                        FrontingCdnProvider.AKAMAI.iranSniPresets.take(4) +
+                            listOf("EMPTY", "www.adobe.com", "www.apple.com", "www.microsoft.com")
                         ).distinct().joinToString(",")
                     val probeSniForCache = FrontingIpScanner.firstValidSni(
                         cached?.frontingSniDomain.orEmpty(),
@@ -554,7 +527,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                     if (useCacheThisRound) {
                         TunnelStateHolder.appendLog(
                             LogLevel.INFO,
-                            "Auto Mode [Turbo R$round]: racing NetCheck + Pool A (${cachedIps.size} saved/cached IPs) + Pool B ($initialScanThreads Akamai priority threads) in parallel…",
+                            "Auto Mode [Fast-Track R$round]: checking ${cachedIps.size} saved Akamai IPs cleanly (no scan flood)…",
                         )
                         liveCachedHitsDeferred = async(Dispatchers.IO) {
                             AutoModeOptimizer.probeCachedIpsFast(
@@ -661,14 +634,17 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                         )
                     }
 
-                    if (round == 1) {
+                    // Only launch Pool B right away if there are NO saved/cached IPs to fast-track.
+                    // Never fire a port-443 scan wave in parallel with Pool A — doing so triggers carrier
+                    // CGNAT rate-limiting right as Psiphon attempts to connect!
+                    if (!useCacheThisRound && round == 1) {
                         freshScoutDeferred = launchFreshScout(reportForScan = null)
                     }
 
                     val netReport = netAssessDeferred.await()
                     if (!isActive || userCancelledConnect) return@launch
 
-                    val effectiveScanThreads = netReport.recommendedScanThreads.coerceIn(32, 96)
+                    val effectiveScanThreads = netReport.recommendedScanThreads.coerceIn(24, 48)
                     TunnelStateHolder.appendLog(
                         LogLevel.INFO,
                         "Auto Mode [NetCheck R$round]: ${netReport.summaryLine()}",
@@ -690,7 +666,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                         continue
                     }
 
-                    if (freshScoutDeferred == null) {
+                    if (!useCacheThisRound && freshScoutDeferred == null) {
                         freshScoutDeferred = launchFreshScout(reportForScan = netReport)
                     }
 
@@ -724,14 +700,14 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                             val refinedCached = baseCached.copy(
                                 domainFrontingEnabled = true,
                                 ipFrontingEnabled = true,
-                                multiConnectionEnabled = cachedTunnels > 1,
-                                multiConnectionCount = cachedTunnels,
+                                multiConnectionEnabled = false,
+                                multiConnectionCount = 1,
                                 frontingSniDomain = upgradedSni,
                                 frontingCleanIp = liveIpList.take(profile.maxCleanIpsInPool).joinToString("\n"),
-                                tunnelProtocolPreset = netReport.recommendedProtocolPreset,
-                                dpiEvasionMode = netReport.recommendedDpiMode,
-                                dpiFragmentSize = netReport.recommendedFragmentSize,
-                                dpiFragmentJitterMs = netReport.recommendedJitterMs,
+                                tunnelProtocolPreset = TunnelProtocolPreset.AUTO,
+                                dpiEvasionMode = DpiEvasionMode.OFF,
+                                dpiFragmentSize = 16,
+                                dpiFragmentJitterMs = 0,
                                 networkLatencyMultiplier = AutoModeOptimizer.MAX_LATENCY_MULTIPLIER,
                                 disableTimeouts = false,
                             )
@@ -742,12 +718,12 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                                 )
                             }
 
-                            val cachedBaseTimeout = netReport.recommendedAttemptTimeoutMs.coerceIn(5_000L, 8_000L)
+                            val cachedBaseTimeout = netReport.recommendedAttemptTimeoutMs.coerceIn(10_000L, 14_000L)
                             val cachedPhases: List<Pair<String, Long>> = if (explicitUserRegion.isNotBlank() && !isDoubleHop) {
                                 listOf(explicitUserRegion to cachedBaseTimeout, "" to cachedBaseTimeout)
                             } else if (isDoubleHop) {
                                 // In Psiphon-in-Psiphon, Hop 1 is ALWAYS AUTO ("") while Hop 2 locks onto explicitUserRegion
-                                listOf(explicitUserRegion to (cachedBaseTimeout + 800L))
+                                listOf(explicitUserRegion to (cachedBaseTimeout + 1_000L))
                             } else {
                                 listOf("" to cachedBaseTimeout)
                             }
@@ -764,7 +740,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                                 _connectionStage.value = ConnectionStage.ConnectingCached(
                                     regionCode = uiRegionCode,
                                     ipCount = liveIpList.size,
-                                    tunnels = cachedTunnels,
+                                    tunnels = 1,
                                     timeoutSec = remainingSec,
                                     bgScoutFound = bgScoutFound.get(),
                                     bgScoutThreads = effectiveScanThreads,
@@ -777,15 +753,15 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                                 val tagRegion = if (isDoubleHop) "Hop1:AUTO" else targetRegion.ifBlank { "ANY" }
                                 TunnelStateHolder.appendLog(
                                     LogLevel.INFO,
-                                    "Auto Mode [Pool A]: cached fast-track (${liveIpList.size} live IPs • best ${bestCachedMs}ms | ${cachedTunnels}x | $regionLogLabel)…",
+                                    "Auto Mode [Pool A]: Direct fast-track (${liveIpList.size} live IPs • best ${bestCachedMs}ms | Anti-DPI=OFF | All-Proto | $regionLogLabel)…",
                                 )
                                 val cachedSettings = refinedCached.applyTo(
                                     baseSettings = currentSettings,
                                     regionOverride = targetRegion,
                                 ).copy(
-                                    multiConnectionEnabled = cachedTunnels > 1,
-                                    multiConnectionCount = cachedTunnels,
-                                    muxConcurrency = 4,
+                                    multiConnectionEnabled = false,
+                                    multiConnectionCount = 1,
+                                    muxConcurrency = 8,
                                 )
                                 TunnelStateHolder.updateStatus(TunnelStatus.CONNECTING)
                                 launchVpnWithSettings(
@@ -796,7 +772,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
 
                                 when (awaitAutoAttemptOutcome(timeoutMs = phaseTimeoutMs)) {
                                     AutoAttemptOutcome.CONNECTED -> {
-                                        freshScoutDeferred.cancel()
+                                        freshScoutDeferred?.cancel()
                                         lastConnectedFromCache = true
                                         val liveRegion = telemetry.value.connectedRegion.trim().uppercase()
                                             .ifBlank { targetRegion }
@@ -809,18 +785,18 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                                         }
                                         _connectionStage.value = ConnectionStage.Connected(
                                             regionCode = liveRegion,
-                                            tunnels = cachedTunnels,
+                                            tunnels = 1,
                                             fromCache = true,
                                             hop1Region = telemetry.value.hop1Region.trim().uppercase(),
                                         )
                                         TunnelStateHolder.appendLog(
                                             LogLevel.TUNNEL,
-                                            "Auto Mode: instant cached connect (${liveIpList.size} IPs • ${bestCachedMs}ms | ${cachedTunnels}x | Country=${liveRegion.ifBlank { "AUTO" }}).",
+                                            "Auto Mode: instant cached connect (${liveIpList.size} IPs • ${bestCachedMs}ms | Country=${liveRegion.ifBlank { "AUTO" }}).",
                                         )
                                         return@launch
                                     }
                                     AutoAttemptOutcome.CANCELLED -> {
-                                        freshScoutDeferred.cancel()
+                                        freshScoutDeferred?.cancel()
                                         return@launch
                                     }
                                     AutoAttemptOutcome.FAILED_OR_TIMEOUT -> {
@@ -831,7 +807,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
 
                             TunnelStateHolder.appendLog(
                                 LogLevel.INFO,
-                                "Auto Mode: cached fast-track missed; switching immediately to fresh Akamai scan (${bgScoutFound.get()} IPs ready)…",
+                                "Auto Mode: cached fast-track missed; starting fresh Akamai scan ($effectiveScanThreads threads)…",
                             )
                         } else {
                             TunnelStateHolder.appendLog(
@@ -844,6 +820,11 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                     if (!isActive || userCancelledConnect) return@launch
                     lastConnectedFromCache = false
                     showingFreshScan.set(true)
+
+                    // Launch Pool B now if deferred during Pool A fast-track
+                    if (freshScoutDeferred == null) {
+                        freshScoutDeferred = launchFreshScout(reportForScan = netReport)
+                    }
 
                     // Step 2 (Pool B): Show live Akamai IP scan + ping progress
                     _connectionStage.value = ConnectionStage.ScanningAkamai(
@@ -858,7 +839,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                         val scanTargetLabel = if (round >= 2 && round % 2 == 0) {
                             "Akamai BuiltWith Iran SNIs + Empty-SNI"
                         } else {
-                            "Akamai IPs, BuiltWith Iran SNIs & FRAG/STEALTH latency"
+                            "Akamai IPs, BuiltWith Iran SNIs & Direct/STEALTH latency"
                         }
                         TunnelStateHolder.appendLog(
                             LogLevel.INFO,
@@ -868,29 +849,20 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
 
                     val discovery = scoutJob.await()
                     if (!isActive || userCancelledConnect) return@launch
+                    // Brief settle pause after scan sockets close so mobile NAT does not throttle Psiphon's first dial
+                    delay(350L)
+                    if (!isActive || userCancelledConnect) return@launch
 
-                    // Refine discovered strategies with low-footprint 1x tunnel & MUX=4x defaults
-                    val targetTunnels = netReport.recommendedTunnels.coerceIn(1, profile.maxParallelTunnels)
+                    // Preserve each strategy's own DPI mode (Strategy 1 = Native Direct OFF, Strategy 2 = STEALTH/FRAG, Strategy 3 = Unfronted OFF)
                     val strategies = discovery.strategies.map { st ->
-                        val refinedSettings = if (discovery.optimalDpiProfile != null) {
-                            st.settings.copy(
-                                multiConnectionEnabled = targetTunnels > 1,
-                                multiConnectionCount = targetTunnels,
-                                muxConcurrency = 4,
+                        st.copy(
+                            settings = st.settings.copy(
+                                multiConnectionEnabled = false,
+                                multiConnectionCount = 1,
+                                muxConcurrency = 8,
                                 networkLatencyMultiplier = AutoModeOptimizer.MAX_LATENCY_MULTIPLIER,
-                            )
-                        } else {
-                            st.settings.copy(
-                                multiConnectionEnabled = targetTunnels > 1,
-                                multiConnectionCount = targetTunnels,
-                                muxConcurrency = 4,
-                                dpiEvasionMode = netReport.recommendedDpiMode,
-                                dpiFragmentSize = netReport.recommendedFragmentSize,
-                                dpiFragmentJitterMs = netReport.recommendedJitterMs,
-                                networkLatencyMultiplier = AutoModeOptimizer.MAX_LATENCY_MULTIPLIER,
-                            )
-                        }
-                        st.copy(settings = refinedSettings)
+                            ),
+                        )
                     }
 
                     if (scanJob?.isActive != true && discovery.discoveredHits.isNotEmpty()) {
@@ -1088,18 +1060,17 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                 waitedMs += stepMs
             }
             val snap = telemetry.value
-            // Protect live connecting handshakes so we NEVER kill a tunnel right at the finish line!
+            // Protect live connecting handshakes so we NEVER kill a tunnel right before it finishes!
             if (snap.handshakeProgress >= 1 && !stage1BonusUsed && effectiveTimeout != Long.MAX_VALUE) {
                 stage1BonusUsed = true
-                effectiveTimeout = maxOf(effectiveTimeout, waitedMs + 5_500L)
+                effectiveTimeout = maxOf(effectiveTimeout, waitedMs + 10_000L)
             }
             if (snap.handshakeProgress >= 2 && !stage2BonusUsed && effectiveTimeout != Long.MAX_VALUE) {
                 stage2BonusUsed = true
-                effectiveTimeout = maxOf(effectiveTimeout, waitedMs + 8_500L)
+                effectiveTimeout = maxOf(effectiveTimeout, waitedMs + 12_000L)
             }
-            // Fast fail-over on completely silent/dead attempts (no ApplicationParameters after 4.5s)
-            // so we NEVER waste 9-11s staring at a dead route while a working route is next in line!
-            if (waitedMs >= 4_500L && snap.handshakeProgress == 0 && !snap.hop2Connecting && effectiveTimeout != Long.MAX_VALUE) {
+            // Fast fail-over only if completely silent after 7.5s (no ApplicationParameters at all)
+            if (waitedMs >= 7_500L && snap.handshakeProgress == 0 && !snap.hop2Connecting && effectiveTimeout != Long.MAX_VALUE) {
                 return AutoAttemptOutcome.FAILED_OR_TIMEOUT
             }
             // When Hop 1 succeeds and Hop 2 starts chaining in Psiphon-in-Psiphon mode, grant Hop 2 a full 18s window
@@ -1231,7 +1202,16 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
             putExtra(PhoenixVpnIpc.EXTRA_DPI_EVASION_MODE, effectiveSettings.dpiEvasionMode.key)
             putExtra(PhoenixVpnIpc.EXTRA_DPI_FRAGMENT_SIZE, effectiveSettings.dpiFragmentSize)
             putExtra(PhoenixVpnIpc.EXTRA_DPI_JITTER_MS, effectiveSettings.dpiFragmentJitterMs)
-            putExtra(PhoenixVpnIpc.EXTRA_DPI_MULTI_RACE, autoStrategyTag != null)
+            // CRITICAL: Only run PhoenixDpiEvasionProxy multi-race when Anti-DPI is actually enabled!
+            // When dpiEvasionMode == OFF, Psiphon MUST connect directly with ZERO local proxy overhead!
+            putExtra(
+                PhoenixVpnIpc.EXTRA_DPI_MULTI_RACE,
+                autoStrategyTag != null && effectiveSettings.dpiEvasionMode != DpiEvasionMode.OFF,
+            )
+            putExtra(
+                PhoenixVpnIpc.EXTRA_NOTIFICATION_FLAG_ICON,
+                effectiveSettings.notificationFlagIconEnabled,
+            )
             putExtra(PhoenixVpnIpc.EXTRA_FRONTING_SUMMARY, frontingSummary)
             putExtra(PhoenixVpnIpc.EXTRA_ATTEMPT_ID, attemptId)
         }
@@ -1342,19 +1322,33 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
         ctx.startService(intent)
     }
 
+    private fun isTunnelActiveOrBusy(): Boolean {
+        val st = telemetry.value.status
+        return st == TunnelStatus.CONNECTED ||
+            st == TunnelStatus.CONNECTING ||
+            st == TunnelStatus.WAITING_FOR_NETWORK ||
+            st == TunnelStatus.GHOST_STANDBY ||
+            autoConnectJob?.isActive == true
+    }
+
+    private suspend fun restartTunnelCleanlyAfterOptionChange(updatedSettings: PhoenixSettings) {
+        if (!isTunnelActiveOrBusy()) return
+        TunnelStateHolder.appendLog(LogLevel.INFO, "Option updated — stopping Psiphon and reconnecting…")
+        killVpnServer()
+        delay(550L)
+        startVpnService(bypassAutoCache = false, overrideSettings = updatedSettings)
+    }
+
     fun setAutoModeEnabled(enabled: Boolean) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             val deviceMax = if (enabled) {
                 AutoModeOptimizer.detectDeviceProfile(getApplication()).maxParallelTunnels
             } else {
                 null
             }
             settingsRepository.setAutoModeEnabled(enabled, deviceMax)
-            if (enabled && telemetry.value.status == TunnelStatus.DISCONNECTED &&
-                AutoModeOptimizer.getFreshPrescanResult() == null
-            ) {
-                prewarmAutoModeEngine()
-            }
+            val updated = settingsRepository.settingsFlow.first()
+            restartTunnelCleanlyAfterOptionChange(updated)
         }
     }
 
@@ -1518,19 +1512,10 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
     fun setCfSelectedCountry(country: String, selectedProxyIp: String = "") {
         val clean = country.trim()
         val cleanIp = selectedProxyIp.trim()
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             settingsRepository.setCfSelectedCountry(clean, cleanIp)
-            val state = telemetry.value
-            val isAlive = state.status == TunnelStatus.CONNECTED || state.status == TunnelStatus.GHOST_STANDBY
-            if (isAlive && settings.value.psiphonCloudflareEnabled) {
-                val ctx = getApplication<Application>()
-                val intent = Intent(ctx, PhoenixVpnService::class.java).apply {
-                    action = PhoenixVpnService.ACTION_SWITCH_CF_COUNTRY
-                    putExtra(PhoenixVpnIpc.EXTRA_CF_SELECTED_COUNTRY, clean)
-                    putExtra(PhoenixVpnIpc.EXTRA_CF_SELECTED_PROXY_IP, cleanIp)
-                }
-                ctx.startService(intent)
-            }
+            val updated = settingsRepository.settingsFlow.first()
+            restartTunnelCleanlyAfterOptionChange(updated)
         }
     }
 
@@ -1560,6 +1545,20 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
     fun setWavingFlagBackgroundEnabled(enabled: Boolean) {
         viewModelScope.launch {
             settingsRepository.setWavingFlagBackgroundEnabled(enabled)
+        }
+    }
+
+    fun setNotificationFlagIconEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsRepository.setNotificationFlagIconEnabled(enabled)
+            if (isTunnelActiveOrBusy()) {
+                val ctx = getApplication<Application>()
+                val intent = Intent(ctx, PhoenixVpnService::class.java).apply {
+                    action = PhoenixVpnService.ACTION_UPDATE_NOTIFICATION_ICON
+                    putExtra(PhoenixVpnIpc.EXTRA_NOTIFICATION_FLAG_ICON, enabled)
+                }
+                ctx.startService(intent)
+            }
         }
     }
 
@@ -1603,30 +1602,8 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
         val clean = regionCode.trim().uppercase()
         viewModelScope.launch(Dispatchers.IO) {
             settingsRepository.setEgressRegion(clean)
-            val current = settings.value
-            val state = telemetry.value
-            val isAlive = state.status == TunnelStatus.CONNECTED ||
-                state.status == TunnelStatus.GHOST_STANDBY ||
-                (state.status == TunnelStatus.CONNECTING && state.hop2Connecting)
-            if (current.psiphonInPsiphonEnabled && isAlive) {
-                val ctx = getApplication<Application>()
-                val updatedSettings = current.copy(egressRegion = clean)
-                val userSocks = updatedSettings.localSocksPort.takeIf { it in 1024..65535 } ?: 23080
-                val userHttp = updatedSettings.localHttpPort.takeIf { it in 1024..65535 && it != userSocks } ?: (userSocks + 1)
-                val (_, hop1Http) = PsiphonConfigBuilder.resolveHop1InternalPorts(userSocks, userHttp)
-                val h2Config = PsiphonConfigBuilder.buildHop2ConfigJson(ctx, updatedSettings, hop1Http)
-                val h2Entries = PsiphonConfigBuilder.resolveRawUnfrontedServerEntries(ctx, updatedSettings)
-                val hop2Paths = PsiphonConfigBuilder.writeHop2IpcPayloadFiles(ctx, h2Config, h2Entries)
-                val intent = Intent(ctx, PhoenixVpnService::class.java).apply {
-                    action = PhoenixVpnService.ACTION_SWITCH_HOP2_REGION
-                    putExtra(PhoenixVpnIpc.EXTRA_EGRESS_REGION, clean)
-                    putExtra(PhoenixVpnIpc.EXTRA_HOP2_CONFIG_FILE_PATH, hop2Paths.configFilePath)
-                    putExtra(PhoenixVpnIpc.EXTRA_HOP2_ENTRIES_FILE_PATH, hop2Paths.serverEntriesFilePath)
-                }
-                withContext(Dispatchers.Main) {
-                    ctx.startService(intent)
-                }
-            }
+            val updated = settingsRepository.settingsFlow.first()
+            restartTunnelCleanlyAfterOptionChange(updated)
         }
     }
 

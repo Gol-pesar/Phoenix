@@ -557,6 +557,7 @@ fun PhoenixApp(
                                         },
                                         onSaveRealDelayHost = { host -> viewModel.updateRealDelayHost(host) },
                                         onToggleWavingFlagBg = { enabled -> viewModel.setWavingFlagBackgroundEnabled(enabled) },
+                                        onToggleNotificationFlagIcon = { enabled -> viewModel.setNotificationFlagIconEnabled(enabled) },
                                         onRefreshLanIp = { viewModel.refreshLanIp() },
                                         onSaveLanProxy = { enabled, socks, http ->
                                             viewModel.updateLanProxy(enabled, socks, http)

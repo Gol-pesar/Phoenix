@@ -473,12 +473,14 @@ object PsiphonConfigBuilder {
             if (fpFile.exists() && fpFile.isFile) fpFile.readText(Charsets.UTF_8).trim() else ""
         }.getOrDefault("")
 
-        // Keep BoltDB warm whenever the fronting mode/SNI is unchanged and the top clean IP pool overlaps,
-        // avoiding costly cold BoltDB wipes while still clearing stale entries if switching to a totally new pool.
-        val prevModePrefix = previous.substringBeforeLast('|', "")
-        val prevIps = previous.substringAfterLast('|', "").split(',').filter { it.isNotBlank() }.toSet()
-        val hasWarmOverlap = prevModePrefix == modePrefix &&
-            (topIps.isEmpty() || topIps.any { it in prevIps })
+        // Keep BoltDB warm whenever the CDN provider and fronting mode flags match so Psiphon retains
+        // its learned server tactics & fast endpoints instead of cold-bootstrapping every round.
+        val prevParts = previous.split('|')
+        val curParts = modePrefix.split('|')
+        val hasWarmOverlap = prevParts.size >= 3 && curParts.size >= 3 &&
+            prevParts[0] == curParts[0] &&
+            prevParts[1] == curParts[1] &&
+            prevParts[2] == curParts[2]
 
         if (previous.isNotEmpty() && !hasWarmOverlap) {
             runCatching {

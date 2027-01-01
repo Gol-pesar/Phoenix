@@ -132,6 +132,7 @@ fun ProxySettingsScreen(
     onSelectCfCountry: (country: String, singleIp: String) -> Unit,
     onSaveRealDelayHost: (String) -> Unit,
     onToggleWavingFlagBg: (Boolean) -> Unit,
+    onToggleNotificationFlagIcon: (Boolean) -> Unit,
     onRefreshLanIp: () -> Unit,
     onSaveLanProxy: (enabled: Boolean, socksPort: Int, httpPort: Int) -> Unit,
     onSaveUpstreamProxy: (
@@ -236,6 +237,7 @@ fun ProxySettingsScreen(
     var showCoreConfigDialog by remember { mutableStateOf(false) }
     var showImportUrlDialog by remember { mutableStateOf(false) }
     var showResetSettingsDialog by remember { mutableStateOf(false) }
+    var pendingCfCountryChange by remember { mutableStateOf<Triple<String, String, String>?>(null) }
 
     LaunchedEffect(Unit) {
         onRefreshLanIp()
@@ -661,7 +663,9 @@ fun ProxySettingsScreen(
                                         selected = settings.cfSelectedCountry.isBlank(),
                                         onClick = {
                                             expandedCfCountry = ""
-                                            onSelectCfCountry("", "")
+                                            if (settings.cfSelectedCountry.isNotBlank()) {
+                                                pendingCfCountryChange = Triple(strings.cfProxyMixedAll, "\uD83C\uDF10", "")
+                                            }
                                         },
                                         label = {
                                             Text(
@@ -710,7 +714,9 @@ fun ProxySettingsScreen(
                                                             .fillMaxWidth()
                                                             .clickable {
                                                                 expandedCfCountry = if (isExpanded) "" else keyToStore
-                                                                onSelectCfCountry(keyToStore, "")
+                                                                if (!isSelected) {
+                                                                    pendingCfCountryChange = Triple(fullName, flag, keyToStore)
+                                                                }
                                                             },
                                                         verticalAlignment = Alignment.CenterVertically,
                                                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1543,6 +1549,56 @@ fun ProxySettingsScreen(
                                         modifier = Modifier.testTag("waving_flag_bg_switch"),
                                     )
                                 }
+
+                                HorizontalDivider(color = cs.outline.copy(alpha = 0.22f))
+
+                                // Notification Country Flag Icon Switch inside Appearance Settings
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .clickable { onToggleNotificationFlagIcon(!settings.notificationFlagIconEnabled) }
+                                        .padding(vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(40.dp)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(
+                                                if (settings.notificationFlagIconEnabled) {
+                                                    cs.primary.copy(alpha = 0.16f)
+                                                } else {
+                                                    cs.surfaceContainerHigh
+                                                },
+                                            ),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            text = "\uD83C\uDFC1",
+                                            fontSize = 19.sp,
+                                        )
+                                    }
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = strings.notificationFlagIconTitle,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = cs.onSurface,
+                                        )
+                                        Text(
+                                            text = strings.notificationFlagIconSubtitle,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = cs.onSurfaceVariant,
+                                        )
+                                    }
+                                    Switch(
+                                        checked = settings.notificationFlagIconEnabled,
+                                        onCheckedChange = onToggleNotificationFlagIcon,
+                                        modifier = Modifier.testTag("notification_flag_icon_switch"),
+                                    )
+                                }
                             }
                         }
 
@@ -1980,6 +2036,53 @@ fun ProxySettingsScreen(
                 TextButton(
                     onClick = { showResetSettingsDialog = false },
                     modifier = Modifier.testTag("cancel_reset_settings_button"),
+                ) {
+                    Text(strings.cancel)
+                }
+            },
+        )
+    }
+
+    val pendingCf = pendingCfCountryChange
+    if (pendingCf != null) {
+        val (displayName, flag, targetKey) = pendingCf
+        AlertDialog(
+            onDismissRequest = { pendingCfCountryChange = null },
+            icon = {
+                Text(
+                    text = flag,
+                    fontSize = 28.sp,
+                )
+            },
+            title = {
+                Text(
+                    text = strings.confirmChangeCountryTitle,
+                    style = MaterialTheme.typography.titleLarge,
+                    color = cs.onSurface,
+                )
+            },
+            text = {
+                Text(
+                    text = String.format(strings.confirmChangeCountryMessage, displayName),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = cs.onSurfaceVariant,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingCfCountryChange = null
+                        onSelectCfCountry(targetKey, "")
+                    },
+                    modifier = Modifier.testTag("confirm_settings_cf_country_button"),
+                ) {
+                    Text(strings.confirmActionBtn)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { pendingCfCountryChange = null },
+                    modifier = Modifier.testTag("cancel_settings_cf_country_button"),
                 ) {
                     Text(strings.cancel)
                 }

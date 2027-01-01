@@ -192,7 +192,7 @@ object AutoModeOptimizer {
     }
 
     private fun getFreshScoutDispatcher(threads: Int): CoroutineDispatcher {
-        val targetSize = threads.coerceIn(32, 96)
+        val targetSize = threads.coerceIn(24, 48)
         val existing = freshScoutDispatcherRef
         if (existing != null && freshScoutThreadCount >= targetSize) return existing
         synchronized(poolLock) {
@@ -223,9 +223,9 @@ object AutoModeOptimizer {
     /**
      * Pre-warms scanner thread pools at app startup so tapping Connect has 0 ms thread startup delay.
      */
-    fun prewarmPools(context: Context, requestedThreads: Int = 80) {
+    fun prewarmPools(context: Context, requestedThreads: Int = 40) {
         val profile = detectDeviceProfile(context)
-        val effective = requestedThreads.coerceIn(32, 96).coerceAtMost(profile.probeThreads)
+        val effective = requestedThreads.coerceIn(24, 48).coerceAtMost(profile.probeThreads)
         getCacheVerifyDispatcher()
         getFreshScoutDispatcher(effective)
     }
@@ -394,12 +394,12 @@ object AutoModeOptimizer {
         }
 
         val recommendedScanThreads = when (grade) {
-            NetworkQualityGrade.EXCELLENT -> 96.coerceAtMost(profile.probeThreads)
-            NetworkQualityGrade.GOOD -> 80.coerceAtMost(profile.probeThreads)
-            NetworkQualityGrade.MODERATE -> 64.coerceAtMost(profile.probeThreads)
-            NetworkQualityGrade.POOR -> 40
-            NetworkQualityGrade.OFFLINE -> 32
-        }.coerceIn(32, 96)
+            NetworkQualityGrade.EXCELLENT -> 48.coerceAtMost(profile.probeThreads)
+            NetworkQualityGrade.GOOD -> 40.coerceAtMost(profile.probeThreads)
+            NetworkQualityGrade.MODERATE -> 32.coerceAtMost(profile.probeThreads)
+            NetworkQualityGrade.POOR -> 24
+            NetworkQualityGrade.OFFLINE -> 24
+        }.coerceIn(24, 48)
 
         // Low-footprint 1x tunnel by default in Auto Mode to prevent carrier SYN-flood throttling
         val recommendedTunnels = 1
@@ -411,22 +411,18 @@ object AutoModeOptimizer {
             NetworkQualityGrade.POOR, NetworkQualityGrade.OFFLINE -> 2_600
         }
 
-        // Fast fail on dead routes (5.5-7.5s base); live handshakes auto-extend via ApplicationParameters/ClientRegion bonuses!
+        // Realistic Psiphon handshake window (10-14s base, matching manual mode's proven 7-11s connect!)
         val recommendedAttemptTimeoutMs = when (grade) {
-            NetworkQualityGrade.EXCELLENT -> 5_500L
-            NetworkQualityGrade.GOOD -> 6_200L
-            NetworkQualityGrade.MODERATE -> 7_000L
-            NetworkQualityGrade.POOR, NetworkQualityGrade.OFFLINE -> 7_800L
+            NetworkQualityGrade.EXCELLENT -> 10_000L
+            NetworkQualityGrade.GOOD -> 11_000L
+            NetworkQualityGrade.MODERATE -> 12_500L
+            NetworkQualityGrade.POOR, NetworkQualityGrade.OFFLINE -> 14_000L
         }
 
-        // Calm, low-footprint RFC TLS record split (STEALTH 16B/0ms) as primary Auto Mode default
-        val (recDpiMode, recFragSize, recJitterMs) = Triple(DpiEvasionMode.STEALTH, 16, 0)
+        // Native Direct Psiphon (Anti-DPI=OFF) + All-Protocol AUTO first (matches proven 7s direct connect!)
+        val (recDpiMode, recFragSize, recJitterMs) = Triple(DpiEvasionMode.OFF, 16, 0)
 
-        val recommendedProtocol = if (grade == NetworkQualityGrade.POOR && lossPct >= 60) {
-            TunnelProtocolPreset.AUTO
-        } else {
-            TunnelProtocolPreset.FRONTED_MEEK
-        }
+        val recommendedProtocol = TunnelProtocolPreset.AUTO
 
         return NetworkQualityReport(
             transportLabel = transportLabelRef.get(),
@@ -477,40 +473,40 @@ object AutoModeOptimizer {
         }.getOrDefault(4_096L).coerceAtLeast(1_024L)
         val fdCeiling = detectSafeSocketConcurrencyCeiling()
 
-        // Sweet-spot carrier-safe worker pool (64-96 active sockets) draining 160-200 PRIORITY Akamai IPs:
-        // matches manual scan's 2-second hit rate without triggering mobile CGNAT SYN-flood drops!
+        // Gentle carrier-safe worker pool (32-48 active sockets) draining 80-120 PRIORITY Akamai IPs:
+        // avoids tripping MCI/Irancell mobile CGNAT SYN-flood throttling right before Psiphon dials!
         return when {
             cpuCores >= 8 && totalRamMb >= 5_500L -> {
-                val threads = 96.coerceAtMost(fdCeiling)
+                val threads = 48.coerceAtMost(fdCeiling)
                 DeviceCapabilityProfile(
                     cpuCores = cpuCores,
                     totalRamMb = totalRamMb,
                     probeThreads = threads,
-                    akamaiSampleCount = 200,
+                    akamaiSampleCount = 120,
                     maxParallelTunnels = 2,
-                    maxCleanIpsInPool = 10,
+                    maxCleanIpsInPool = 6,
                 )
             }
             cpuCores >= 6 || totalRamMb >= 3_500L -> {
-                val threads = 80.coerceAtMost(fdCeiling)
+                val threads = 40.coerceAtMost(fdCeiling)
                 DeviceCapabilityProfile(
                     cpuCores = cpuCores,
                     totalRamMb = totalRamMb,
                     probeThreads = threads,
-                    akamaiSampleCount = 180,
+                    akamaiSampleCount = 100,
                     maxParallelTunnels = 2,
-                    maxCleanIpsInPool = 8,
+                    maxCleanIpsInPool = 6,
                 )
             }
             else -> {
-                val threads = 64.coerceAtMost(fdCeiling)
+                val threads = 32.coerceAtMost(fdCeiling)
                 DeviceCapabilityProfile(
                     cpuCores = cpuCores,
                     totalRamMb = totalRamMb,
                     probeThreads = threads,
-                    akamaiSampleCount = 160,
+                    akamaiSampleCount = 80,
                     maxParallelTunnels = 1,
-                    maxCleanIpsInPool = 8,
+                    maxCleanIpsInPool = 5,
                 )
             }
         }
@@ -612,8 +608,8 @@ object AutoModeOptimizer {
         onScanProgress: ((scanned: Int, total: Int, cleanFound: Int, threads: Int, bestLatencyMs: Long, liveHits: List<ScannedIpResult>) -> Unit)? = null,
     ): AutoDiscoveryResult {
         val profile = detectDeviceProfile(context)
-        val effectiveThreads = (networkReport?.recommendedScanThreads ?: profile.probeThreads).coerceIn(32, 96)
-        val targetSampleCount = profile.akamaiSampleCount.coerceIn(140, 200)
+        val effectiveThreads = (networkReport?.recommendedScanThreads ?: profile.probeThreads).coerceIn(24, 48)
+        val targetSampleCount = profile.akamaiSampleCount.coerceIn(80, 120)
         val effectiveProbeTimeoutMs = (networkReport?.recommendedProbeTimeoutMs ?: PROBE_TIMEOUT_MS).coerceIn(1_200, 2_600)
         val effectiveSweepBudgetMs = (effectiveProbeTimeoutMs.toLong() + 1_100L).coerceAtLeast(AKAMAI_SWEEP_BUDGET_MS)
         val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
@@ -731,8 +727,8 @@ object AutoModeOptimizer {
                             onScanProgress?.invoke(done, totalTargets, found, workerCount, best, snapshot)
 
                             val elapsed = System.currentTimeMillis() - sweepStartMs
-                            if ((elapsed >= AKAMAI_EARLY_EXIT_MIN_MS && found >= earlyExitTarget) ||
-                                (elapsed >= 850L && found >= 4)
+                            if ((elapsed >= AKAMAI_EARLY_EXIT_MIN_MS && found >= 5) ||
+                                (elapsed >= 650L && found >= 3)
                             ) {
                                 workerJobs.forEach { it.cancel() }
                                 sweepActiveSockets.forEach { sock -> runCatching { sock.close() } }
@@ -978,13 +974,12 @@ object AutoModeOptimizer {
 
         val selectedIps = selectLowPingCleanPool(rankedPool, profile)
         val bestMs = rankedPool.first().latencyMs
-        val primaryDpi = optimalDpi?.mode ?: networkReport?.recommendedDpiMode ?: DpiEvasionMode.STEALTH
+        val benchDpi = optimalDpi?.mode ?: DpiEvasionMode.OFF
         val primaryFrag = (optimalDpi?.fragmentSize ?: 16).coerceIn(4, 32)
         val primaryJitter = (optimalDpi?.jitterMs ?: 0).coerceIn(0, 5)
-        val secondaryDpi = if (primaryDpi == DpiEvasionMode.STEALTH) DpiEvasionMode.FRAGMENT else DpiEvasionMode.STEALTH
+        val evasionFallbackMode = if (benchDpi != DpiEvasionMode.OFF) benchDpi else DpiEvasionMode.STEALTH
 
-        // Put the live-verified BuiltWith Iran SNIs + EMPTY FIRST (proven to connect in 5s on MCI!)
-        // followed by proven global Akamai SNIs so fronting always works AND never wastes dials on blocked SNIs!
+        // Put the live-verified BuiltWith Iran SNIs + EMPTY FIRST followed by proven global Akamai SNIs
         val liveMatchedSnis = rankedPool
             .map { it.matchedSni.trim() }
             .filter { it.isNotEmpty() }
@@ -999,9 +994,10 @@ object AutoModeOptimizer {
                 liveMatchedSnis
             ).distinct().take(8).joinToString(",")
 
-        // Strategy 1 (Lowest-Latency Benchmark-Matched Akamai Fronting 1x, MUX=4x, NoiseFlow=OFF):
-        val akamaiMatchedPrimary = AutoModeStrategy(
-            name = "Akamai ${primaryDpi.name} ${primaryFrag}B/${primaryJitter}ms (${selectedIps.size} IPs)",
+        // Strategy 1 (Proven Fastest: Native Direct Psiphon Anti-DPI=OFF + All-Proto + Clean Akamai IPs):
+        // Avoids local HTTP CONNECT proxy overhead & lets Psiphon's native Go dialer race ALL protocols cleanly!
+        val akamaiDirectPrimary = AutoModeStrategy(
+            name = "Akamai Direct (OFF) + All-Proto (${selectedIps.size} IPs)",
             scoreMs = bestMs,
             discoveredCleanIps = selectedIps.size,
             settings = baseSettings.copy(
@@ -1009,30 +1005,14 @@ object AutoModeOptimizer {
                 ipFrontingEnabled = true,
                 multiConnectionEnabled = false,
                 multiConnectionCount = 1,
-                muxConcurrency = 4,
+                muxConcurrency = 8,
                 frontingCdnProvider = FrontingCdnProvider.AKAMAI,
                 frontingSniDomain = primarySniHeader,
                 frontingEmptySni = false,
                 frontingCleanIp = selectedIps.joinToString("\n"),
-                tunnelProtocolPreset = TunnelProtocolPreset.FRONTED_MEEK,
-                tlsProfilePreset = TlsProfilePreset.RANDOMIZED,
-                dpiEvasionMode = primaryDpi,
-                dpiFragmentSize = primaryFrag,
-                dpiFragmentJitterMs = primaryJitter,
-                networkLatencyMultiplier = MAX_LATENCY_MULTIPLIER,
-                disableTimeouts = false,
-            ),
-        )
-
-        // Strategy 2 (Complementary FRAGMENT/STEALTH + All-Protocol Akamai + BuiltWith Iran SNIs):
-        val akamaiAllProtoSecondary = AutoModeStrategy(
-            name = "Akamai ${secondaryDpi.name} ${primaryFrag}B All-Proto (${selectedIps.size} IPs)",
-            scoreMs = bestMs + 25L,
-            discoveredCleanIps = selectedIps.size,
-            settings = akamaiMatchedPrimary.settings.copy(
-                frontingSniDomain = secondarySniHeader,
                 tunnelProtocolPreset = TunnelProtocolPreset.AUTO,
-                dpiEvasionMode = secondaryDpi,
+                tlsProfilePreset = TlsProfilePreset.RANDOMIZED,
+                dpiEvasionMode = DpiEvasionMode.OFF,
                 dpiFragmentSize = primaryFrag,
                 dpiFragmentJitterMs = 0,
                 networkLatencyMultiplier = MAX_LATENCY_MULTIPLIER,
@@ -1040,21 +1020,15 @@ object AutoModeOptimizer {
             ),
         )
 
-        // Strategy 3 (Pure Unfronted Clean 1x — keeps original ServerEntrySignaturePublicKey & full Psiphon protocol suite):
-        val unfrontedClean = AutoModeStrategy(
-            name = "Psiphon Unfronted ${primaryDpi.name} ${primaryFrag}B (Fronting=OFF)",
-            scoreMs = bestMs + 70L,
-            discoveredCleanIps = 0,
-            settings = baseSettings.copy(
-                domainFrontingEnabled = false,
-                ipFrontingEnabled = false,
-                multiConnectionEnabled = false,
-                multiConnectionCount = 1,
-                muxConcurrency = 4,
-                frontingCdnProvider = FrontingCdnProvider.AKAMAI,
+        // Strategy 2 (Lowest-Latency Anti-DPI STEALTH/FRAGMENT + All-Proto Akamai + BuiltWith Iran SNIs):
+        val akamaiEvasionSecondary = AutoModeStrategy(
+            name = "Akamai ${evasionFallbackMode.name} ${primaryFrag}B All-Proto (${selectedIps.size} IPs)",
+            scoreMs = bestMs + 25L,
+            discoveredCleanIps = selectedIps.size,
+            settings = akamaiDirectPrimary.settings.copy(
+                frontingSniDomain = secondarySniHeader,
                 tunnelProtocolPreset = TunnelProtocolPreset.AUTO,
-                tlsProfilePreset = TlsProfilePreset.RANDOMIZED,
-                dpiEvasionMode = primaryDpi,
+                dpiEvasionMode = evasionFallbackMode,
                 dpiFragmentSize = primaryFrag,
                 dpiFragmentJitterMs = primaryJitter,
                 networkLatencyMultiplier = MAX_LATENCY_MULTIPLIER,
@@ -1062,7 +1036,29 @@ object AutoModeOptimizer {
             ),
         )
 
-        return listOf(akamaiMatchedPrimary, akamaiAllProtoSecondary, unfrontedClean)
+        // Strategy 3 (Pure Unfronted Direct Clean — keeps original ServerEntrySignaturePublicKey & full native Psiphon):
+        val unfrontedClean = AutoModeStrategy(
+            name = "Psiphon Direct Unfronted (Fronting=OFF)",
+            scoreMs = bestMs + 60L,
+            discoveredCleanIps = 0,
+            settings = baseSettings.copy(
+                domainFrontingEnabled = false,
+                ipFrontingEnabled = false,
+                multiConnectionEnabled = false,
+                multiConnectionCount = 1,
+                muxConcurrency = 8,
+                frontingCdnProvider = FrontingCdnProvider.AKAMAI,
+                tunnelProtocolPreset = TunnelProtocolPreset.AUTO,
+                tlsProfilePreset = TlsProfilePreset.RANDOMIZED,
+                dpiEvasionMode = DpiEvasionMode.OFF,
+                dpiFragmentSize = primaryFrag,
+                dpiFragmentJitterMs = 0,
+                networkLatencyMultiplier = MAX_LATENCY_MULTIPLIER,
+                disableTimeouts = false,
+            ),
+        )
+
+        return listOf(akamaiDirectPrimary, akamaiEvasionSecondary, unfrontedClean)
     }
 
     private fun buildAkamaiRescueStrategies(
@@ -1071,51 +1067,72 @@ object AutoModeOptimizer {
         optimalDpi: OptimalDpiProfile? = null,
         networkReport: NetworkQualityReport? = null,
     ): List<AutoModeStrategy> {
-        val dpiMode = optimalDpi?.mode ?: networkReport?.recommendedDpiMode ?: DpiEvasionMode.STEALTH
         val dpiFrag = (optimalDpi?.fragmentSize ?: 16).coerceIn(4, 32)
         val dpiJitter = (optimalDpi?.jitterMs ?: 0).coerceIn(0, 5)
         val iranSnisSample = FrontingCdnProvider.AKAMAI.iranSniPresets.take(4)
-        val akamaiRescueSni = (listOf("www.adobe.com", "www.apple.com", "www.microsoft.com") + iranSnisSample + listOf("EMPTY"))
+        val akamaiRescueSni = (iranSnisSample + listOf("EMPTY", "www.adobe.com", "www.apple.com", "www.microsoft.com"))
             .distinct()
             .joinToString(",")
 
         return listOf(
             AutoModeStrategy(
-                name = "Akamai Domain-Front ${dpiMode.name} ${dpiFrag}B",
-                scoreMs = if (directProbe.reachable) directProbe.latencyMs else 650L,
-                discoveredCleanIps = 0,
-                settings = baseSettings.copy(
-                    domainFrontingEnabled = true,
-                    ipFrontingEnabled = false,
-                    multiConnectionEnabled = false,
-                    multiConnectionCount = 1,
-                    muxConcurrency = 4,
-                    frontingCdnProvider = FrontingCdnProvider.AKAMAI,
-                    frontingSniDomain = akamaiRescueSni,
-                    frontingEmptySni = false,
-                    tunnelProtocolPreset = TunnelProtocolPreset.AUTO,
-                    tlsProfilePreset = TlsProfilePreset.RANDOMIZED,
-                    dpiEvasionMode = dpiMode,
-                    dpiFragmentSize = dpiFrag,
-                    dpiFragmentJitterMs = dpiJitter,
-                    networkLatencyMultiplier = MAX_LATENCY_MULTIPLIER,
-                    disableTimeouts = false,
-                ),
-            ),
-            AutoModeStrategy(
-                name = "Psiphon Unfronted ${dpiMode.name} ${dpiFrag}B (Fronting=OFF)",
-                scoreMs = if (directProbe.reachable) directProbe.latencyMs + 40L else 850L,
+                name = "Psiphon Direct Unfronted (OFF)",
+                scoreMs = if (directProbe.reachable) directProbe.latencyMs else 450L,
                 discoveredCleanIps = 0,
                 settings = baseSettings.copy(
                     domainFrontingEnabled = false,
                     ipFrontingEnabled = false,
                     multiConnectionEnabled = false,
                     multiConnectionCount = 1,
-                    muxConcurrency = 4,
+                    muxConcurrency = 8,
                     frontingCdnProvider = FrontingCdnProvider.AKAMAI,
                     tunnelProtocolPreset = TunnelProtocolPreset.AUTO,
                     tlsProfilePreset = TlsProfilePreset.RANDOMIZED,
-                    dpiEvasionMode = dpiMode,
+                    dpiEvasionMode = DpiEvasionMode.OFF,
+                    dpiFragmentSize = dpiFrag,
+                    dpiFragmentJitterMs = 0,
+                    networkLatencyMultiplier = MAX_LATENCY_MULTIPLIER,
+                    disableTimeouts = false,
+                ),
+            ),
+            AutoModeStrategy(
+                name = "Akamai Domain-Front Direct (OFF)",
+                scoreMs = if (directProbe.reachable) directProbe.latencyMs + 30L else 600L,
+                discoveredCleanIps = 0,
+                settings = baseSettings.copy(
+                    domainFrontingEnabled = true,
+                    ipFrontingEnabled = false,
+                    multiConnectionEnabled = false,
+                    multiConnectionCount = 1,
+                    muxConcurrency = 8,
+                    frontingCdnProvider = FrontingCdnProvider.AKAMAI,
+                    frontingSniDomain = akamaiRescueSni,
+                    frontingEmptySni = false,
+                    tunnelProtocolPreset = TunnelProtocolPreset.AUTO,
+                    tlsProfilePreset = TlsProfilePreset.RANDOMIZED,
+                    dpiEvasionMode = DpiEvasionMode.OFF,
+                    dpiFragmentSize = dpiFrag,
+                    dpiFragmentJitterMs = 0,
+                    networkLatencyMultiplier = MAX_LATENCY_MULTIPLIER,
+                    disableTimeouts = false,
+                ),
+            ),
+            AutoModeStrategy(
+                name = "Akamai Domain-Front STEALTH ${dpiFrag}B",
+                scoreMs = if (directProbe.reachable) directProbe.latencyMs + 60L else 750L,
+                discoveredCleanIps = 0,
+                settings = baseSettings.copy(
+                    domainFrontingEnabled = true,
+                    ipFrontingEnabled = false,
+                    multiConnectionEnabled = false,
+                    multiConnectionCount = 1,
+                    muxConcurrency = 8,
+                    frontingCdnProvider = FrontingCdnProvider.AKAMAI,
+                    frontingSniDomain = akamaiRescueSni,
+                    frontingEmptySni = false,
+                    tunnelProtocolPreset = TunnelProtocolPreset.AUTO,
+                    tlsProfilePreset = TlsProfilePreset.RANDOMIZED,
+                    dpiEvasionMode = DpiEvasionMode.STEALTH,
                     dpiFragmentSize = dpiFrag,
                     dpiFragmentJitterMs = dpiJitter,
                     networkLatencyMultiplier = MAX_LATENCY_MULTIPLIER,

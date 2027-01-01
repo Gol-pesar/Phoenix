@@ -3,6 +3,6 @@
     <item
         android:width="66dp"
         android:height="66dp"
-        android:drawable="@drawable/phoenix_launcher_icon_1798577259148"
+        android:drawable="@drawable/phoenix_logo_white_bg_1798783136141"
         android:gravity="center" />
 </layer-list>

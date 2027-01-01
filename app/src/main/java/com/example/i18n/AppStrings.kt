@@ -55,6 +55,7 @@ interface PhoenixStrings {
     val autoModeTitle: String
     val autoModeSubtitleOn: String
     val autoModeSubtitleOff: String
+    val autoModeWaitHint: String
     val autoModeBadge: String
     val psiphonInPsiphonTitle: String
     val psiphonInPsiphonSubtitleOn: String
@@ -207,6 +208,8 @@ interface PhoenixStrings {
     val colorPaletteLabel: String
     val wavingFlagBgTitle: String
     val wavingFlagBgSubtitle: String
+    val notificationFlagIconTitle: String
+    val notificationFlagIconSubtitle: String
     val paletteEmber: String
     val paletteCyberCyan: String
     val paletteRoyalViolet: String
@@ -294,6 +297,11 @@ interface PhoenixStrings {
     val stageAssessingNetwork: String
     val stageAssessingNetworkResult: String
     val stageRetrying: String
+    val confirmDisableAutoModeTitle: String
+    val confirmDisableAutoModeMessage: String
+    val confirmChangeCountryTitle: String
+    val confirmChangeCountryMessage: String
+    val confirmActionBtn: String
 
     fun paletteName(palette: PhoenixColorPalette): String = when (palette) {
         PhoenixColorPalette.EMBER -> paletteEmber

@@ -44,6 +44,7 @@ class SettingsRepository(private val context: Context) {
         val CF_CACHED_PROXY_GROUPS_JSON = stringPreferencesKey("cf_cached_proxy_groups_json")
         val REAL_DELAY_HOST = stringPreferencesKey("real_delay_host")
         val WAVING_FLAG_BG_ENABLED = booleanPreferencesKey("waving_flag_bg_enabled")
+        val NOTIFICATION_FLAG_ICON_ENABLED = booleanPreferencesKey("notification_flag_icon_enabled")
         val GHOST_MODE_ENABLED = booleanPreferencesKey("ghost_mode_enabled")
         val DPI_EVASION_MODE = stringPreferencesKey("dpi_evasion_mode")
         val DPI_FRAGMENT_SIZE = intPreferencesKey("dpi_fragment_size")
@@ -121,12 +122,17 @@ class SettingsRepository(private val context: Context) {
             cfCachedProxyGroupsJson = prefs[Keys.CF_CACHED_PROXY_GROUPS_JSON] ?: "",
             realDelayHost = (prefs[Keys.REAL_DELAY_HOST] ?: "google.com").ifBlank { "google.com" },
             wavingFlagBackgroundEnabled = prefs[Keys.WAVING_FLAG_BG_ENABLED] ?: true,
+            notificationFlagIconEnabled = prefs[Keys.NOTIFICATION_FLAG_ICON_ENABLED] ?: true,
             ghostModeEnabled = prefs[Keys.GHOST_MODE_ENABLED] ?: true,
-            lastConnectedRegion = storedRegion.takeUnless { it.equals("IL", ignoreCase = true) }.orEmpty(),
+            lastConnectedRegion = storedRegion.takeUnless {
+                it.equals("IL", ignoreCase = true) || it.equals("IR", ignoreCase = true)
+            }.orEmpty(),
             languagePreference = LanguagePreference.fromCode(prefs[Keys.LANGUAGE_PREF]),
             themeMode = ThemeMode.fromKey(prefs[Keys.THEME_MODE]),
             colorPalette = PhoenixColorPalette.fromKey(prefs[Keys.COLOR_PALETTE]),
-            egressRegion = (prefs[Keys.EGRESS_REGION] ?: "").takeUnless { it.equals("IL", ignoreCase = true) }.orEmpty(),
+            egressRegion = (prefs[Keys.EGRESS_REGION] ?: "").takeUnless {
+                it.equals("IL", ignoreCase = true) || it.equals("IR", ignoreCase = true)
+            }.orEmpty(),
             perAppMode = prefs[Keys.PER_APP_MODE]?.let {
                 runCatching { PerAppMode.valueOf(it) }.getOrNull()
             } ?: PerAppMode.ALL_APPS,
@@ -299,6 +305,12 @@ class SettingsRepository(private val context: Context) {
         }
     }
 
+    suspend fun setNotificationFlagIconEnabled(enabled: Boolean) {
+        context.phoenixDataStore.edit { prefs ->
+            prefs[Keys.NOTIFICATION_FLAG_ICON_ENABLED] = enabled
+        }
+    }
+
     suspend fun getLastSuccessfulAutoStrategy(): CachedAutoStrategy? {
         val raw = context.phoenixDataStore.data.map { it[Keys.LAST_SUCCESSFUL_AUTO_STRATEGY_JSON] }.first()
         return CachedAutoStrategy.fromJsonString(raw)
@@ -379,7 +391,9 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setEgressRegion(regionCode: String) {
         val clean = regionCode.trim().uppercase()
-        context.phoenixDataStore.edit { it[Keys.EGRESS_REGION] = if (clean == "IL") "" else clean }
+        context.phoenixDataStore.edit {
+            it[Keys.EGRESS_REGION] = if (clean == "IL" || clean == "IR") "" else clean
+        }
     }
 
     suspend fun setPerAppMode(mode: PerAppMode) {

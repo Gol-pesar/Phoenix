@@ -9,17 +9,25 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RectF
+import android.graphics.Typeface
 import android.net.ProxyInfo
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import androidx.core.graphics.drawable.IconCompat
 import ca.psiphon.PsiphonTunnel
 import com.example.MainActivity
 import com.example.R
 import com.example.data.NetworkUtils
 import com.example.model.DpiEvasionMode
+import com.example.model.EgressRegions
 import com.example.model.LogLevel
 import com.example.model.Nat64Preset
 import com.example.model.PerAppMode
@@ -49,6 +57,7 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
         const val ACTION_REQUEST_STATE = "com.example.vpn.ACTION_REQUEST_STATE"
         const val ACTION_SWITCH_CF_COUNTRY = "com.example.vpn.ACTION_SWITCH_CF_COUNTRY"
         const val ACTION_SWITCH_HOP2_REGION = "com.example.vpn.ACTION_SWITCH_HOP2_REGION"
+        const val ACTION_UPDATE_NOTIFICATION_ICON = "com.example.vpn.ACTION_UPDATE_NOTIFICATION_ICON"
 
         private const val NOTIFICATION_CHANNEL_ID = "phoenix_vpn_channel"
         private const val NOTIFICATION_ID = 4201
@@ -82,6 +91,7 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
         val dpiFragmentSize: Int = 12,
         val dpiJitterMs: Int = 2,
         val dpiMultiRace: Boolean = false,
+        val notificationFlagIconEnabled: Boolean = true,
         val frontingSummary: String = "Fronting=OFF",
         val attemptId: Long = 0L,
     ) {
@@ -300,6 +310,15 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
                 }
                 return if (isRunning.get()) START_STICKY else START_NOT_STICKY
             }
+            ACTION_UPDATE_NOTIFICATION_ICON -> {
+                val enabled = intent.getBooleanExtra(PhoenixVpnIpc.EXTRA_NOTIFICATION_FLAG_ICON, true)
+                activeParams = activeParams.copy(notificationFlagIconEnabled = enabled)
+                if (isRunning.get()) {
+                    val ghost = isGhostStandby.get()
+                    updateNotification(isConnected = isConnected.get() && !ghost, isGhost = ghost)
+                }
+                return if (isRunning.get()) START_STICKY else START_NOT_STICKY
+            }
             ACTION_RECONNECT -> {
                 serviceScope.launch {
                     emitLog(LogLevel.INFO, "Reconnecting Psiphon tunnel…")
@@ -359,6 +378,7 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
             dpiFragmentSize = intent.getIntExtra(PhoenixVpnIpc.EXTRA_DPI_FRAGMENT_SIZE, 12).coerceIn(1, 64),
             dpiJitterMs = intent.getIntExtra(PhoenixVpnIpc.EXTRA_DPI_JITTER_MS, 2).coerceIn(0, 15),
             dpiMultiRace = intent.getBooleanExtra(PhoenixVpnIpc.EXTRA_DPI_MULTI_RACE, false),
+            notificationFlagIconEnabled = intent.getBooleanExtra(PhoenixVpnIpc.EXTRA_NOTIFICATION_FLAG_ICON, true),
             frontingSummary = intent.getStringExtra(PhoenixVpnIpc.EXTRA_FRONTING_SUMMARY) ?: "Fronting=OFF",
             attemptId = PhoenixVpnIpc.readAttemptId(intent),
         )
@@ -980,7 +1000,9 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
     }
 
     override fun onAvailableEgressRegions(regions: MutableList<String>) {
-        val filtered = regions.filterNot { it.trim().equals("IL", ignoreCase = true) }
+        val filtered = regions.filterNot {
+            it.trim().equals("IL", ignoreCase = true) || it.trim().equals("IR", ignoreCase = true)
+        }
         TunnelStateHolder.updateRegions(availableRegions = filtered)
         broadcastTelemetry()
         emitLog(LogLevel.INFO, "Available egress regions: ${filtered.joinToString(", ")}")
@@ -1248,6 +1270,64 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
         }
     }
 
+    @Volatile
+    private var cachedFlagRegion: String = ""
+
+    @Volatile
+    private var cachedSmallBadgeBitmap: Bitmap? = null
+
+    @Volatile
+    private var cachedLargeFlagBitmap: Bitmap? = null
+
+    private fun getOrCreateFlagNotificationBitmaps(regionCode: String): Pair<Bitmap?, Bitmap?> {
+        val code = regionCode.trim().uppercase()
+        if (code.length != 2 || code.any { it !in 'A'..'Z' }) return null to null
+        if (cachedFlagRegion == code && cachedSmallBadgeBitmap != null && cachedLargeFlagBitmap != null) {
+            return cachedSmallBadgeBitmap to cachedLargeFlagBitmap
+        }
+        val smallBmp = runCatching {
+            val size = 72
+            val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bmp)
+            val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.WHITE
+                style = Paint.Style.STROKE
+                strokeWidth = 5f
+            }
+            canvas.drawRoundRect(RectF(5f, 10f, size - 5f, size - 10f), 14f, 14f, borderPaint)
+            val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.WHITE
+                textSize = 34f
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                textAlign = Paint.Align.CENTER
+            }
+            val fm = textPaint.fontMetrics
+            val baseline = size / 2f - (fm.ascent + fm.descent) / 2f
+            canvas.drawText(code, size / 2f, baseline, textPaint)
+            bmp
+        }.getOrNull()
+
+        val largeBmp = runCatching {
+            val size = 128
+            val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bmp)
+            val flagEmoji = EgressRegions.flagForCode(code)
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                textSize = 84f
+                textAlign = Paint.Align.CENTER
+            }
+            val fm = paint.fontMetrics
+            val baseline = size / 2f - (fm.ascent + fm.descent) / 2f
+            canvas.drawText(flagEmoji, size / 2f, baseline, paint)
+            bmp
+        }.getOrNull()
+
+        cachedFlagRegion = code
+        cachedSmallBadgeBitmap = smallBmp
+        cachedLargeFlagBitmap = largeBmp
+        return smallBmp to largeBmp
+    }
+
     private fun buildNotification(isConnected: Boolean, isGhost: Boolean = false): Notification {
         val openIntent = PendingIntent.getActivity(
             this,
@@ -1266,6 +1346,11 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
         )
 
         val telemetry = TunnelStateHolder.telemetry.value
+        val connectedCode = telemetry.connectedRegion.trim().uppercase()
+        val hasValidCountry = connectedCode.length == 2 && connectedCode.all { it in 'A'..'Z' }
+        val useFlagIcon = activeParams.notificationFlagIconEnabled && (isConnected || isGhost) && hasValidCountry
+        val flagPrefix = if (useFlagIcon) "${EgressRegions.flagForCode(connectedCode)} " else ""
+
         val regionSuffix = when {
             telemetry.hop1Region.isNotBlank() && telemetry.connectedRegion.isNotBlank() ->
                 " • ${telemetry.hop1Region}→${telemetry.connectedRegion}"
@@ -1273,8 +1358,8 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
             else -> ""
         }
         val title = when {
-            isGhost -> getString(R.string.vpn_notification_ghost) + regionSuffix
-            isConnected -> getString(R.string.vpn_notification_connected) + regionSuffix
+            isGhost -> flagPrefix + getString(R.string.vpn_notification_ghost) + regionSuffix
+            isConnected -> flagPrefix + getString(R.string.vpn_notification_connected) + regionSuffix
             else -> getString(R.string.vpn_notification_connecting)
         }
 
@@ -1306,8 +1391,7 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
             }
         }
 
-        return NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
-            .setSmallIcon(R.mipmap.ic_launcher)
+        val builder = NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
             .setContentTitle(title)
             .setContentText(contentText)
             .setOngoing(true)
@@ -1316,7 +1400,22 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
             .addAction(0, actionLabel, killIntent)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setPriority(NotificationCompat.PRIORITY_LOW)
-            .build()
+
+        if (useFlagIcon) {
+            val (smallBadge, largeFlag) = getOrCreateFlagNotificationBitmaps(connectedCode)
+            if (smallBadge != null) {
+                builder.setSmallIcon(IconCompat.createWithBitmap(smallBadge))
+            } else {
+                builder.setSmallIcon(R.mipmap.ic_launcher)
+            }
+            if (largeFlag != null) {
+                builder.setLargeIcon(largeFlag)
+            }
+        } else {
+            builder.setSmallIcon(R.mipmap.ic_launcher)
+        }
+
+        return builder.build()
     }
 
     private fun promoteToForeground(isConnected: Boolean, isGhost: Boolean = false) {

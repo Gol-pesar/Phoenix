@@ -46,6 +46,7 @@ object PhoenixVpnIpc {
     const val EXTRA_DPI_FRAGMENT_SIZE = "extra_dpi_fragment_size"
     const val EXTRA_DPI_JITTER_MS = "extra_dpi_jitter_ms"
     const val EXTRA_DPI_MULTI_RACE = "extra_dpi_multi_race"
+    const val EXTRA_NOTIFICATION_FLAG_ICON = "extra_notification_flag_icon"
 
     // Telemetry broadcast extras (:vpn process -> UI process)
     const val EXTRA_STATUS = "extra_status"

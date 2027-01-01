@@ -341,7 +341,9 @@ data class CloudflareProxyCountryGroup(
                                 pingsMap[k] = if (v >= 0) v else null
                             }
                         }
-                        if (label.isNotEmpty() && proxies.isNotEmpty() && !code.equals("IL", ignoreCase = true)) {
+                        if (label.isNotEmpty() && proxies.isNotEmpty() &&
+                            !code.equals("IL", ignoreCase = true) && !code.equals("IR", ignoreCase = true)
+                        ) {
                             add(CloudflareProxyCountryGroup(label, code, proxies, pingsMap))
                         }
                     }
@@ -373,6 +375,7 @@ data class PhoenixSettings(
     val cfCachedProxyGroupsJson: String = "",
     val realDelayHost: String = "google.com",
     val wavingFlagBackgroundEnabled: Boolean = true,
+    val notificationFlagIconEnabled: Boolean = true,
     val ghostModeEnabled: Boolean = true,
     val lastConnectedRegion: String = "",
     val languagePreference: LanguagePreference = LanguagePreference.SYSTEM,
@@ -757,7 +760,6 @@ object EgressRegions {
         EgressRegionItem("KE", "KE", flagForCode("KE"), "Kenya", "کنیا", "肯尼亚", "Кения"),
         EgressRegionItem("PK", "PK", flagForCode("PK"), "Pakistan", "پاکستان", "巴基斯坦", "Пакистан"),
         EgressRegionItem("BD", "BD", flagForCode("BD"), "Bangladesh", "بنگلادش", "孟加拉国", "Бангладеш"),
-        EgressRegionItem("IR", "IR", flagForCode("IR"), "Iran", "ایران", "伊朗", "Иран"),
     )
 
     private val dynamicRegionCache = java.util.concurrent.ConcurrentHashMap<String, EgressRegionItem>()
@@ -767,7 +769,7 @@ object EgressRegions {
         if (raw.isBlank()) return defaultList.first()
         val extracted = Regex("""\(([A-Za-z]{2})\)""").find(raw)?.groupValues?.getOrNull(1)
         val clean = (extracted ?: raw).trim().uppercase(Locale.US)
-        if (clean == "IL") return defaultList.first()
+        if (clean == "IL" || clean == "IR") return defaultList.first()
         defaultList.firstOrNull {
             it.code.equals(clean, ignoreCase = true) || it.nameEn.equals(raw, ignoreCase = true)
         }?.let { return it }

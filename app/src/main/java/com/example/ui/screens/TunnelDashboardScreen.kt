@@ -72,6 +72,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -121,6 +122,16 @@ fun TunnelDashboardScreen(
     val cs = MaterialTheme.colorScheme
     var showRegionSheet by remember { mutableStateOf(false) }
     var showKillServerConfirmDialog by remember { mutableStateOf(false) }
+    var showDisableAutoModeConfirmDialog by remember { mutableStateOf(false) }
+    var pendingCountryChange by remember { mutableStateOf<PendingCountryChange?>(null) }
+
+    val requestToggleAutoMode: (Boolean) -> Unit = { targetEnabled ->
+        if (!targetEnabled && settings.autoModeEnabled) {
+            showDisableAutoModeConfirmDialog = true
+        } else {
+            onToggleAutoMode(targetEnabled)
+        }
+    }
 
     val activeAccent by animateColorAsState(
         targetValue = when (telemetry.status) {
@@ -488,7 +499,7 @@ fun TunnelDashboardScreen(
                     .fillMaxWidth()
                     .testTag("auto_mode_card")
                     .clip(MaterialTheme.shapes.large)
-                    .clickable { onToggleAutoMode(!settings.autoModeEnabled) },
+                    .clickable { requestToggleAutoMode(!settings.autoModeEnabled) },
                 shape = MaterialTheme.shapes.large,
                 color = cs.surfaceContainer,
                 border = BorderStroke(
@@ -519,7 +530,7 @@ fun TunnelDashboardScreen(
                     }
                     Column(
                         modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                        verticalArrangement = Arrangement.spacedBy(3.dp),
                     ) {
                         Text(
                             text = strings.autoModeTitle,
@@ -534,10 +545,19 @@ fun TunnelDashboardScreen(
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                         )
+                        Text(
+                            text = strings.autoModeWaitHint,
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                fontWeight = FontWeight.Bold,
+                                fontStyle = FontStyle.Italic,
+                            ),
+                            color = cs.primary,
+                            modifier = Modifier.testTag("auto_mode_wait_hint"),
+                        )
                     }
                     Switch(
                         checked = settings.autoModeEnabled,
-                        onCheckedChange = onToggleAutoMode,
+                        onCheckedChange = requestToggleAutoMode,
                         modifier = Modifier.testTag("auto_mode_switch"),
                     )
                 }
@@ -1112,8 +1132,12 @@ fun TunnelDashboardScreen(
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         val combinedRegions = remember(telemetry.availableRegions) {
             val baseCodes = EgressRegions.defaultList.map { it.code }.toSet()
+            val excludedCodes = setOf("IL", "IR")
             val extra = telemetry.availableRegions
-                .filter { it.isNotBlank() && it.uppercase() !in baseCodes }
+                .filter {
+                    val up = it.trim().uppercase()
+                    up.isNotBlank() && up !in baseCodes && up !in excludedCodes
+                }
                 .map { EgressRegions.findByCode(it) }
             EgressRegions.defaultList + extra
         }
@@ -1175,8 +1199,15 @@ fun TunnelDashboardScreen(
                                     .fillMaxWidth()
                                     .clip(MaterialTheme.shapes.medium)
                                     .clickable {
-                                        onSelectCfCountry("", "")
                                         showRegionSheet = false
+                                        if (!isMixedSelected) {
+                                            pendingCountryChange = PendingCountryChange(
+                                                displayName = strings.cfProxyMixedAll,
+                                                flag = "\uD83C\uDF10",
+                                                isCfCountry = true,
+                                                targetCode = "",
+                                            )
+                                        }
                                     },
                                 shape = MaterialTheme.shapes.medium,
                                 color = if (isMixedSelected) cs.tertiaryContainer else cs.surfaceContainer,
@@ -1241,8 +1272,15 @@ fun TunnelDashboardScreen(
                                     .fillMaxWidth()
                                     .clip(MaterialTheme.shapes.medium)
                                     .clickable {
-                                        onSelectCfCountry(keyToStore, "")
                                         showRegionSheet = false
+                                        if (!isSelected) {
+                                            pendingCountryChange = PendingCountryChange(
+                                                displayName = fullName,
+                                                flag = flag,
+                                                isCfCountry = true,
+                                                targetCode = keyToStore,
+                                            )
+                                        }
                                     },
                                 shape = MaterialTheme.shapes.medium,
                                 color = if (isSelected) cs.tertiaryContainer else cs.surfaceContainer,
@@ -1312,8 +1350,15 @@ fun TunnelDashboardScreen(
                                     .fillMaxWidth()
                                     .clip(MaterialTheme.shapes.medium)
                                     .clickable {
-                                        onSelectRegion(item.code)
                                         showRegionSheet = false
+                                        if (!isSelected) {
+                                            pendingCountryChange = PendingCountryChange(
+                                                displayName = primaryName,
+                                                flag = item.flag,
+                                                isCfCountry = false,
+                                                targetCode = item.code,
+                                            )
+                                        }
                                     },
                                 shape = MaterialTheme.shapes.medium,
                                 color = if (isSelected) cs.primaryContainer else cs.surfaceContainer,
@@ -1424,7 +1469,111 @@ fun TunnelDashboardScreen(
             },
         )
     }
+
+    if (showDisableAutoModeConfirmDialog) {
+        AlertDialog(
+            onDismissRequest = { showDisableAutoModeConfirmDialog = false },
+            icon = {
+                Icon(
+                    imageVector = PhoenixIcons.AutoAwesome,
+                    contentDescription = strings.confirmDisableAutoModeTitle,
+                    tint = cs.primary,
+                )
+            },
+            title = {
+                Text(
+                    text = strings.confirmDisableAutoModeTitle,
+                    style = MaterialTheme.typography.titleLarge,
+                    color = cs.onSurface,
+                )
+            },
+            text = {
+                Text(
+                    text = strings.confirmDisableAutoModeMessage,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = cs.onSurfaceVariant,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showDisableAutoModeConfirmDialog = false
+                        onToggleAutoMode(false)
+                    },
+                    modifier = Modifier.testTag("confirm_disable_auto_mode_button"),
+                ) {
+                    Text(strings.confirmActionBtn)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showDisableAutoModeConfirmDialog = false },
+                    modifier = Modifier.testTag("cancel_disable_auto_mode_button"),
+                ) {
+                    Text(strings.cancel)
+                }
+            },
+        )
+    }
+
+    val pendingCountry = pendingCountryChange
+    if (pendingCountry != null) {
+        AlertDialog(
+            onDismissRequest = { pendingCountryChange = null },
+            icon = {
+                Text(
+                    text = pendingCountry.flag,
+                    fontSize = 28.sp,
+                )
+            },
+            title = {
+                Text(
+                    text = strings.confirmChangeCountryTitle,
+                    style = MaterialTheme.typography.titleLarge,
+                    color = cs.onSurface,
+                )
+            },
+            text = {
+                Text(
+                    text = String.format(strings.confirmChangeCountryMessage, pendingCountry.displayName),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = cs.onSurfaceVariant,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val choice = pendingCountry
+                        pendingCountryChange = null
+                        if (choice.isCfCountry) {
+                            onSelectCfCountry(choice.targetCode, "")
+                        } else {
+                            onSelectRegion(choice.targetCode)
+                        }
+                    },
+                    modifier = Modifier.testTag("confirm_change_country_button"),
+                ) {
+                    Text(strings.confirmActionBtn)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { pendingCountryChange = null },
+                    modifier = Modifier.testTag("cancel_change_country_button"),
+                ) {
+                    Text(strings.cancel)
+                }
+            },
+        )
+    }
 }
+
+private data class PendingCountryChange(
+    val displayName: String,
+    val flag: String,
+    val isCfCountry: Boolean,
+    val targetCode: String,
+)
 
 @Composable
 private fun StatusModeChip(
