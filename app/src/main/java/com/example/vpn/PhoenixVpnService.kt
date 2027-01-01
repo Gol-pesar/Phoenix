@@ -977,7 +977,39 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
         }
     }
 
+    private val suppressedSkipCount = AtomicInteger(0)
+    @Volatile
+    private var lastSkipSummaryEmitMs: Long = 0L
+
     override fun onDiagnosticMessage(message: String) {
+        // Dynamically learn carrier-restricted provider IDs and suppress repeated SkipServerEntry
+        // Binder IPC broadcast floods (which previously fired 100+ cross-process broadcasts/sec!).
+        if (message.startsWith("SkipServerEntry:")) {
+            val restrictedId = RestrictedProviderRegistry.extractRestrictedProviderId(message)
+            if (restrictedId != null) {
+                val isNewlyDiscovered = RestrictedProviderRegistry.recordRestrictedId(applicationContext, restrictedId)
+                if (isNewlyDiscovered) {
+                    emitLog(
+                        LogLevel.INFO,
+                        "Auto-filtered restricted provider ID $restrictedId (will prioritize unrestricted servers).",
+                    )
+                    return
+                }
+            }
+            val count = suppressedSkipCount.incrementAndGet()
+            val now = System.currentTimeMillis()
+            if (count == 1 || now - lastSkipSummaryEmitMs >= 3_500L) {
+                val batch = suppressedSkipCount.getAndSet(0)
+                lastSkipSummaryEmitMs = now
+                if (batch > 1) {
+                    emitLog(LogLevel.INFO, "Skipped $batch carrier-restricted server entries (dialing unrestricted pool)…")
+                } else {
+                    emitLog(LogLevel.INFO, message)
+                }
+            }
+            return
+        }
+
         when {
             message.startsWith("ClientRegion:") ||
                 message.startsWith("Homepage:") ||

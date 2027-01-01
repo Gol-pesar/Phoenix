@@ -75,6 +75,8 @@ object PsiphonConfigBuilder {
         val jsonText: String,
         val region: String = "",
         val ipAddress: String = "",
+        val providerId: String = "",
+        val frontingProviderId: String = "",
     )
 
     fun loadBundledConfigJson(context: Context): String {
@@ -141,11 +143,13 @@ object PsiphonConfigBuilder {
         prioritizedServerIps: List<String> = emptyList(),
     ): String {
         val combined = resolveRawUnfrontedServerEntries(context, settings)
+        val restrictedIds = RestrictedProviderRegistry.getRestrictedIds(context)
         return applyFrontingToServerEntries(
             rawEntries = combined,
             settings = settings,
             prioritizedRegions = prioritizedRegions,
             prioritizedServerIps = prioritizedServerIps,
+            restrictedProviderIds = restrictedIds,
         )
     }
 
@@ -274,9 +278,9 @@ object PsiphonConfigBuilder {
             root.put("LimitTunnelProtocols", JSONArray(settings.tunnelProtocolPreset.psiphonProtocols))
         }
 
-        // High-speed Go dialer concurrency: Go goroutines cost ~2KB each and instantly skip
-        // restricted provider IDs (<0.1ms), so racing 64-80 servers simultaneously finds a live
-        // unrestricted Psiphon server at record speed without saturating mobile CGNAT!
+        // Carrier-safe high-speed Go dialer concurrency: 24–32 simultaneous dials (2.4–3.2x official
+        // Psiphon's default of 10) gives fast connection establishment while staying safely below
+        // Iranian mobile CGNAT SYN-rate throttling thresholds (64–80 workers trips carrier rate limits).
         val effectivePoolSize = if (settings.multiConnectionEnabled) {
             settings.multiConnectionCount.coerceIn(2, 4)
         } else {
@@ -284,9 +288,9 @@ object PsiphonConfigBuilder {
         }
         root.put("TunnelPoolSize", effectivePoolSize)
         val workerPoolSize = if (effectivePoolSize > 1) {
-            (effectivePoolSize * 24).coerceIn(64, 80)
+            (effectivePoolSize * 12).coerceIn(24, 32)
         } else {
-            64
+            24
         }
         root.put("ConnectionWorkerPoolSize", workerPoolSize)
 
@@ -401,7 +405,7 @@ object PsiphonConfigBuilder {
             root.put("NetworkLatencyMultiplier", settings.networkLatencyMultiplier.toDouble())
         }
         root.put("TunnelPoolSize", 1)
-        root.put("ConnectionWorkerPoolSize", 48)
+        root.put("ConnectionWorkerPoolSize", 24)
         root.put("EmitDiagnosticNotices", false)
         root.put("EmitBytesTransferred", true)
         root.put("EmitServerAlerts", true)
@@ -486,14 +490,19 @@ object PsiphonConfigBuilder {
             if (fpFile.exists() && fpFile.isFile) fpFile.readText(Charsets.UTF_8).trim() else ""
         }.getOrDefault("")
 
-        // Keep BoltDB warm whenever the CDN provider and fronting mode flags match so Psiphon retains
-        // its learned server tactics & fast endpoints instead of cold-bootstrapping every round.
+        // Keep BoltDB warm when CDN provider, fronting flags, AND top clean IPs match; if a fresh
+        // scan discovers a brand-new set of clean IPs, refresh psiphon_fronted_cache cleanly so stale
+        // dead fronting IPs from prior sessions are never re-dialed before the fresh clean IPs.
         val prevParts = previous.split('|')
-        val curParts = modePrefix.split('|')
+        val curParts = fingerprint.split('|')
+        val prevTop2 = prevParts.getOrNull(6).orEmpty().split(',').take(2)
+        val curTop2 = curParts.getOrNull(6).orEmpty().split(',').take(2)
+        val sameTopIps = !settings.ipFrontingEnabled || prevTop2 == curTop2
         val hasWarmOverlap = prevParts.size >= 3 && curParts.size >= 3 &&
             prevParts[0] == curParts[0] &&
             prevParts[1] == curParts[1] &&
-            prevParts[2] == curParts[2]
+            prevParts[2] == curParts[2] &&
+            sameTopIps
 
         if (previous.isNotEmpty() && !hasWarmOverlap) {
             runCatching {
@@ -511,6 +520,7 @@ object PsiphonConfigBuilder {
     }
 
     fun resetPsiphonDataStore(context: Context): Boolean {
+        RestrictedProviderRegistry.clear(context)
         return runCatching {
             listOf(PSIPHON_DATA_DIR_NAME, PSIPHON_FRONTED_DATA_DIR_NAME, PSIPHON_HOP2_DATA_DIR_NAME).forEach { dirName ->
                 val dir = File(context.filesDir, dirName)
@@ -569,6 +579,7 @@ object PsiphonConfigBuilder {
         settings: PhoenixSettings,
         prioritizedRegions: List<String> = emptyList(),
         prioritizedServerIps: List<String> = emptyList(),
+        restrictedProviderIds: Set<String> = emptySet(),
     ): String {
         val trimmed = rawEntries.trim()
         if (trimmed.isBlank()) return ""
@@ -591,15 +602,29 @@ object PsiphonConfigBuilder {
                 ipRankMap[cleanIp] = ipRankMap.size
             }
         }
-        val hasPriorityOrder = regionRankMap.isNotEmpty() || ipRankMap.isNotEmpty()
+        val hasPriorityOrder = regionRankMap.isNotEmpty() || ipRankMap.isNotEmpty() || restrictedProviderIds.isNotEmpty()
 
-        fun priorityScore(region: String, ip: String): Int {
-            val ipRank = ipRankMap[ip]
-            val regRank = regionRankMap[region]
+        fun isRestricted(entry: ParsedServerLine, isPatchedFronted: Boolean): Boolean {
+            if (isPatchedFronted || restrictedProviderIds.isEmpty()) return false
+            return (entry.providerId.isNotEmpty() && entry.providerId in restrictedProviderIds) ||
+                (entry.frontingProviderId.isNotEmpty() && entry.frontingProviderId in restrictedProviderIds)
+        }
+
+        fun priorityScore(entry: ParsedServerLine, isPatchedFronted: Boolean): Int {
+            // Demote dynamically detected carrier-restricted provider IDs to the very bottom so
+            // Psiphon dials unrestricted, live servers on attempt #1 instead of hitting SkipServerEntry!
+            if (isRestricted(entry, isPatchedFronted)) {
+                return 100_000 + (regionRankMap[entry.region] ?: 500)
+            }
+            val ipRank = ipRankMap[entry.ipAddress]
+            val regRank = regionRankMap[entry.region]
             return when {
-                explicitRegion.length == 2 && region == explicitRegion && ipRank != null -> ipRank
-                explicitRegion.length == 2 && region == explicitRegion -> 1_000
+                explicitRegion.length == 2 && entry.region == explicitRegion && ipRank != null -> ipRank
+                explicitRegion.length == 2 && entry.region == explicitRegion && isPatchedFronted -> 900
+                explicitRegion.length == 2 && entry.region == explicitRegion -> 1_000
+                isPatchedFronted && explicitRegion.isBlank() -> 1_500
                 ipRank != null -> 2_000 + ipRank
+                isPatchedFronted -> 8_000
                 regRank != null -> 10_000 + regRank
                 else -> 50_000
             }
@@ -627,40 +652,29 @@ object PsiphonConfigBuilder {
         val hasExplicitOverride = (settings.domainFrontingEnabled && (settings.frontingEmptySni || sniList.isNotEmpty() || meekHost.isNotBlank())) ||
             (settings.ipFrontingEnabled && cleanIps.isNotEmpty())
 
-        if (!settings.domainFrontingEnabled && !settings.ipFrontingEnabled) {
+        if ((!settings.domainFrontingEnabled && !settings.ipFrontingEnabled) || !hasExplicitOverride) {
             if (!hasPriorityOrder) return trimmed
             val parsedDirect = getOrParseEntries(trimmed)
             if (parsedDirect.isEmpty()) return trimmed
             return parsedDirect
-                .sortedBy { priorityScore(it.region, it.ipAddress) }
-                .joinToString("\n") { it.rawLine }
-        }
-        if (!hasExplicitOverride) {
-            if (!hasPriorityOrder) return trimmed
-            val parsedDirect = getOrParseEntries(trimmed)
-            if (parsedDirect.isEmpty()) return trimmed
-            return parsedDirect
-                .sortedBy { priorityScore(it.region, it.ipAddress) }
+                .sortedBy { priorityScore(it, isPatchedFronted = false) }
                 .joinToString("\n") { it.rawLine }
         }
 
         val rawParsed = getOrParseEntries(trimmed)
         if (rawParsed.isEmpty()) return ""
-        val parsed = if (hasPriorityOrder) {
-            rawParsed.sortedBy { priorityScore(it.region, it.ipAddress) }
-        } else {
-            rawParsed
-        }
 
-        val frontedLines = ArrayList<String>(48)
-        val otherLines = ArrayList<String>(parsed.size)
+        val onlyFrontedNeeded = settings.tunnelProtocolPreset == com.example.model.TunnelProtocolPreset.FRONTED_MEEK &&
+            rawParsed.any { it.isAkamaiFronted }
+
+        val rankedOutput = ArrayList<Pair<Int, String>>(rawParsed.size)
         var frontedEntryIndex = 0
 
-        for (entry in parsed) {
-            // Only patch Akamai-backed fronted entries with Akamai IPs/SNIs; leave BunnyCDN/other
-            // fronted entries untouched so we never corrupt their Host/CDN routing!
+        for (entry in rawParsed) {
             if (!entry.isAkamaiFronted) {
-                otherLines.add(entry.rawLine)
+                if (!onlyFrontedNeeded) {
+                    rankedOutput.add(priorityScore(entry, isPatchedFronted = false) to entry.rawLine)
+                }
                 continue
             }
             val entryIps = if (cleanIps.size > 1) {
@@ -681,7 +695,9 @@ object PsiphonConfigBuilder {
 
             val jsonCopy = runCatching { JSONObject(entry.jsonText) }.getOrNull()
             if (jsonCopy == null) {
-                otherLines.add(entry.rawLine)
+                if (!onlyFrontedNeeded) {
+                    rankedOutput.add(priorityScore(entry, isPatchedFronted = false) to entry.rawLine)
+                }
                 continue
             }
             val patched = patchServerEntryJson(
@@ -693,29 +709,16 @@ object PsiphonConfigBuilder {
                 meekHost = meekHost,
                 cleanIps = entryIps,
             )
-            frontedLines.add(encodeHexFast(entry.prefix + patched.toString()))
+            rankedOutput.add(
+                priorityScore(entry, isPatchedFronted = true) to encodeHexFast(entry.prefix + patched.toString()),
+            )
         }
 
-        // CRITICAL: NEVER drop/truncate unfronted server entries! All ~405 embedded entries must stay
-        // intact so countries without Akamai fronted entries (e.g., FR, CA, NL, SE, IT, JP) always retain
-        // 100% of their servers — with verified lowest-latency servers ordered FIRST!
-        val onlyFrontedNeeded = settings.tunnelProtocolPreset == com.example.model.TunnelProtocolPreset.FRONTED_MEEK &&
-            frontedLines.isNotEmpty()
-        val trailingUnfronted = if (onlyFrontedNeeded) emptyList() else otherLines
-
-        val sb = StringBuilder(
-            (frontedLines.sumOf { it.length + 1 } + trailingUnfronted.sumOf { it.length + 1 }).coerceAtLeast(4096),
-        )
-        var first = true
-        for (line in frontedLines) {
-            if (!first) sb.append('\n')
-            sb.append(line)
-            first = false
-        }
-        for (line in trailingUnfronted) {
-            if (!first) sb.append('\n')
-            sb.append(line)
-            first = false
+        rankedOutput.sortBy { it.first }
+        val sb = StringBuilder(rankedOutput.sumOf { it.second.length + 1 }.coerceAtLeast(4096))
+        for ((idx, pair) in rankedOutput.withIndex()) {
+            if (idx > 0) sb.append('\n')
+            sb.append(pair.second)
         }
         return sb.toString()
     }
@@ -782,6 +785,8 @@ object PsiphonConfigBuilder {
                 (domLower.contains("akamai") || hostLower.endsWith(".psiphon3.com") || domLower.isEmpty())
             val region = decoded.json.optString("region").trim().uppercase(Locale.US)
             val ipAddress = decoded.json.optString("ipAddress").trim()
+            val providerId = decoded.json.optString("providerID").trim().uppercase(Locale.US)
+            val frontingProviderId = decoded.json.optString("frontingProviderID").trim().uppercase(Locale.US)
             out.add(
                 ParsedServerLine(
                     rawLine = cleanLine,
@@ -791,6 +796,8 @@ object PsiphonConfigBuilder {
                     jsonText = if (isAkamaiFronted) decoded.json.toString() else "",
                     region = region,
                     ipAddress = ipAddress,
+                    providerId = providerId,
+                    frontingProviderId = frontingProviderId,
                 ),
             )
         }

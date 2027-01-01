@@ -494,22 +494,22 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                             if (!isActive || userCancelledConnect) return@launch
                         }
 
-                        // Ultra-fast high-thread parallel server race (< 850ms):
-                        // - Specific country: 1 thread per server simultaneously, early-exits as soon as 8 live servers respond!
-                        // - AUTO country: 128-220 threads interleaved across all 26 countries, early-exits on 14 live servers!
+                        // Carrier-safe micro-paced parallel server race (< 650ms, 24T, skips restricted provider IDs):
+                        // Finds live unrestricted servers rapidly without triggering mobile CGNAT SYN-flood throttling!
                         if (!currentSettings.isDoubleHopActive && (round == 1 || round % 2 == 1)) {
                             if (explicitRegion.isNotBlank()) {
                                 TunnelStateHolder.appendLog(
                                     LogLevel.INFO,
-                                    "Turbo Server Race [$explicitRegion • R$round]: racing ALL servers of $explicitRegion simultaneously…",
+                                    "Server Race [$explicitRegion • R$round]: probing unrestricted $explicitRegion servers on ${ParallelCountryTester.LIVE_CONNECT_SAFE_THREADS} paced threads…",
                                 )
                                 val raceSummary = ParallelCountryTester.testAllServersOfCountryInParallel(
                                     context = ctx,
                                     settings = currentSettings,
                                     regionCode = explicitRegion,
-                                    connectTimeoutMs = 750,
-                                    fastEarlyExitHits = 8,
-                                    maxWallTimeMs = 800L,
+                                    connectTimeoutMs = 600,
+                                    fastEarlyExitHits = 5,
+                                    maxWallTimeMs = 600L,
+                                    maxConcurrency = ParallelCountryTester.LIVE_CONNECT_SAFE_THREADS,
                                     existingResults = _countryRaceState.value.resultsByRegion,
                                     onProgress = { state ->
                                         _countryRaceState.value = state
@@ -532,27 +532,31 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                                 val bestLabel = if (bestMs > 0L) " • best ${bestMs}ms" else ""
                                 TunnelStateHolder.appendLog(
                                     LogLevel.TUNNEL,
-                                    "Turbo Server Race [$explicitRegion • R$round] finished in ${raceSummary.durationMs}ms: ${raceSummary.reachableServersCount}/${raceSummary.totalServersTested} servers reachable$bestLabel",
+                                    "Server Race [$explicitRegion • R$round] finished in ${raceSummary.durationMs}ms: ${raceSummary.reachableServersCount}/${raceSummary.totalServersTested} servers reachable$bestLabel",
                                 )
                                 if (raceSummary.reachableServersCount == 0) {
                                     TunnelStateHolder.appendLog(
                                         LogLevel.INFO,
-                                        "Server Race [$explicitRegion]: 0 direct TCP hits; letting Psiphon 64-worker engine dial all $explicitRegion servers…",
+                                        "Server Race [$explicitRegion]: 0 direct TCP hits; handing off cleanly to Psiphon 24-worker engine…",
                                     )
                                 }
+                                // Brief settle window so closed probe sockets flush cleanly before Psiphon dials
+                                delay(180L)
+                                if (!isActive || userCancelledConnect) return@launch
                             } else {
-                                val threads = ParallelCountryTester.detectSafeServerThreadCeiling()
+                                val threads = ParallelCountryTester.LIVE_CONNECT_SAFE_THREADS
                                 TunnelStateHolder.appendLog(
                                     LogLevel.INFO,
-                                    "Turbo Country & Server Race [R$round]: racing ALL countries & servers on ${threads}T in parallel…",
+                                    "Country & Server Race [R$round]: probing all countries on ${threads} paced threads…",
                                 )
                                 val raceSummary = ParallelCountryTester.testAllCountriesInParallel(
                                     context = ctx,
                                     settings = currentSettings,
                                     extraAvailableRegions = telemetry.value.availableRegions,
-                                    connectTimeoutMs = 750,
-                                    fastEarlyExitHits = 14,
-                                    maxWallTimeMs = 850L,
+                                    connectTimeoutMs = 600,
+                                    fastEarlyExitHits = 8,
+                                    maxWallTimeMs = 650L,
+                                    maxConcurrency = threads,
                                     onProgress = { state ->
                                         _countryRaceState.value = state
                                         _connectionStage.value = ConnectionStage.TestingCountries(
@@ -577,8 +581,11 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                                     .ifBlank { "none" }
                                 TunnelStateHolder.appendLog(
                                     LogLevel.TUNNEL,
-                                    "Turbo Race [R$round] finished in ${raceSummary.durationMs}ms: ${raceSummary.rankedReachableRegions.size}/${raceSummary.results.size} countries • ${raceSummary.reachableServersCount}/${raceSummary.totalServersTested} servers → Top: $topPreview",
+                                    "Country Race [R$round] finished in ${raceSummary.durationMs}ms: ${raceSummary.rankedReachableRegions.size}/${raceSummary.results.size} countries • ${raceSummary.reachableServersCount}/${raceSummary.totalServersTested} servers → Top: $topPreview",
                                 )
+                                // Brief settle window so closed probe sockets flush cleanly before Psiphon dials
+                                delay(180L)
+                                if (!isActive || userCancelledConnect) return@launch
                             }
                         }
 
@@ -673,9 +680,9 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                                 .orEmpty()
                         ).distinct()
 
-                    val initialScanThreads = profile.probeThreads.coerceIn(48, 128)
+                    val initialScanThreads = profile.probeThreads.coerceIn(24, 48)
                     val bgScoutScanned = AtomicInteger(0)
-                    val bgScoutTotal = AtomicInteger(profile.akamaiSampleCount.coerceIn(110, 180))
+                    val bgScoutTotal = AtomicInteger(profile.akamaiSampleCount.coerceIn(72, 120))
                     val bgScoutFound = AtomicInteger(0)
                     val bgScoutBestMs = java.util.concurrent.atomic.AtomicLong(0L)
                     val useCacheThisRound = round == 1 && !bypassAutoCache && cachedIps.isNotEmpty()
@@ -683,11 +690,11 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                     val explicitUserRegion = currentSettings.egressRegion.trim().uppercase()
                     val isDoubleHop = currentSettings.isDoubleHopActive
 
-                    // WORLD-RECORD TURBO AUTO MODE (Direct-First, Zero Pre-Connect CGNAT Flood!):
-                    // On Round 1 we NEVER stall for 4-6s running a 150-socket Akamai scan before Psiphon dials!
-                    // Instead, at t=0ms we race the pre-warmed 128-220T Parallel Server Race (max 850ms)
-                    // alongside cached IP verification (if any) and launch Psiphon Native Direct at t < 0.9s!
-                    // Only if this instant direct launch fails do we escalate to deep Akamai IP + STEALTH rescue.
+                    // CARRIER-SAFE TURBO AUTO MODE (Direct-First, ZERO Overlapping Background Probes!):
+                    // On Round 1 we do NOT fire NetCheck or 150-socket Akamai scans at t=0ms!
+                    // Instead, we run ONLY a lightweight 24-thread micro-paced server race (max 650ms,
+                    // skipping known restricted provider IDs), wait 180ms for sockets to flush cleanly,
+                    // and hand Psiphon a completely quiet network to connect cleanly on Phase 1!
                     _connectionStage.value = if (!isDoubleHop) {
                         ConnectionStage.TestingCountries(
                             completed = 0,
@@ -704,15 +711,11 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                         ConnectionStage.AssessingNetwork()
                     }
 
-                    netAssessDeferred = async(Dispatchers.IO) {
-                        AutoModeOptimizer.assessNetworkQuality(ctx, currentSettings)
-                    }
-
                     if (!isDoubleHop) {
-                        val serverThreads = ParallelCountryTester.detectSafeServerThreadCeiling()
+                        val serverThreads = ParallelCountryTester.LIVE_CONNECT_SAFE_THREADS
                         TunnelStateHolder.appendLog(
                             LogLevel.INFO,
-                            "Auto Mode [Turbo R$round]: racing live Psiphon servers on ${serverThreads}T (no pre-scan flood)…",
+                            "Auto Mode [Turbo R$round]: probing unrestricted servers on ${serverThreads} paced threads…",
                         )
                         countryRaceDeferred = async(Dispatchers.IO) {
                             if (explicitUserRegion.isNotBlank()) {
@@ -720,9 +723,10 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                                     context = ctx,
                                     settings = currentSettings,
                                     regionCode = explicitUserRegion,
-                                    connectTimeoutMs = 750,
-                                    fastEarlyExitHits = 8,
-                                    maxWallTimeMs = 800L,
+                                    connectTimeoutMs = 600,
+                                    fastEarlyExitHits = 5,
+                                    maxWallTimeMs = 600L,
+                                    maxConcurrency = serverThreads,
                                     existingResults = _countryRaceState.value.resultsByRegion,
                                     onProgress = { state ->
                                         _countryRaceState.value = state
@@ -746,9 +750,10 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                                     context = ctx,
                                     settings = currentSettings,
                                     extraAvailableRegions = telemetry.value.availableRegions,
-                                    connectTimeoutMs = 750,
-                                    fastEarlyExitHits = 14,
-                                    maxWallTimeMs = 850L,
+                                    connectTimeoutMs = 600,
+                                    fastEarlyExitHits = 8,
+                                    maxWallTimeMs = 650L,
+                                    maxConcurrency = serverThreads,
                                     onProgress = { state ->
                                         _countryRaceState.value = state
                                         if (!showingFreshScan.get()) {
@@ -781,7 +786,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
 
                     if (useCacheThisRound) {
                         liveCachedHitsDeferred = async(Dispatchers.IO) {
-                            kotlinx.coroutines.withTimeoutOrNull(850L) {
+                            kotlinx.coroutines.withTimeoutOrNull(650L) {
                                 AutoModeOptimizer.probeCachedIpsFast(
                                     ips = cachedIps,
                                     provider = FrontingCdnProvider.AKAMAI,
@@ -820,12 +825,15 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                         return countryRaceSummary
                     }
 
-                    // PHASE 1 (Round 1 Instant Turbo Launch at t < 0.9s!):
-                    // Launches Psiphon Native Direct immediately with pre-ranked lowest-latency live servers
-                    // (plus any live cached Akamai IPs if they responded), matching & beating Manual Mode speed!
+                    // PHASE 1 (Round 1 Instant Carrier-Safe Launch at t < 0.85s!):
+                    // Launches Psiphon Native Direct cleanly after a brief 180ms socket flush pause,
+                    // with ZERO overlapping background probes competing on mobile CGNAT!
                     if (round == 1 && isActive && !userCancelledConnect) {
-                        val turboRace = resolveCountryRaceIfReady(maxWaitMs = 900L)
+                        val turboRace = resolveCountryRaceIfReady(maxWaitMs = 750L)
                         val liveCachedHits = liveCachedHitsDeferred?.await().orEmpty()
+                        if (!isActive || userCancelledConnect) return@launch
+                        // Let all probe sockets flush cleanly before Psiphon starts dialing
+                        delay(180L)
                         if (!isActive || userCancelledConnect) return@launch
 
                         val turboRankedRegions = buildList {
@@ -933,7 +941,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                             val fastLabel = if (liveIpList.isNotEmpty()) {
                                 "Turbo Direct+Akamai (${liveIpList.size} live IPs • ${bestCachedMs}ms • ${turboVerifiedIps.size} fast servers)"
                             } else {
-                                "Turbo Direct (${turboVerifiedIps.size} live servers ranked • 64 workers)"
+                                "Turbo Direct (${turboVerifiedIps.size} live servers ranked • 24 workers)"
                             }
                             TunnelStateHolder.appendLog(
                                 LogLevel.INFO,
@@ -1003,10 +1011,17 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                     lastConnectedFromCache = false
                     showingFreshScan.set(true)
 
-                    val netReport = netAssessDeferred.await()
+                    // Only assess network quality if Phase 1 actually needed escalation to Pool B!
+                    if (netAssessDeferred == null) {
+                        _connectionStage.value = ConnectionStage.AssessingNetwork()
+                        netAssessDeferred = async(Dispatchers.IO) {
+                            AutoModeOptimizer.assessNetworkQuality(ctx, currentSettings)
+                        }
+                    }
+                    val netReport = netAssessDeferred!!.await()
                     if (!isActive || userCancelledConnect) return@launch
 
-                    val effectiveScanThreads = netReport.recommendedScanThreads.coerceIn(48, 128)
+                    val effectiveScanThreads = netReport.recommendedScanThreads.coerceIn(24, 48)
                     TunnelStateHolder.appendLog(
                         LogLevel.INFO,
                         "Auto Mode [NetCheck R$round]: ${netReport.summaryLine()}",
