@@ -553,9 +553,11 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
                     return@launch
                 }
 
-                // Launch Anti-DPI & Custom-DNS Proxy whenever Anti-DPI, Multi-Profile Race, or Custom/Hunter DNS is active
+                // Launch Anti-DPI proxy ONLY when Anti-DPI or Multi-Profile Race is active.
+                // When dpiEvasionMode == OFF (Conduit/Inproxy/QUIC Native Survival), leave UpstreamProxyURL unset
+                // so Psiphon 2.0.44 gets full unrestricted UDP/WebRTC/QUIC + Go-level UseFragmentor!
                 val hasActiveCustomDns = params.customDnsEnabled && params.customDnsServers.isNotEmpty()
-                if ((params.dpiEvasionMode != DpiEvasionMode.OFF || params.dpiMultiRace || hasActiveCustomDns) && !params.isExternalPsiphonUpstream) {
+                if ((params.dpiEvasionMode != DpiEvasionMode.OFF || params.dpiMultiRace) && !params.isExternalPsiphonUpstream) {
                     val proxy = PhoenixDpiEvasionProxy(
                         mode = params.dpiEvasionMode,
                         fragmentSize = params.dpiFragmentSize,

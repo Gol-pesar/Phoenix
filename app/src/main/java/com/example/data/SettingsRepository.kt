@@ -77,7 +77,7 @@ class SettingsRepository(private val context: Context) {
         val MTPROTO_ROUTING_MODE = stringPreferencesKey("mtproto_routing_mode")
         val CUSTOM_DNS_ENABLED = booleanPreferencesKey("custom_dns_enabled")
         val CUSTOM_DNS_SERVERS = stringPreferencesKey("custom_dns_servers")
-        val DNS_HUNTER_AUTO_RESOLVE_ENABLED = booleanPreferencesKey("dns_hunter_auto_resolve_enabled")
+        val INTRANET_SURVIVAL_MODE_ENABLED = booleanPreferencesKey("intranet_survival_mode_enabled")
         val DOMAIN_FRONTING_ENABLED = booleanPreferencesKey("domain_fronting_enabled")
         val IP_FRONTING_ENABLED = booleanPreferencesKey("ip_fronting_enabled")
         val MULTI_CONNECTION_ENABLED = booleanPreferencesKey("multi_connection_enabled")
@@ -174,7 +174,7 @@ class SettingsRepository(private val context: Context) {
             mtprotoRoutingMode = MtprotoRoutingMode.fromKey(prefs[Keys.MTPROTO_ROUTING_MODE]),
             customDnsEnabled = prefs[Keys.CUSTOM_DNS_ENABLED] ?: false,
             customDnsServers = prefs[Keys.CUSTOM_DNS_SERVERS] ?: "",
-            dnsHunterAutoResolveEnabled = prefs[Keys.DNS_HUNTER_AUTO_RESOLVE_ENABLED] ?: true,
+            intranetSurvivalModeEnabled = prefs[Keys.INTRANET_SURVIVAL_MODE_ENABLED] ?: false,
             // When Auto Mode is active, both Frontings + Multi-Connection are always enabled
             domainFrontingEnabled = if (autoMode) true else (prefs[Keys.DOMAIN_FRONTING_ENABLED] ?: false),
             ipFrontingEnabled = if (autoMode) true else (prefs[Keys.IP_FRONTING_ENABLED] ?: false),
@@ -568,9 +568,9 @@ class SettingsRepository(private val context: Context) {
         }
     }
 
-    suspend fun setDnsHunterAutoResolveEnabled(enabled: Boolean) {
+    suspend fun setIntranetSurvivalModeEnabled(enabled: Boolean) {
         context.phoenixDataStore.edit { prefs ->
-            prefs[Keys.DNS_HUNTER_AUTO_RESOLVE_ENABLED] = enabled
+            prefs[Keys.INTRANET_SURVIVAL_MODE_ENABLED] = enabled
         }
     }
 

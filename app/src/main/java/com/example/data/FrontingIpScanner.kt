@@ -291,33 +291,8 @@ object FrontingIpScanner {
         val ipv6Cidrs = config.cidrs.filter { parseIpv6Cidr(it) != null }
         val ipv4Cidrs = config.cidrs.filter { parseCidr(it) != null }
         val enableIpv6 = config.ipv6Only || config.includeIpv6
-        val effectiveSnisForDns = if (config.emptySni) {
-            DnsHunterEngine.DEFAULT_AKAMAI_SNI_SUITE
-        } else if (config.sniCandidates.isNotEmpty()) {
-            (config.sniCandidates + DnsHunterEngine.DEFAULT_AKAMAI_SNI_SUITE).distinct().take(10)
-        } else {
-            (parseSniCandidates(config.sniDomain, config.provider.defaultSni) + DnsHunterEngine.DEFAULT_AKAMAI_SNI_SUITE)
-                .distinct()
-                .take(10)
-        }
-
-        // Phase 0: Harvest live Akamai edge IPs (IPv4 + IPv6) directly through active/winning DNS resolvers
-        // so IP scanning actively uses DNS routes BEFORE/ALONGSIDE CIDR sampling!
-        val dnsHarvestedAll = if (config.dnsResolvers.isNotEmpty()) {
-            DnsHunterEngine.harvestCandidateIpsFromDnsResolvers(
-                resolvers = config.dnsResolvers,
-                snis = effectiveSnisForDns,
-                includeIpv6 = enableIpv6,
-                ipv6Only = config.ipv6Only,
-                maxCount = (config.maxTargets / 2).coerceIn(24, 160),
-                directNetwork = config.directNetwork,
-                timeoutMs = 1_100L,
-            )
-        } else {
-            emptyList()
-        }
-        val dnsHarvestedIpv6 = dnsHarvestedAll.filter { NetworkUtils.isIpv6Literal(it.first) }
-        val dnsHarvestedIpv4 = dnsHarvestedAll.filter { !NetworkUtils.isIpv6Literal(it.first) }
+        val dnsHarvestedIpv6 = emptyList<Pair<String, String>>()
+        val dnsHarvestedIpv4 = emptyList<Pair<String, String>>()
 
         val discoveredIpv6 = if (enableIpv6) {
             val discoveryCap = when {

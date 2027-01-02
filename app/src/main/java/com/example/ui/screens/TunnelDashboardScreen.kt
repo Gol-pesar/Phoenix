@@ -114,8 +114,8 @@ fun TunnelDashboardScreen(
     onTestAllCountries: () -> Unit = {},
     onTestCountryServers: (String) -> Unit = {},
     onToggleAutoMode: (Boolean) -> Unit,
-    onToggleDnsHunter: (Boolean) -> Unit,
-    onOpenDnsHunterSettings: () -> Unit,
+    onToggleIntranetSurvival: (Boolean) -> Unit,
+    onOpenIntranetRadar: () -> Unit,
     onTogglePsiphonInPsiphon: (Boolean) -> Unit,
     onTogglePsiphonCloudflare: (Boolean) -> Unit,
     onToggleMux: (Boolean) -> Unit,
@@ -274,7 +274,8 @@ fun TunnelDashboardScreen(
 
                 // Active Mode Tags in a wrapping FlowRow so chips NEVER collide with Status or Timer
                 val hasModeChips = settings.autoModeEnabled ||
-                    settings.dnsHunterAutoResolveEnabled ||
+                    settings.intranetSurvivalModeEnabled ||
+                    settings.isMtprotoDirectMode ||
                     settings.psiphonInPsiphonEnabled ||
                     settings.psiphonCloudflareEnabled ||
                     settings.multiConnectionEnabled ||
@@ -293,12 +294,12 @@ fun TunnelDashboardScreen(
                                 contentDescription = strings.autoModeTitle,
                             )
                         }
-                        if (settings.dnsHunterAutoResolveEnabled) {
+                        if (settings.intranetSurvivalModeEnabled) {
                             StatusModeChip(
-                                icon = PhoenixIcons.Dns,
-                                text = strings.dnsHunterBadge,
+                                icon = PhoenixIcons.Radar,
+                                text = strings.intranetSurvivalBadge,
                                 tint = cs.tertiary,
-                                contentDescription = strings.dnsHunterHomeTitle,
+                                contentDescription = strings.intranetSurvivalHomeTitle,
                             )
                         }
                         if (settings.isMtprotoDirectMode) {
@@ -685,21 +686,18 @@ fun TunnelDashboardScreen(
                 }
             }
 
-            // 2B. DNS Hunter Mode Toggle Card + Settings Gear Shortcut (directly below Auto Mode)
-            val activeDnsList = remember(settings.customDnsEnabled, settings.customDnsServers) {
-                if (settings.customDnsEnabled) settings.parsedCustomDnsServers() else emptyList()
-            }
+            // 2B. Intranet Survival Mode Toggle Card + 6-Vector Escape Radar Shortcut (directly below Auto Mode)
             Surface(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .testTag("dns_hunter_home_card")
+                    .testTag("intranet_survival_home_card")
                     .clip(MaterialTheme.shapes.large)
-                    .clickable { onToggleDnsHunter(!settings.dnsHunterAutoResolveEnabled) },
+                    .clickable { onToggleIntranetSurvival(!settings.intranetSurvivalModeEnabled) },
                 shape = MaterialTheme.shapes.large,
                 color = cs.surfaceContainer,
                 border = BorderStroke(
                     1.dp,
-                    if (settings.dnsHunterAutoResolveEnabled) cs.tertiary.copy(alpha = 0.52f) else cs.outline.copy(alpha = 0.38f),
+                    if (settings.intranetSurvivalModeEnabled) cs.tertiary.copy(alpha = 0.52f) else cs.outline.copy(alpha = 0.38f),
                 ),
             ) {
                 Row(
@@ -713,13 +711,13 @@ fun TunnelDashboardScreen(
                         modifier = Modifier
                             .size(42.dp)
                             .clip(RoundedCornerShape(12.dp))
-                            .background(if (settings.dnsHunterAutoResolveEnabled) cs.tertiaryContainer else cs.surfaceContainerHigh),
+                            .background(if (settings.intranetSurvivalModeEnabled) cs.tertiaryContainer else cs.surfaceContainerHigh),
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(
-                            imageVector = PhoenixIcons.Dns,
-                            contentDescription = strings.dnsHunterHomeTitle,
-                            tint = if (settings.dnsHunterAutoResolveEnabled) cs.onTertiaryContainer else cs.onSurfaceVariant,
+                            imageVector = PhoenixIcons.Radar,
+                            contentDescription = strings.intranetSurvivalHomeTitle,
+                            tint = if (settings.intranetSurvivalModeEnabled) cs.onTertiaryContainer else cs.onSurfaceVariant,
                             modifier = Modifier.size(21.dp),
                         )
                     }
@@ -728,7 +726,7 @@ fun TunnelDashboardScreen(
                         verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
                         Text(
-                            text = strings.dnsHunterHomeTitle,
+                            text = strings.intranetSurvivalHomeTitle,
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold,
                             color = cs.onSurface,
@@ -736,31 +734,20 @@ fun TunnelDashboardScreen(
                             overflow = TextOverflow.Ellipsis,
                         )
                         Text(
-                            text = if (settings.dnsHunterAutoResolveEnabled) {
-                                strings.dnsHunterHomeSubtitleOn
+                            text = if (settings.intranetSurvivalModeEnabled) {
+                                strings.intranetSurvivalHomeSubtitleOn
                             } else {
-                                strings.dnsHunterHomeSubtitleOff
+                                strings.intranetSurvivalHomeSubtitleOff
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = cs.onSurfaceVariant,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        if (activeDnsList.isNotEmpty()) {
-                            Text(
-                                text = "DNS: ${activeDnsList.take(2).joinToString(" • ")}",
-                                fontFamily = MonoFontFamily,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = cs.tertiary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
                     }
                     IconButton(
-                        onClick = onOpenDnsHunterSettings,
-                        modifier = Modifier.testTag("dns_hunter_settings_gear_button"),
+                        onClick = onOpenIntranetRadar,
+                        modifier = Modifier.testTag("intranet_radar_gear_button"),
                     ) {
                         Surface(
                             shape = RoundedCornerShape(12.dp),
@@ -773,7 +760,7 @@ fun TunnelDashboardScreen(
                             ) {
                                 Icon(
                                     imageVector = PhoenixIcons.Settings,
-                                    contentDescription = strings.dnsHunterSettingsDesc,
+                                    contentDescription = strings.intranetRadarSettingsDesc,
                                     tint = cs.tertiary,
                                     modifier = Modifier.size(19.dp),
                                 )
@@ -781,9 +768,9 @@ fun TunnelDashboardScreen(
                         }
                     }
                     Switch(
-                        checked = settings.dnsHunterAutoResolveEnabled,
-                        onCheckedChange = onToggleDnsHunter,
-                        modifier = Modifier.testTag("dns_hunter_home_switch"),
+                        checked = settings.intranetSurvivalModeEnabled,
+                        onCheckedChange = onToggleIntranetSurvival,
+                        modifier = Modifier.testTag("intranet_survival_home_switch"),
                     )
                 }
             }

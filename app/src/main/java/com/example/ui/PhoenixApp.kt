@@ -173,22 +173,21 @@ fun PhoenixApp(
     }
 
     var pendingGhostResume by remember { mutableStateOf(false) }
-    var pendingDnsBridgeSettings by remember { mutableStateOf<com.example.model.PhoenixSettings?>(null) }
-    var openDnsHunterSignal by remember { mutableIntStateOf(0) }
+    var pendingEscapeOverrideSettings by remember { mutableStateOf<com.example.model.PhoenixSettings?>(null) }
+    var openIntranetRadarSignal by remember { mutableIntStateOf(0) }
 
     val vpnPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult(),
     ) { result ->
         val resumeGhost = pendingGhostResume
-        val dnsOverride = pendingDnsBridgeSettings
+        val escapeOverride = pendingEscapeOverrideSettings
         pendingGhostResume = false
-        pendingDnsBridgeSettings = null
+        pendingEscapeOverrideSettings = null
         if (result.resultCode == Activity.RESULT_OK) {
-            if (dnsOverride != null) {
+            if (escapeOverride != null) {
                 viewModel.startVpnService(
                     bypassAutoCache = true,
-                    overrideSettings = dnsOverride,
-                    isExplicitDnsBridgeConnect = true,
+                    overrideSettings = escapeOverride,
                 )
             } else if (resumeGhost) {
                 viewModel.resumeFromGhostMode()
@@ -206,7 +205,7 @@ fun PhoenixApp(
         val prepareIntent = VpnService.prepare(context)
         if (prepareIntent != null) {
             pendingGhostResume = resumeGhost
-            pendingDnsBridgeSettings = null
+            pendingEscapeOverrideSettings = null
             vpnPermissionLauncher.launch(prepareIntent)
         } else if (resumeGhost) {
             viewModel.resumeFromGhostMode()
@@ -215,17 +214,16 @@ fun PhoenixApp(
         }
     }
 
-    val startVpnWithDnsBridge: (com.example.model.PhoenixSettings) -> Unit = { dnsOverride ->
+    val startVpnWithOverride: (com.example.model.PhoenixSettings) -> Unit = { overrideCfg ->
         val prepareIntent = VpnService.prepare(context)
         if (prepareIntent != null) {
             pendingGhostResume = false
-            pendingDnsBridgeSettings = dnsOverride
+            pendingEscapeOverrideSettings = overrideCfg
             vpnPermissionLauncher.launch(prepareIntent)
         } else {
             viewModel.startVpnService(
                 bypassAutoCache = true,
-                overrideSettings = dnsOverride,
-                isExplicitDnsBridgeConnect = true,
+                overrideSettings = overrideCfg,
             )
         }
     }
@@ -716,9 +714,9 @@ fun PhoenixApp(
                                         onTestAllCountries = { viewModel.testAllCountriesNow() },
                                         onTestCountryServers = { code -> viewModel.testCountryServersNow(code) },
                                         onToggleAutoMode = { enabled -> viewModel.setAutoModeEnabled(enabled) },
-                                        onToggleDnsHunter = { enabled -> viewModel.setDnsHunterAutoResolve(enabled) },
-                                        onOpenDnsHunterSettings = {
-                                            openDnsHunterSignal++
+                                        onToggleIntranetSurvival = { enabled -> viewModel.setIntranetSurvivalMode(enabled) },
+                                        onOpenIntranetRadar = {
+                                            openIntranetRadarSignal++
                                             navigateToPage(PAGE_SETTINGS)
                                         },
                                         onTogglePsiphonInPsiphon = { enabled -> viewModel.setPsiphonInPsiphonEnabled(enabled) },
@@ -739,7 +737,7 @@ fun PhoenixApp(
                                     val upstreamTestState by viewModel.upstreamTestState.collectAsStateWithLifecycle()
                                     val scanProgress by viewModel.scanProgress.collectAsStateWithLifecycle()
                                     val cfProxyScanState by viewModel.cfProxyScanState.collectAsStateWithLifecycle()
-                                    val dnsHunterProgress by viewModel.dnsHunterProgress.collectAsStateWithLifecycle()
+                                    val intranetEscapeReport by viewModel.intranetEscapeReport.collectAsStateWithLifecycle()
                                     ProxySettingsScreen(
                                         settings = settings,
                                         bootstrapStatus = bootstrapStatus,
@@ -747,8 +745,8 @@ fun PhoenixApp(
                                         upstreamTestState = upstreamTestState,
                                         scanProgress = scanProgress,
                                         cfProxyScanState = cfProxyScanState,
-                                        dnsHunterProgress = dnsHunterProgress,
-                                        openDnsHunterSignal = openDnsHunterSignal,
+                                        intranetEscapeReport = intranetEscapeReport,
+                                        openIntranetRadarSignal = openIntranetRadarSignal,
                                         onToggleGhostMode = { enabled -> viewModel.setGhostModeEnabled(enabled) },
                                         onTogglePsiphonCloudflare = { enabled -> viewModel.setPsiphonCloudflareEnabled(enabled) },
                                         onSaveCloudflareWorker = { url, secret, cleanIp, domain, nat64 ->
@@ -782,54 +780,25 @@ fun PhoenixApp(
                                         onTestUpstreamProxy = { proto, host, port, secret ->
                                             viewModel.testUpstreamProxy(proto, host, port, secret)
                                         },
-                                        onSetDnsHunterAutoResolve = { enabled ->
-                                            viewModel.setDnsHunterAutoResolve(enabled)
+                                        onToggleIntranetSurvival = { enabled ->
+                                            viewModel.setIntranetSurvivalMode(enabled)
                                         },
-                                        onUpdateCustomDns = { enabled, servers ->
-                                            viewModel.updateCustomDns(enabled, servers)
+                                        onStartIntranetRadar = {
+                                            viewModel.startIntranetEscapeScan()
+                                        },
+                                        onStopIntranetRadar = {
+                                            viewModel.stopIntranetEscapeScan()
+                                        },
+                                        onConnectBestEscapeVector = {
+                                            val ready = viewModel.buildSettingsForBestEscapeVector()
+                                            startVpnWithOverride(ready)
+                                            navigateToPage(PAGE_TUNNEL)
+                                            coroutineScope.launch {
+                                                snackbarHostState.showSnackbar(strings.intranetConnectBestToast)
+                                            }
                                         },
                                         onToggleCustomDnsResolver = { ip ->
                                             viewModel.toggleCustomDnsResolver(ip)
-                                        },
-                                        onStartDnsHunter = { domains, customResolvers ->
-                                            viewModel.startDnsHunterScan(domains, customResolvers)
-                                        },
-                                        onStopDnsHunter = { viewModel.stopDnsHunterScan() },
-                                        onApplyDnsHunterAkamaiIps = {
-                                            val count = viewModel.applyDnsHunterAkamaiIps()
-                                            if (count > 0) {
-                                                coroutineScope.launch {
-                                                    snackbarHostState.showSnackbar(
-                                                        String.format(strings.dnsHunterAppliedToast, count),
-                                                    )
-                                                }
-                                            }
-                                        },
-                                        onConnectViaDnsResolver = { resolver ->
-                                            val ready = viewModel.buildSettingsForDnsHunterResolver(resolver)
-                                            if (ready != null) {
-                                                startVpnWithDnsBridge(ready)
-                                                navigateToPage(PAGE_TUNNEL)
-                                                coroutineScope.launch {
-                                                    snackbarHostState.showSnackbar(
-                                                        String.format(strings.dnsHunterConnectedViaDnsToast, resolver.ip),
-                                                    )
-                                                }
-                                            }
-                                        },
-                                        onConnectBestDnsBridge = {
-                                            val pair = viewModel.buildSettingsForBestDnsHunterBridge()
-                                            if (pair != null) {
-                                                val (ready, _) = pair
-                                                val firstDns = ready.parsedCustomDnsServers().firstOrNull().orEmpty()
-                                                startVpnWithDnsBridge(ready)
-                                                navigateToPage(PAGE_TUNNEL)
-                                                coroutineScope.launch {
-                                                    snackbarHostState.showSnackbar(
-                                                        String.format(strings.dnsHunterConnectedViaDnsToast, firstDns),
-                                                    )
-                                                }
-                                            }
                                         },
                                         onSaveFronting = { dom, ip, cdn, sni, emptySni, meek, cleanIp, cidr ->
                                             viewModel.updateFrontingSettings(dom, ip, cdn, sni, emptySni, meek, cleanIp, cidr)

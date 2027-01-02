@@ -337,38 +337,45 @@ interface PhoenixStrings {
     val mtprotoModeDirect: String
     val mtprotoDirectModeNote: String
     val mtprotoDirectBadge: String
-    // DNS Hunter & ISP-DNS Akamai Edge Harvester
-    val dnsHunterTitle: String
-    val dnsHunterSubtitle: String
-    val dnsHunterAutoTitle: String
-    val dnsHunterAutoSubtitle: String
-    val dnsHunterCustomDnsTitle: String
-    val dnsHunterCustomDnsSubtitle: String
-    val dnsHunterDomainLabel: String
-    val dnsHunterCustomResolversLabel: String
-    val dnsHunterStartBtn: String
-    val dnsHunterStopBtn: String
-    val dnsHunterPhaseResolvers: String
-    val dnsHunterPhaseEdges: String
-    val dnsHunterCleanResolversLabel: String
-    val dnsHunterVerifiedAkamaiLabel: String
-    val dnsHunterPoisonedBadge: String
-    val dnsHunterCleanBadge: String
-    val dnsHunterUseDnsBtn: String
-    val dnsHunterSelectedDnsBadge: String
-    val dnsHunterApplyAkamaiIpsBtn: String
-    val dnsHunterAppliedToast: String
-    val dnsHunterNoResults: String
-    val dnsHunterSniStepLabel: String
-    val dnsHunterConnectViaDnsBtn: String
-    val dnsHunterConnectBestDnsBtn: String
-    val dnsHunterConnectedViaDnsToast: String
-    val dnsHunterAkamaiPathBadge: String
-    val dnsHunterHomeTitle: String
-    val dnsHunterHomeSubtitleOn: String
-    val dnsHunterHomeSubtitleOff: String
-    val dnsHunterSettingsDesc: String
-    val dnsHunterBadge: String
+    // Intranet Survival Mode & 6-Vector Escape Radar
+    val intranetSurvivalHomeTitle: String
+    val intranetSurvivalHomeSubtitleOn: String
+    val intranetSurvivalHomeSubtitleOff: String
+    val intranetSurvivalBadge: String
+    val intranetRadarSettingsDesc: String
+    val intranetRadarTitle: String
+    val intranetRadarSubtitle: String
+    val intranetRadarScanBtn: String
+    val intranetRadarStopBtn: String
+    val intranetRadarScanningProgress: String
+    val intranetRadarEmptyHint: String
+    val intranetVectorWebRtcConduit: String
+    val intranetVectorQuicUdp: String
+    val intranetVectorIpv6Direct: String
+    val intranetVectorMultiCdn: String
+    val intranetVectorAltPorts: String
+    val intranetVectorDnsRecursive: String
+    val intranetVectorOpenBadge: String
+    val intranetVectorBlockedBadge: String
+    val intranetRecConduit: String
+    val intranetRecQuic: String
+    val intranetRecIpv6: String
+    val intranetRecMultiCdn: String
+    val intranetRecAltPort: String
+    val intranetRecDnsTunnelOnly: String
+    val intranetRecFullIsolation: String
+    val intranetConnectBestBtn: String
+    val intranetConnectBestToast: String
+    val intranetOpenDnsTitle: String
+    val intranetOpenDnsSubtitle: String
+    val intranetCopyDnsDesc: String
+    val intranetCopiedDnsToast: String
+    val intranetUseDnsBtn: String
+    val intranetSelectedDnsBadge: String
+    val upstreamPresetsLabel: String
+    val upstreamPresetDnstt: String
+    val upstreamPresetLocalRelay: String
+    val upstreamPresetAppliedToast: String
 
     fun paletteName(palette: PhoenixColorPalette): String = when (palette) {
         PhoenixColorPalette.EMBER -> paletteEmber

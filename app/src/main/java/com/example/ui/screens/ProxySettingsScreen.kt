@@ -35,6 +35,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -88,15 +89,14 @@ import com.example.model.Nat64Preset
 import com.example.model.PhoenixSettings
 import com.example.model.TlsProfilePreset
 import com.example.model.TunnelProtocolPreset
-import com.example.data.DnsHunterProgress
-import com.example.data.DnsHunterResolverResult
+import com.example.data.IntranetEscapeReport
 import com.example.data.MtprotoProxyUtils
 import com.example.data.MtprotoSecretKind
 import com.example.data.ParsedMtprotoLink
 import com.example.model.MtprotoRoutingMode
 import com.example.model.UpstreamProxyProtocol
-import com.example.ui.components.DnsHunterSectionCard
 import com.example.ui.components.FrontingSectionCard
+import com.example.ui.components.IntranetEscapeRadarCard
 import com.example.ui.components.TunnelTuningSectionCard
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.PhoenixIcons
@@ -128,8 +128,8 @@ fun ProxySettingsScreen(
     upstreamTestState: UpstreamTestState,
     scanProgress: IpScanProgress,
     cfProxyScanState: CfProxyScanState,
-    dnsHunterProgress: DnsHunterProgress,
-    openDnsHunterSignal: Int = 0,
+    intranetEscapeReport: IntranetEscapeReport,
+    openIntranetRadarSignal: Int = 0,
     onToggleGhostMode: (Boolean) -> Unit,
     onTogglePsiphonCloudflare: (Boolean) -> Unit,
     onSaveCloudflareWorker: (
@@ -159,14 +159,11 @@ fun ProxySettingsScreen(
     onImportMtprotoLink: (String) -> ParsedMtprotoLink?,
     onSelectMtprotoRoutingMode: (MtprotoRoutingMode) -> Unit,
     onTestUpstreamProxy: (protocol: UpstreamProxyProtocol, host: String, port: Int, secret: String) -> Unit,
-    onSetDnsHunterAutoResolve: (Boolean) -> Unit,
-    onUpdateCustomDns: (enabled: Boolean, servers: String) -> Unit,
+    onToggleIntranetSurvival: (Boolean) -> Unit,
+    onStartIntranetRadar: () -> Unit,
+    onStopIntranetRadar: () -> Unit,
+    onConnectBestEscapeVector: () -> Unit,
     onToggleCustomDnsResolver: (String) -> Unit,
-    onStartDnsHunter: (targetDomains: String, customResolvers: String) -> Unit,
-    onStopDnsHunter: () -> Unit,
-    onApplyDnsHunterAkamaiIps: () -> Unit,
-    onConnectViaDnsResolver: (DnsHunterResolverResult) -> Unit,
-    onConnectBestDnsBridge: () -> Unit,
     onSaveFronting: (
         domainFrontingEnabled: Boolean,
         ipFrontingEnabled: Boolean,
@@ -239,8 +236,8 @@ fun ProxySettingsScreen(
             selectedCategory = visibleCategories.first()
         }
     }
-    LaunchedEffect(openDnsHunterSignal) {
-        if (openDnsHunterSignal > 0) {
+    LaunchedEffect(openIntranetRadarSignal) {
+        if (openIntranetRadarSignal > 0) {
             showAdvancedSettings = false
             selectedCategory = SettingsCategory.NETWORK
             kotlinx.coroutines.delay(140L)
@@ -1242,6 +1239,92 @@ fun ProxySettingsScreen(
                                             }
                                         }
 
+                                        // Quick Local Bridge Presets for Iran Intranet (dnstt / Slipstream & Local Relay / Tor)
+                                        if (upstreamProtocol != UpstreamProxyProtocol.MTPROTO) {
+                                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                Text(
+                                                    text = strings.upstreamPresetsLabel,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = cs.onSurfaceVariant,
+                                                )
+                                                FlowRow(
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                                ) {
+                                                    AssistChip(
+                                                        onClick = {
+                                                            upstreamEnabled = true
+                                                            upstreamProtocol = UpstreamProxyProtocol.SOCKS5
+                                                            upstreamHost = "127.0.0.1"
+                                                            upstreamPortText = "7000"
+                                                            upstreamUser = ""
+                                                            upstreamPass = ""
+                                                            upstreamSecret = ""
+                                                            onSaveUpstreamProxy(
+                                                                true,
+                                                                UpstreamProxyProtocol.SOCKS5,
+                                                                "127.0.0.1",
+                                                                7000,
+                                                                "",
+                                                                "",
+                                                                "",
+                                                            )
+                                                        },
+                                                        label = {
+                                                            Text(
+                                                                text = strings.upstreamPresetDnstt,
+                                                                fontFamily = MonoFontFamily,
+                                                                fontSize = 11.sp,
+                                                            )
+                                                        },
+                                                        leadingIcon = {
+                                                            Icon(
+                                                                imageVector = PhoenixIcons.Dns,
+                                                                contentDescription = null,
+                                                                modifier = Modifier.size(16.dp),
+                                                            )
+                                                        },
+                                                        modifier = Modifier.testTag("preset_dnstt_bridge"),
+                                                    )
+                                                    AssistChip(
+                                                        onClick = {
+                                                            upstreamEnabled = true
+                                                            upstreamProtocol = UpstreamProxyProtocol.SOCKS5
+                                                            upstreamHost = "127.0.0.1"
+                                                            upstreamPortText = "1080"
+                                                            upstreamUser = ""
+                                                            upstreamPass = ""
+                                                            upstreamSecret = ""
+                                                            onSaveUpstreamProxy(
+                                                                true,
+                                                                UpstreamProxyProtocol.SOCKS5,
+                                                                "127.0.0.1",
+                                                                1080,
+                                                                "",
+                                                                "",
+                                                                "",
+                                                            )
+                                                        },
+                                                        label = {
+                                                            Text(
+                                                                text = strings.upstreamPresetLocalRelay,
+                                                                fontFamily = MonoFontFamily,
+                                                                fontSize = 11.sp,
+                                                            )
+                                                        },
+                                                        leadingIcon = {
+                                                            Icon(
+                                                                imageVector = PhoenixIcons.Router,
+                                                                contentDescription = null,
+                                                                modifier = Modifier.size(16.dp),
+                                                            )
+                                                        },
+                                                        modifier = Modifier.testTag("preset_local_relay"),
+                                                    )
+                                                }
+                                            }
+                                        }
+
                                         // MTProto Link Import Bar (visible when MTProto selected, or user pastes tg:// / t.me/proxy)
                                         if (upstreamProtocol == UpstreamProxyProtocol.MTPROTO) {
                                             Surface(
@@ -1665,18 +1748,16 @@ fun ProxySettingsScreen(
                             }
                         }
 
-                        // DNS Hunter Card (ISP & Clean DNS Scanner + Akamai Edge Harvester)
-                        DnsHunterSectionCard(
+                        // 6-Vector Intranet Escape Radar & Survival Mode Card
+                        IntranetEscapeRadarCard(
                             settings = settings,
-                            dnsHunterProgress = dnsHunterProgress,
-                            onSetAutoResolve = onSetDnsHunterAutoResolve,
-                            onUpdateCustomDns = onUpdateCustomDns,
+                            report = intranetEscapeReport,
+                            onToggleIntranetSurvival = onToggleIntranetSurvival,
+                            onStartScan = onStartIntranetRadar,
+                            onStopScan = onStopIntranetRadar,
+                            onConnectBestEscapeVector = onConnectBestEscapeVector,
                             onToggleCustomDnsResolver = onToggleCustomDnsResolver,
-                            onStartHunt = onStartDnsHunter,
-                            onStopHunt = onStopDnsHunter,
-                            onApplyAkamaiIps = onApplyDnsHunterAkamaiIps,
-                            onConnectViaDnsResolver = onConnectViaDnsResolver,
-                            onConnectBestDnsBridge = onConnectBestDnsBridge,
+                            onCopyDnsIp = onCopyText,
                         )
                     }
 

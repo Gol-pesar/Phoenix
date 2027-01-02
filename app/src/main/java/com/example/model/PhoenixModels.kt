@@ -137,7 +137,9 @@ enum class TunnelProtocolPreset(
         listOf(
             "INPROXY-WEBRTC-OSSH",
             "INPROXY-WEBRTC-UNFRONTED-MEEK-OSSH",
+            "INPROXY-WEBRTC-UNFRONTED-MEEK-HTTPS-OSSH",
             "INPROXY-WEBRTC-FRONTED-MEEK-OSSH",
+            "INPROXY-WEBRTC-FRONTED-MEEK-HTTP-OSSH",
         ),
     );
 
@@ -448,10 +450,10 @@ data class PhoenixSettings(
     val upstreamPassword: String = "",
     val upstreamSecret: String = "",
     val mtprotoRoutingMode: MtprotoRoutingMode = MtprotoRoutingMode.UPSTREAM_PSIPHON,
-    // DNS Hunter & ISP-DNS Akamai Edge Harvesting
+    // Intranet Blackout Survival Mode & Custom Tunnel DNS
     val customDnsEnabled: Boolean = false,
     val customDnsServers: String = "",
-    val dnsHunterAutoResolveEnabled: Boolean = true,
+    val intranetSurvivalModeEnabled: Boolean = false,
     // Domain Fronting, IP Fronting & Multi-Connection (default ON for Auto Mode)
     val domainFrontingEnabled: Boolean = true,
     val ipFrontingEnabled: Boolean = true,
