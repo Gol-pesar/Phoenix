@@ -280,7 +280,9 @@ object PsiphonConfigBuilder {
         //   dial workers are NEVER wasted on UDP/QUIC/WebRTC dials that cannot cross HTTP CONNECT.
         // - AUTO with direct native Psiphon (dpiEvasionMode == OFF) leaves LimitTunnelProtocols
         //   unset so Psiphon races QUIC-OSSH, INPROXY, FRONTED-MEEK, TLS-OSSH, and OSSH together.
-        val localAntiDpiProxyActive = settings.dpiEvasionMode != DpiEvasionMode.OFF && !settings.upstreamProxyEnabled
+        val isExternalPsiphonUpstream = settings.upstreamProxyEnabled &&
+            settings.upstreamProtocol != com.example.model.UpstreamProxyProtocol.MTPROTO
+        val localAntiDpiProxyActive = settings.dpiEvasionMode != DpiEvasionMode.OFF && !isExternalPsiphonUpstream
         if (settings.tunnelProtocolPreset.psiphonProtocols.isNotEmpty()) {
             root.put("LimitTunnelProtocols", JSONArray(settings.tunnelProtocolPreset.psiphonProtocols))
         } else if (localAntiDpiProxyActive) {
@@ -649,10 +651,18 @@ object PsiphonConfigBuilder {
                     list
                 }
             }
+        val mtprotoFakeTlsSni = if (settings.upstreamProxyEnabled &&
+            settings.upstreamProtocol == com.example.model.UpstreamProxyProtocol.MTPROTO &&
+            settings.upstreamSecret.isNotBlank()
+        ) {
+            com.example.data.MtprotoProxyUtils.decodeSecretInfo(settings.upstreamSecret).second
+        } else {
+            ""
+        }
         val sniList = if (settings.frontingEmptySni) {
             emptyList()
         } else {
-            settings.frontingSniDomain
+            val baseSnis = settings.frontingSniDomain
                 .split(',', ';', '\n')
                 .map { it.trim() }
                 .filter { it.isNotEmpty() }
@@ -663,7 +673,7 @@ object PsiphonConfigBuilder {
                         listOf(token)
                     }
                 }
-                .distinct()
+            (listOfNotNull(mtprotoFakeTlsSni.takeIf { it.isNotBlank() }) + baseSnis).distinct()
         }
         val meekHost = settings.frontingMeekHost.trim()
 

@@ -88,7 +88,12 @@ import com.example.model.Nat64Preset
 import com.example.model.PhoenixSettings
 import com.example.model.TlsProfilePreset
 import com.example.model.TunnelProtocolPreset
+import com.example.data.DnsHunterProgress
+import com.example.data.MtprotoProxyUtils
+import com.example.data.MtprotoSecretKind
+import com.example.data.ParsedMtprotoLink
 import com.example.model.UpstreamProxyProtocol
+import com.example.ui.components.DnsHunterSectionCard
 import com.example.ui.components.FrontingSectionCard
 import com.example.ui.components.TunnelTuningSectionCard
 import com.example.ui.theme.MonoFontFamily
@@ -121,6 +126,7 @@ fun ProxySettingsScreen(
     upstreamTestState: UpstreamTestState,
     scanProgress: IpScanProgress,
     cfProxyScanState: CfProxyScanState,
+    dnsHunterProgress: DnsHunterProgress,
     onToggleGhostMode: (Boolean) -> Unit,
     onTogglePsiphonCloudflare: (Boolean) -> Unit,
     onSaveCloudflareWorker: (
@@ -145,8 +151,16 @@ fun ProxySettingsScreen(
         port: Int,
         username: String,
         password: String,
+        secret: String,
     ) -> Unit,
-    onTestUpstreamProxy: (host: String, port: Int) -> Unit,
+    onImportMtprotoLink: (String) -> ParsedMtprotoLink?,
+    onTestUpstreamProxy: (protocol: UpstreamProxyProtocol, host: String, port: Int, secret: String) -> Unit,
+    onSetDnsHunterAutoResolve: (Boolean) -> Unit,
+    onUpdateCustomDns: (enabled: Boolean, servers: String) -> Unit,
+    onToggleCustomDnsResolver: (String) -> Unit,
+    onStartDnsHunter: (targetDomains: String, customResolvers: String) -> Unit,
+    onStopDnsHunter: () -> Unit,
+    onApplyDnsHunterAkamaiIps: () -> Unit,
     onSaveFronting: (
         domainFrontingEnabled: Boolean,
         ipFrontingEnabled: Boolean,
@@ -241,6 +255,9 @@ fun ProxySettingsScreen(
     var upstreamPortText by remember(settings.upstreamPort) { mutableStateOf(settings.upstreamPort.toString()) }
     var upstreamUser by remember(settings.upstreamUsername) { mutableStateOf(settings.upstreamUsername) }
     var upstreamPass by remember(settings.upstreamPassword) { mutableStateOf(settings.upstreamPassword) }
+    var upstreamSecret by remember(settings.upstreamSecret) { mutableStateOf(settings.upstreamSecret) }
+    var mtprotoLinkInput by remember { mutableStateOf("") }
+    var mtprotoLinkFeedback by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
     var showPassword by remember { mutableStateOf(false) }
 
     var cfWorkerUrlText by remember(settings.cfWorkerUrl) { mutableStateOf(settings.cfWorkerUrl) }
@@ -1159,6 +1176,7 @@ fun ProxySettingsScreen(
                                                 upstreamPortText.toIntOrNull() ?: 8080,
                                                 upstreamUser,
                                                 upstreamPass,
+                                                upstreamSecret,
                                             )
                                         },
                                         modifier = Modifier.testTag("upstream_proxy_switch"),
@@ -1172,19 +1190,29 @@ fun ProxySettingsScreen(
                                             style = MaterialTheme.typography.labelMedium,
                                             color = cs.onSurfaceVariant,
                                         )
-                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        FlowRow(
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
                                             UpstreamProxyProtocol.entries.forEach { proto ->
                                                 FilterChip(
                                                     selected = upstreamProtocol == proto,
                                                     onClick = {
                                                         upstreamProtocol = proto
+                                                        val defaultPort = if (proto == UpstreamProxyProtocol.MTPROTO && upstreamPortText == "8080") {
+                                                            "443"
+                                                        } else {
+                                                            upstreamPortText
+                                                        }
+                                                        upstreamPortText = defaultPort
                                                         onSaveUpstreamProxy(
                                                             upstreamEnabled,
                                                             proto,
                                                             upstreamHost,
-                                                            upstreamPortText.toIntOrNull() ?: 8080,
+                                                            defaultPort.toIntOrNull() ?: 443,
                                                             upstreamUser,
                                                             upstreamPass,
+                                                            upstreamSecret,
                                                         )
                                                     },
                                                     label = {
@@ -1199,6 +1227,83 @@ fun ProxySettingsScreen(
                                             }
                                         }
 
+                                        // MTProto Link Import Bar (visible when MTProto selected, or user pastes tg:// / t.me/proxy)
+                                        if (upstreamProtocol == UpstreamProxyProtocol.MTPROTO) {
+                                            Surface(
+                                                shape = MaterialTheme.shapes.medium,
+                                                color = cs.surfaceContainerHigh.copy(alpha = 0.7f),
+                                                modifier = Modifier.fillMaxWidth(),
+                                            ) {
+                                                Column(
+                                                    modifier = Modifier.padding(12.dp),
+                                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                                ) {
+                                                    OutlinedTextField(
+                                                        value = mtprotoLinkInput,
+                                                        onValueChange = { raw ->
+                                                            mtprotoLinkInput = raw
+                                                            mtprotoLinkFeedback = null
+                                                            val autoParsed = MtprotoProxyUtils.parseMtprotoLink(raw)
+                                                            if (autoParsed != null) {
+                                                                upstreamProtocol = UpstreamProxyProtocol.MTPROTO
+                                                                upstreamHost = autoParsed.server
+                                                                upstreamPortText = autoParsed.port.toString()
+                                                                upstreamSecret = autoParsed.secret
+                                                                onImportMtprotoLink(raw)
+                                                                mtprotoLinkFeedback = true to strings.mtprotoImportSuccess
+                                                            }
+                                                        },
+                                                        label = { Text(strings.mtprotoLinkLabel) },
+                                                        placeholder = { Text(strings.mtprotoLinkPlaceholder, fontSize = 11.sp) },
+                                                        singleLine = true,
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .testTag("mtproto_link_input"),
+                                                    )
+                                                    Row(
+                                                        modifier = Modifier.fillMaxWidth(),
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                    ) {
+                                                        OutlinedButton(
+                                                            onClick = {
+                                                                val parsed = onImportMtprotoLink(mtprotoLinkInput)
+                                                                if (parsed != null) {
+                                                                    upstreamProtocol = UpstreamProxyProtocol.MTPROTO
+                                                                    upstreamHost = parsed.server
+                                                                    upstreamPortText = parsed.port.toString()
+                                                                    upstreamSecret = parsed.secret
+                                                                    mtprotoLinkFeedback = true to strings.mtprotoImportSuccess
+                                                                } else {
+                                                                    mtprotoLinkFeedback = false to strings.mtprotoImportInvalid
+                                                                }
+                                                            },
+                                                            enabled = mtprotoLinkInput.isNotBlank(),
+                                                            modifier = Modifier.testTag("mtproto_import_button"),
+                                                        ) {
+                                                            Icon(
+                                                                imageVector = PhoenixIcons.Link,
+                                                                contentDescription = null,
+                                                                modifier = Modifier.size(16.dp),
+                                                            )
+                                                            Spacer(Modifier.width(6.dp))
+                                                            Text(strings.mtprotoImportBtn)
+                                                        }
+                                                        mtprotoLinkFeedback?.let { (ok, msg) ->
+                                                            Text(
+                                                                text = msg,
+                                                                style = MaterialTheme.typography.labelSmall,
+                                                                color = if (ok) cs.tertiary else cs.error,
+                                                                maxLines = 2,
+                                                                overflow = TextOverflow.Ellipsis,
+                                                                modifier = Modifier.weight(1f),
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+
                                         Row(
                                             modifier = Modifier.fillMaxWidth(),
                                             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -1206,15 +1311,26 @@ fun ProxySettingsScreen(
                                             OutlinedTextField(
                                                 value = upstreamHost,
                                                 onValueChange = { value ->
-                                                    upstreamHost = value
-                                                    onSaveUpstreamProxy(
-                                                        upstreamEnabled,
-                                                        upstreamProtocol,
-                                                        value,
-                                                        upstreamPortText.toIntOrNull() ?: 8080,
-                                                        upstreamUser,
-                                                        upstreamPass,
-                                                    )
+                                                    val parsedFromPaste = MtprotoProxyUtils.parseMtprotoLink(value)
+                                                    if (parsedFromPaste != null) {
+                                                        upstreamProtocol = UpstreamProxyProtocol.MTPROTO
+                                                        upstreamHost = parsedFromPaste.server
+                                                        upstreamPortText = parsedFromPaste.port.toString()
+                                                        upstreamSecret = parsedFromPaste.secret
+                                                        onImportMtprotoLink(value)
+                                                        mtprotoLinkFeedback = true to strings.mtprotoImportSuccess
+                                                    } else {
+                                                        upstreamHost = value
+                                                        onSaveUpstreamProxy(
+                                                            upstreamEnabled,
+                                                            upstreamProtocol,
+                                                            value,
+                                                            upstreamPortText.toIntOrNull() ?: 8080,
+                                                            upstreamUser,
+                                                            upstreamPass,
+                                                            upstreamSecret,
+                                                        )
+                                                    }
                                                 },
                                                 label = { Text(strings.hostLabel) },
                                                 singleLine = true,
@@ -1235,6 +1351,7 @@ fun ProxySettingsScreen(
                                                             port,
                                                             upstreamUser,
                                                             upstreamPass,
+                                                            upstreamSecret,
                                                         )
                                                     }
                                                 },
@@ -1247,53 +1364,111 @@ fun ProxySettingsScreen(
                                             )
                                         }
 
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                        ) {
+                                        if (upstreamProtocol == UpstreamProxyProtocol.MTPROTO) {
                                             OutlinedTextField(
-                                                value = upstreamUser,
+                                                value = upstreamSecret,
                                                 onValueChange = { value ->
-                                                    upstreamUser = value
+                                                    upstreamSecret = value
                                                     onSaveUpstreamProxy(
                                                         upstreamEnabled,
                                                         upstreamProtocol,
                                                         upstreamHost,
-                                                        upstreamPortText.toIntOrNull() ?: 8080,
-                                                        value,
-                                                        upstreamPass,
-                                                    )
-                                                },
-                                                label = { Text(strings.usernameOptional) },
-                                                singleLine = true,
-                                                modifier = Modifier.weight(1f),
-                                            )
-                                            OutlinedTextField(
-                                                value = upstreamPass,
-                                                onValueChange = { value ->
-                                                    upstreamPass = value
-                                                    onSaveUpstreamProxy(
-                                                        upstreamEnabled,
-                                                        upstreamProtocol,
-                                                        upstreamHost,
-                                                        upstreamPortText.toIntOrNull() ?: 8080,
+                                                        upstreamPortText.toIntOrNull() ?: 443,
                                                         upstreamUser,
+                                                        upstreamPass,
                                                         value,
                                                     )
                                                 },
-                                                label = { Text(strings.passwordOptional) },
+                                                label = { Text(strings.mtprotoSecretLabel) },
+                                                supportingText = { Text(strings.mtprotoSecretHint) },
                                                 singleLine = true,
-                                                visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
-                                                trailingIcon = {
-                                                    IconButton(onClick = { showPassword = !showPassword }) {
-                                                        Icon(
-                                                            imageVector = if (showPassword) PhoenixIcons.VisibilityOff else PhoenixIcons.Visibility,
-                                                            contentDescription = strings.passwordOptional,
-                                                        )
-                                                    }
-                                                },
-                                                modifier = Modifier.weight(1f),
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .testTag("upstream_secret_input"),
                                             )
+
+                                            val (secretKind, fakeTlsSni) = remember(upstreamSecret) {
+                                                MtprotoProxyUtils.decodeSecretInfo(upstreamSecret)
+                                            }
+                                            if (upstreamSecret.isNotBlank() && secretKind != MtprotoSecretKind.INVALID) {
+                                                val badgeText = when (secretKind) {
+                                                    MtprotoSecretKind.EE_FAKE_TLS -> String.format(
+                                                        strings.mtprotoFakeTlsBadge,
+                                                        fakeTlsSni.ifBlank { "default" },
+                                                    )
+                                                    MtprotoSecretKind.DD_RANDOM_PADDING -> strings.mtprotoDdBadge
+                                                    else -> strings.mtprotoStdBadge
+                                                }
+                                                Surface(
+                                                    shape = RoundedCornerShape(8.dp),
+                                                    color = cs.tertiaryContainer.copy(alpha = 0.65f),
+                                                ) {
+                                                    Text(
+                                                        text = badgeText,
+                                                        fontFamily = MonoFontFamily,
+                                                        fontSize = 11.sp,
+                                                        color = cs.onTertiaryContainer,
+                                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                                    )
+                                                }
+                                            }
+
+                                            Text(
+                                                text = strings.mtprotoModeNote,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = cs.onSurfaceVariant,
+                                            )
+                                        } else {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                            ) {
+                                                OutlinedTextField(
+                                                    value = upstreamUser,
+                                                    onValueChange = { value ->
+                                                        upstreamUser = value
+                                                        onSaveUpstreamProxy(
+                                                            upstreamEnabled,
+                                                            upstreamProtocol,
+                                                            upstreamHost,
+                                                            upstreamPortText.toIntOrNull() ?: 8080,
+                                                            value,
+                                                            upstreamPass,
+                                                            upstreamSecret,
+                                                        )
+                                                    },
+                                                    label = { Text(strings.usernameOptional) },
+                                                    singleLine = true,
+                                                    modifier = Modifier.weight(1f),
+                                                )
+                                                OutlinedTextField(
+                                                    value = upstreamPass,
+                                                    onValueChange = { value ->
+                                                        upstreamPass = value
+                                                        onSaveUpstreamProxy(
+                                                            upstreamEnabled,
+                                                            upstreamProtocol,
+                                                            upstreamHost,
+                                                            upstreamPortText.toIntOrNull() ?: 8080,
+                                                            upstreamUser,
+                                                            value,
+                                                            upstreamSecret,
+                                                        )
+                                                    },
+                                                    label = { Text(strings.passwordOptional) },
+                                                    singleLine = true,
+                                                    visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                                                    trailingIcon = {
+                                                        IconButton(onClick = { showPassword = !showPassword }) {
+                                                            Icon(
+                                                                imageVector = if (showPassword) PhoenixIcons.VisibilityOff else PhoenixIcons.Visibility,
+                                                                contentDescription = strings.passwordOptional,
+                                                            )
+                                                        }
+                                                    },
+                                                    modifier = Modifier.weight(1f),
+                                                )
+                                            }
                                         }
 
                                         val previewUrl = settings.copy(
@@ -1303,7 +1478,8 @@ fun ProxySettingsScreen(
                                             upstreamPort = upstreamPortText.toIntOrNull() ?: 8080,
                                             upstreamUsername = upstreamUser,
                                             upstreamPassword = upstreamPass,
-                                        ).buildUpstreamProxyUrl(maskPassword = true)
+                                            upstreamSecret = upstreamSecret,
+                                        ).buildUpstreamDisplayUrl(maskPassword = true)
 
                                         if (previewUrl.isNotBlank()) {
                                             Surface(
@@ -1337,7 +1513,7 @@ fun ProxySettingsScreen(
                                             OutlinedButton(
                                                 onClick = {
                                                     val port = upstreamPortText.toIntOrNull() ?: 8080
-                                                    onTestUpstreamProxy(upstreamHost, port)
+                                                    onTestUpstreamProxy(upstreamProtocol, upstreamHost, port, upstreamSecret)
                                                 },
                                                 enabled = upstreamHost.isNotBlank() && upstreamTestState !is UpstreamTestState.Testing,
                                                 modifier = Modifier.testTag("test_upstream_button"),
@@ -1408,6 +1584,18 @@ fun ProxySettingsScreen(
                                 }
                             }
                         }
+
+                        // DNS Hunter Card (ISP & Clean DNS Scanner + Akamai Edge Harvester)
+                        DnsHunterSectionCard(
+                            settings = settings,
+                            dnsHunterProgress = dnsHunterProgress,
+                            onSetAutoResolve = onSetDnsHunterAutoResolve,
+                            onUpdateCustomDns = onUpdateCustomDns,
+                            onToggleCustomDnsResolver = onToggleCustomDnsResolver,
+                            onStartHunt = onStartDnsHunter,
+                            onStopHunt = onStopDnsHunter,
+                            onApplyAkamaiIps = onApplyDnsHunterAkamaiIps,
+                        )
                     }
 
                     SettingsCategory.APPEARANCE -> {

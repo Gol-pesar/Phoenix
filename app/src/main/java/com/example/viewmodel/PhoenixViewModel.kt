@@ -12,12 +12,17 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.AutoModeOptimizer
 import com.example.data.CountryRaceSummary
+import com.example.data.DnsHunterConfig
+import com.example.data.DnsHunterEngine
+import com.example.data.DnsHunterProgress
 import com.example.data.FrontingIpScanner
 import com.example.data.FrontingScanConfig
 import com.example.data.InstalledAppsRepository
+import com.example.data.MtprotoProxyUtils
 import com.example.data.NetworkQualityGrade
 import com.example.data.NetworkUtils
 import com.example.data.ParallelCountryTester
+import com.example.data.ParsedMtprotoLink
 import com.example.data.ProxyTestResult
 import com.example.data.SettingsRepository
 import com.example.model.CachedAutoStrategy
@@ -143,7 +148,11 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
     private val _connectTimingBanner = MutableStateFlow<ConnectTimingBanner?>(null)
     val connectTimingBanner: StateFlow<ConnectTimingBanner?> = _connectTimingBanner.asStateFlow()
 
+    private val _dnsHunterProgress = MutableStateFlow(DnsHunterProgress())
+    val dnsHunterProgress: StateFlow<DnsHunterProgress> = _dnsHunterProgress.asStateFlow()
+
     private var scanJob: Job? = null
+    private var dnsHunterJob: Job? = null
     private var cfProxyScanJob: Job? = null
     private var countryRaceJob: Job? = null
     private var uploadBatchJob: Job? = null
@@ -684,8 +693,27 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                         }
                         if (!isActive || userCancelledConnect) return@launch
 
-                        // Combine live verified saved IPs + freshly discovered clean IPs (fastest first) + remaining saved IPs
-                        val freshIps = scannedResults.map { it.ip }.distinct()
+                        // Optional DNS Hunter fast Akamai harvest in Manual Mode when enabled
+                        val dnsHarvestedIps = if (currentSettings.dnsHunterAutoResolveEnabled && !skipFreshScan) {
+                            val customDns = if (currentSettings.customDnsEnabled) {
+                                currentSettings.parsedCustomDnsServers()
+                            } else {
+                                emptyList()
+                            }
+                            DnsHunterEngine.harvestAkamaiIpsFromDns(
+                                sniDomains = listOf(currentSettings.frontingSniDomain, "www.apple.com", "www.adobe.com"),
+                                customResolvers = customDns,
+                                includeIpv6 = effectiveIpv6,
+                                prioritizeIpv6 = prioritizeIpv6,
+                                directNetwork = NetworkUtils.findDirectPhysicalNetwork(ctx),
+                                maxBudgetMs = 950L,
+                            ).map { it.ip }
+                        } else {
+                            emptyList()
+                        }
+
+                        // Combine live verified saved IPs + DNS Hunter harvested IPs + freshly discovered clean IPs
+                        val freshIps = (dnsHarvestedIps + scannedResults.map { it.ip }).distinct()
                         val allCylinderIps = (
                             if (skipFreshScan) {
                                 liveSavedIpList
@@ -1662,6 +1690,15 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
             putExtra(PhoenixVpnIpc.EXTRA_HTTP_PORT, effectiveSettings.localHttpPort)
             putExtra(PhoenixVpnIpc.EXTRA_EGRESS_REGION, effectiveSettings.egressRegion)
             putExtra(PhoenixVpnIpc.EXTRA_UPSTREAM_ENABLED, effectiveSettings.upstreamProxyEnabled)
+            putExtra(PhoenixVpnIpc.EXTRA_UPSTREAM_PROTOCOL, effectiveSettings.upstreamProtocol.name)
+            putExtra(PhoenixVpnIpc.EXTRA_UPSTREAM_HOST, effectiveSettings.upstreamHost)
+            putExtra(PhoenixVpnIpc.EXTRA_UPSTREAM_PORT, effectiveSettings.upstreamPort)
+            putExtra(PhoenixVpnIpc.EXTRA_UPSTREAM_SECRET, effectiveSettings.upstreamSecret)
+            putExtra(PhoenixVpnIpc.EXTRA_CUSTOM_DNS_ENABLED, effectiveSettings.customDnsEnabled)
+            putStringArrayListExtra(
+                PhoenixVpnIpc.EXTRA_CUSTOM_DNS_SERVERS,
+                ArrayList(effectiveSettings.parsedCustomDnsServers()),
+            )
             putExtra(PhoenixVpnIpc.EXTRA_PSIPHON_IN_PSIPHON, effectiveSettings.psiphonInPsiphonEnabled)
             if (hop2IpcPaths != null) {
                 putExtra(PhoenixVpnIpc.EXTRA_HOP2_CONFIG_FILE_PATH, hop2IpcPaths.configFilePath)
@@ -2156,22 +2193,152 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
         port: Int,
         username: String,
         password: String,
+        secret: String = "",
     ) {
         _upstreamTestState.value = UpstreamTestState.Idle
         viewModelScope.launch {
-            settingsRepository.updateUpstreamProxy(enabled, protocol, host, port, username, password)
+            settingsRepository.updateUpstreamProxy(enabled, protocol, host, port, username, password, secret)
         }
     }
 
-    fun testUpstreamProxy(host: String, port: Int) {
+    fun importMtprotoProxyLink(rawLink: String): ParsedMtprotoLink? {
+        val parsed = MtprotoProxyUtils.parseMtprotoLink(rawLink) ?: return null
+        _upstreamTestState.value = UpstreamTestState.Idle
+        viewModelScope.launch {
+            settingsRepository.updateUpstreamProxy(
+                enabled = true,
+                protocol = UpstreamProxyProtocol.MTPROTO,
+                host = parsed.server,
+                port = parsed.port,
+                username = "",
+                password = "",
+                secret = parsed.secret,
+            )
+            val sniNote = if (parsed.fakeTlsSni.isNotBlank()) " • FakeTLS SNI=${parsed.fakeTlsSni}" else ""
+            TunnelStateHolder.appendLog(
+                LogLevel.INFO,
+                "[MTProto] Imported proxy ${parsed.server}:${parsed.port} (${parsed.secretKind.name}$sniNote)",
+            )
+        }
+        return parsed
+    }
+
+    fun testUpstreamProxy(
+        protocol: UpstreamProxyProtocol,
+        host: String,
+        port: Int,
+        secret: String = "",
+    ) {
         viewModelScope.launch {
             _upstreamTestState.value = UpstreamTestState.Testing
-            val result = NetworkUtils.testProxyReachability(host, port)
+            val directNet = NetworkUtils.findDirectPhysicalNetwork(getApplication())
+            val result = if (protocol == UpstreamProxyProtocol.MTPROTO) {
+                MtprotoProxyUtils.testMtprotoProxy(
+                    host = host,
+                    port = port,
+                    secret = secret,
+                    directNetwork = directNet,
+                )
+            } else {
+                NetworkUtils.testProxyReachability(host, port)
+            }
             _upstreamTestState.value = when (result) {
                 is ProxyTestResult.Reachable -> UpstreamTestState.Success(result.latencyMs)
                 is ProxyTestResult.Unreachable -> UpstreamTestState.Failure(result.reason)
             }
         }
+    }
+
+    fun startDnsHunterScan(
+        targetDomainInput: String,
+        customResolversInput: String = "",
+    ) {
+        dnsHunterJob?.cancel()
+        val ctx = getApplication<Application>()
+        val cur = settings.value
+        val deviceHasIpv6 = NetworkUtils.hasGlobalIpv6Connectivity(ctx)
+        val domains = targetDomainInput
+            .split(',', ';', '\n', ' ')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .ifEmpty { DnsHunterEngine.QUICK_AKAMAI_DOMAINS }
+
+        dnsHunterJob = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val cfg = DnsHunterConfig(
+                    targetDomains = domains,
+                    customResolverInput = customResolversInput,
+                    includeIpv6 = cur.useIpv6Enabled && deviceHasIpv6,
+                    prioritizeIpv6 = cur.useIpv6Enabled && cur.prioritizeIpv6Enabled && deviceHasIpv6,
+                    directNetwork = NetworkUtils.findDirectPhysicalNetwork(ctx),
+                )
+                TunnelStateHolder.appendLog(
+                    LogLevel.INFO,
+                    "[DNS Hunter] Scanning ISP & clean DNS resolvers for ${domains.joinToString(", ")}…",
+                )
+                DnsHunterEngine.hunt(cfg).collect { progress ->
+                    _dnsHunterProgress.value = progress
+                }
+                val done = _dnsHunterProgress.value
+                TunnelStateHolder.appendLog(
+                    LogLevel.TUNNEL,
+                    "[DNS Hunter] Done: ${done.cleanResolversCount} clean DNS resolvers, ${done.verifiedAkamaiIps.size} live Akamai edges verified on TLS:443.",
+                )
+            } catch (_: CancellationException) {
+                _dnsHunterProgress.update { it.copy(isHunting = false, phase = 0) }
+            } catch (e: Exception) {
+                _dnsHunterProgress.update {
+                    it.copy(isHunting = false, phase = 0, lastError = e.message ?: e.javaClass.simpleName)
+                }
+            }
+        }
+    }
+
+    fun stopDnsHunterScan() {
+        dnsHunterJob?.cancel()
+        dnsHunterJob = null
+        _dnsHunterProgress.update { it.copy(isHunting = false, phase = 0) }
+    }
+
+    fun updateCustomDns(enabled: Boolean, servers: String) {
+        viewModelScope.launch {
+            settingsRepository.updateCustomDns(enabled, servers)
+        }
+    }
+
+    fun toggleCustomDnsResolver(ip: String) {
+        viewModelScope.launch {
+            settingsRepository.toggleCustomDnsResolver(ip)
+            TunnelStateHolder.appendLog(LogLevel.INFO, "[DNS Hunter] Toggled custom DNS resolver: $ip")
+        }
+    }
+
+    fun setDnsHunterAutoResolve(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsRepository.setDnsHunterAutoResolveEnabled(enabled)
+            TunnelStateHolder.appendLog(
+                LogLevel.INFO,
+                if (enabled) "[DNS Hunter] Auto Akamai edge harvesting from ISP DNS enabled." else "[DNS Hunter] Auto ISP DNS harvesting disabled.",
+            )
+        }
+    }
+
+    fun applyDnsHunterAkamaiIps(): Int {
+        val verified = _dnsHunterProgress.value.verifiedAkamaiIps
+        val ips = verified.map { it.ip }.distinct()
+        if (ips.isEmpty()) return 0
+        viewModelScope.launch {
+            settingsRepository.recordSuccessfulScannedIps(
+                winningIps = ips,
+                provider = FrontingCdnProvider.AKAMAI,
+                syncFrontingEnabled = true,
+            )
+            TunnelStateHolder.appendLog(
+                LogLevel.TUNNEL,
+                "[DNS Hunter] Applied ${ips.size} verified ISP-DNS Akamai IPs to active connection pool!",
+            )
+        }
+        return ips.size
     }
 
     fun updateFrontingSettings(

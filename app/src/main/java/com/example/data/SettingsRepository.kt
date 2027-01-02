@@ -72,6 +72,10 @@ class SettingsRepository(private val context: Context) {
         val UPSTREAM_PORT = intPreferencesKey("upstream_port")
         val UPSTREAM_USERNAME = stringPreferencesKey("upstream_username")
         val UPSTREAM_PASSWORD = stringPreferencesKey("upstream_password")
+        val UPSTREAM_SECRET = stringPreferencesKey("upstream_secret")
+        val CUSTOM_DNS_ENABLED = booleanPreferencesKey("custom_dns_enabled")
+        val CUSTOM_DNS_SERVERS = stringPreferencesKey("custom_dns_servers")
+        val DNS_HUNTER_AUTO_RESOLVE_ENABLED = booleanPreferencesKey("dns_hunter_auto_resolve_enabled")
         val DOMAIN_FRONTING_ENABLED = booleanPreferencesKey("domain_fronting_enabled")
         val IP_FRONTING_ENABLED = booleanPreferencesKey("ip_fronting_enabled")
         val MULTI_CONNECTION_ENABLED = booleanPreferencesKey("multi_connection_enabled")
@@ -164,6 +168,10 @@ class SettingsRepository(private val context: Context) {
             upstreamPort = prefs[Keys.UPSTREAM_PORT] ?: 8080,
             upstreamUsername = prefs[Keys.UPSTREAM_USERNAME] ?: "",
             upstreamPassword = prefs[Keys.UPSTREAM_PASSWORD] ?: "",
+            upstreamSecret = prefs[Keys.UPSTREAM_SECRET] ?: "",
+            customDnsEnabled = prefs[Keys.CUSTOM_DNS_ENABLED] ?: false,
+            customDnsServers = prefs[Keys.CUSTOM_DNS_SERVERS] ?: "",
+            dnsHunterAutoResolveEnabled = prefs[Keys.DNS_HUNTER_AUTO_RESOLVE_ENABLED] ?: true,
             // When Auto Mode is active, both Frontings + Multi-Connection are always enabled
             domainFrontingEnabled = if (autoMode) true else (prefs[Keys.DOMAIN_FRONTING_ENABLED] ?: false),
             ipFrontingEnabled = if (autoMode) true else (prefs[Keys.IP_FRONTING_ENABLED] ?: false),
@@ -506,6 +514,7 @@ class SettingsRepository(private val context: Context) {
         port: Int,
         username: String,
         password: String,
+        secret: String = "",
     ) {
         context.phoenixDataStore.edit { prefs ->
             prefs[Keys.UPSTREAM_PROXY_ENABLED] = enabled
@@ -514,6 +523,37 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.UPSTREAM_PORT] = port.coerceIn(1, 65535)
             prefs[Keys.UPSTREAM_USERNAME] = username.trim()
             prefs[Keys.UPSTREAM_PASSWORD] = password
+            prefs[Keys.UPSTREAM_SECRET] = MtprotoProxyUtils.normalizeSecretToHex(secret)
+        }
+    }
+
+    suspend fun updateCustomDns(enabled: Boolean, servers: String) {
+        context.phoenixDataStore.edit { prefs ->
+            prefs[Keys.CUSTOM_DNS_ENABLED] = enabled
+            prefs[Keys.CUSTOM_DNS_SERVERS] = servers.trim()
+        }
+    }
+
+    suspend fun toggleCustomDnsResolver(ip: String) {
+        val clean = NetworkUtils.normalizeIpLiteral(ip)
+        if (!DnsHunterEngine.isValidIpv4Literal(clean)) return
+        context.phoenixDataStore.edit { prefs ->
+            val current = DnsHunterEngine.parseIpv4StringList(prefs[Keys.CUSTOM_DNS_SERVERS].orEmpty()).toMutableList()
+            if (clean in current) {
+                current.remove(clean)
+            } else {
+                current.add(0, clean)
+            }
+            prefs[Keys.CUSTOM_DNS_SERVERS] = current.distinct().take(6).joinToString("\n")
+            if (current.isNotEmpty()) {
+                prefs[Keys.CUSTOM_DNS_ENABLED] = true
+            }
+        }
+    }
+
+    suspend fun setDnsHunterAutoResolveEnabled(enabled: Boolean) {
+        context.phoenixDataStore.edit { prefs ->
+            prefs[Keys.DNS_HUNTER_AUTO_RESOLVE_ENABLED] = enabled
         }
     }
 

@@ -1211,7 +1211,7 @@ fun TunnelDashboardScreen(
                                 modifier = Modifier.size(16.dp),
                             )
                             Text(
-                                text = "${strings.upstreamActiveBadge}: ${settings.buildUpstreamProxyUrl(maskPassword = true)}",
+                                text = "${strings.upstreamActiveBadge}: ${settings.buildUpstreamDisplayUrl(maskPassword = true)}",
                                 fontFamily = MonoFontFamily,
                                 fontSize = 11.sp,
                                 color = cs.secondary,

@@ -48,6 +48,8 @@ class PhoenixDpiEvasionProxy(
     private val fragmentSize: Int,
     private val jitterMs: Int,
     private val multiProfileRace: Boolean = false,
+    private val customDnsResolvers: List<String> = emptyList(),
+    private val protectDatagram: ((java.net.DatagramSocket) -> Boolean)? = null,
     private val protectSocket: (Socket) -> Boolean,
     private val onLog: (LogLevel, String) -> Unit,
 ) {
@@ -785,7 +787,24 @@ class PhoenixDpiEvasionProxy(
             }
 
             val connectStartNs = System.nanoTime()
-            remote.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
+            val isNumericIp = host.contains(':') || com.example.data.DnsHunterEngine.isValidIpv4Literal(host)
+            val resolvedAddr = if (!isNumericIp && customDnsResolvers.isNotEmpty()) {
+                com.example.data.DnsHunterEngine.resolveHostViaResolvers(
+                    host = host,
+                    resolvers = customDnsResolvers,
+                    protectDatagram = protectDatagram,
+                    protectSocket = protectSocket,
+                    timeoutMs = 1_100,
+                )
+            } else {
+                null
+            }
+            val targetEndpoint = if (resolvedAddr != null) {
+                InetSocketAddress(resolvedAddr, port)
+            } else {
+                InetSocketAddress(host, port)
+            }
+            remote.connect(targetEndpoint, CONNECT_TIMEOUT_MS)
             val connectRttMs = ((System.nanoTime() - connectStartNs) / 1_000_000L).coerceAtLeast(1L)
 
             cout.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray(Charsets.US_ASCII))

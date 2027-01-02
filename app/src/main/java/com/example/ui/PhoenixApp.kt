@@ -707,6 +707,7 @@ fun PhoenixApp(
                                     val upstreamTestState by viewModel.upstreamTestState.collectAsStateWithLifecycle()
                                     val scanProgress by viewModel.scanProgress.collectAsStateWithLifecycle()
                                     val cfProxyScanState by viewModel.cfProxyScanState.collectAsStateWithLifecycle()
+                                    val dnsHunterProgress by viewModel.dnsHunterProgress.collectAsStateWithLifecycle()
                                     ProxySettingsScreen(
                                         settings = settings,
                                         bootstrapStatus = bootstrapStatus,
@@ -714,6 +715,7 @@ fun PhoenixApp(
                                         upstreamTestState = upstreamTestState,
                                         scanProgress = scanProgress,
                                         cfProxyScanState = cfProxyScanState,
+                                        dnsHunterProgress = dnsHunterProgress,
                                         onToggleGhostMode = { enabled -> viewModel.setGhostModeEnabled(enabled) },
                                         onTogglePsiphonCloudflare = { enabled -> viewModel.setPsiphonCloudflareEnabled(enabled) },
                                         onSaveCloudflareWorker = { url, secret, cleanIp, domain, nat64 ->
@@ -735,11 +737,37 @@ fun PhoenixApp(
                                         onSaveLanProxy = { enabled, socks, http ->
                                             viewModel.updateLanProxy(enabled, socks, http)
                                         },
-                                        onSaveUpstreamProxy = { enabled, proto, host, port, user, pass ->
-                                            viewModel.updateUpstreamProxy(enabled, proto, host, port, user, pass)
+                                        onSaveUpstreamProxy = { enabled, proto, host, port, user, pass, secret ->
+                                            viewModel.updateUpstreamProxy(enabled, proto, host, port, user, pass, secret)
                                         },
-                                        onTestUpstreamProxy = { host, port ->
-                                            viewModel.testUpstreamProxy(host, port)
+                                        onImportMtprotoLink = { rawLink ->
+                                            viewModel.importMtprotoProxyLink(rawLink)
+                                        },
+                                        onTestUpstreamProxy = { proto, host, port, secret ->
+                                            viewModel.testUpstreamProxy(proto, host, port, secret)
+                                        },
+                                        onSetDnsHunterAutoResolve = { enabled ->
+                                            viewModel.setDnsHunterAutoResolve(enabled)
+                                        },
+                                        onUpdateCustomDns = { enabled, servers ->
+                                            viewModel.updateCustomDns(enabled, servers)
+                                        },
+                                        onToggleCustomDnsResolver = { ip ->
+                                            viewModel.toggleCustomDnsResolver(ip)
+                                        },
+                                        onStartDnsHunter = { domains, customResolvers ->
+                                            viewModel.startDnsHunterScan(domains, customResolvers)
+                                        },
+                                        onStopDnsHunter = { viewModel.stopDnsHunterScan() },
+                                        onApplyDnsHunterAkamaiIps = {
+                                            val count = viewModel.applyDnsHunterAkamaiIps()
+                                            if (count > 0) {
+                                                coroutineScope.launch {
+                                                    snackbarHostState.showSnackbar(
+                                                        String.format(strings.dnsHunterAppliedToast, count),
+                                                    )
+                                                }
+                                            }
                                         },
                                         onSaveFronting = { dom, ip, cdn, sni, emptySni, meek, cleanIp, cidr ->
                                             viewModel.updateFrontingSettings(dom, ip, cdn, sni, emptySni, meek, cleanIp, cidr)

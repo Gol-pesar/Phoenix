@@ -87,7 +87,8 @@ enum class PerAppMode {
 enum class UpstreamProxyProtocol(val scheme: String, val label: String) {
     HTTP("http", "HTTP"),
     HTTPS("https", "HTTPS"),
-    SOCKS5("socks5", "SOCKS5");
+    SOCKS5("socks5", "SOCKS5"),
+    MTPROTO("mtproto", "MTProto");
 
     companion object {
         fun fromName(name: String): UpstreamProxyProtocol =
@@ -433,6 +434,11 @@ data class PhoenixSettings(
     val upstreamPort: Int = 8080,
     val upstreamUsername: String = "",
     val upstreamPassword: String = "",
+    val upstreamSecret: String = "",
+    // DNS Hunter & ISP-DNS Akamai Edge Harvesting
+    val customDnsEnabled: Boolean = false,
+    val customDnsServers: String = "",
+    val dnsHunterAutoResolveEnabled: Boolean = true,
     // Domain Fronting, IP Fronting & Multi-Connection (default ON for Auto Mode)
     val domainFrontingEnabled: Boolean = true,
     val ipFrontingEnabled: Boolean = true,
@@ -477,8 +483,23 @@ data class PhoenixSettings(
         .filter { it.isNotEmpty() }
         .distinct()
 
+    fun parsedCustomDnsServers(): List<String> = customDnsServers
+        .split(',', '\n', ';', ' ')
+        .map { it.trim().removePrefix("[").removeSuffix("]").substringBefore('%').trim() }
+        .filter { ip ->
+            val parts = ip.split('.')
+            parts.size == 4 && parts.all { p -> p.toIntOrNull() in 0..255 }
+        }
+        .distinct()
+
+    /**
+     * Returns the Psiphon-compatible `UpstreamProxyURL` (HTTP/HTTPS/SOCKS5 only).
+     * For Telegram MTProto upstream proxies, returns empty so Psiphon keeps its own tunnel healthy
+     * while MTProto FakeTLS SNI & Telegram DC handling operate natively.
+     */
     fun buildUpstreamProxyUrl(maskPassword: Boolean = false): String {
         if (!upstreamProxyEnabled || upstreamHost.isBlank() || upstreamPort !in 1..65535) return ""
+        if (upstreamProtocol == UpstreamProxyProtocol.MTPROTO) return ""
         val cleanHost = upstreamHost.trim()
         val authPart = if (upstreamUsername.isNotBlank()) {
             val user = upstreamUsername.trim()
@@ -492,6 +513,27 @@ data class PhoenixSettings(
             ""
         }
         return "${upstreamProtocol.scheme}://$authPart$cleanHost:$upstreamPort"
+    }
+
+    /**
+     * User-facing display URI for all upstream proxy types including Telegram MTProto (`tg://proxy?...`).
+     */
+    fun buildUpstreamDisplayUrl(maskPassword: Boolean = false): String {
+        if (!upstreamProxyEnabled || upstreamHost.isBlank() || upstreamPort !in 1..65535) return ""
+        if (upstreamProtocol == UpstreamProxyProtocol.MTPROTO) {
+            val cleanSecret = upstreamSecret.trim()
+            val shownSecret = if (maskPassword && cleanSecret.length > 10) {
+                "${cleanSecret.take(4)}••••${cleanSecret.takeLast(4)}"
+            } else {
+                cleanSecret
+            }
+            return if (shownSecret.isNotBlank()) {
+                "tg://proxy?server=${upstreamHost.trim()}&port=$upstreamPort&secret=$shownSecret"
+            } else {
+                "tg://proxy?server=${upstreamHost.trim()}&port=$upstreamPort"
+            }
+        }
+        return buildUpstreamProxyUrl(maskPassword = maskPassword)
     }
 }
 

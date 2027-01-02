@@ -42,6 +42,10 @@ class PhoenixTun2Socks(
     private val socksPort: Int,
     private val muxEnabled: Boolean = true,
     private val muxConcurrency: Int = 8,
+    private val customDnsServers: List<String> = emptyList(),
+    private val mtprotoHost: String = "",
+    private val mtprotoPort: Int = 0,
+    private val protectSocket: ((Socket) -> Boolean)? = null,
     private val onLog: (LogLevel, String) -> Unit,
 ) {
     companion object {
@@ -170,6 +174,41 @@ class PhoenixTun2Socks(
 
     private val effectiveMuxLanes = if (muxEnabled) muxConcurrency.coerceIn(2, 32) else 0
     private val effectiveMaxDnsChannels = if (muxEnabled) (muxConcurrency / 2).coerceIn(2, 8) else 0
+    private val effectiveDnsUpstreams: List<ByteArray> = buildList {
+        for (rawIp in customDnsServers) {
+            val parts = rawIp.trim().split('.')
+            if (parts.size == 4) {
+                val bytes = ByteArray(4)
+                var ok = true
+                for (i in 0..3) {
+                    val v = parts[i].toIntOrNull()
+                    if (v == null || v !in 0..255) {
+                        ok = false
+                        break
+                    }
+                    bytes[i] = v.toByte()
+                }
+                if (ok && none { it.contentEquals(bytes) }) {
+                    add(bytes)
+                }
+            }
+        }
+        for (fallback in DNS_UPSTREAMS) {
+            if (none { it.contentEquals(fallback) }) {
+                add(fallback)
+            }
+        }
+    }
+
+    private val resolvedMtprotoIpv4: ByteArray? by lazy {
+        if (mtprotoHost.isBlank() || mtprotoPort !in 1..65535) return@lazy null
+        runCatching {
+            val addr = java.net.InetAddress.getByName(mtprotoHost.trim())
+            val raw = addr.address
+            if (raw != null && raw.size == 4) raw else null
+        }.getOrNull()
+    }
+
     private val maxTcpSessions = if (muxEnabled) MUX_MAX_TCP_SESSIONS else BASE_MAX_TCP_SESSIONS
 
     private val running = AtomicBoolean(false)
@@ -328,7 +367,7 @@ class PhoenixTun2Socks(
         if (needed <= 0) return
         repeat(needed) { idx ->
             dnsPrewarmInFlight.incrementAndGet()
-            val upstream = DNS_UPSTREAMS[idx % DNS_UPSTREAMS.size]
+            val upstream = effectiveDnsUpstreams[idx % effectiveDnsUpstreams.size]
             runCatching {
                 ioPool.execute {
                     try {
@@ -845,12 +884,35 @@ class PhoenixTun2Socks(
                 session.remoteIpBytes[2] == 0.toByte() &&
                 session.remoteIpBytes[3] == 1.toByte() &&
                 (session.key.dstPort == 53 || session.key.dstPort == 853)
-            val dialIp = if (isVirtualDnsGateway) DNS_UPSTREAMS.first() else session.remoteIpBytes
-            sock = openSocks5TcpTunnel(
-                targetIp = dialIp,
-                targetPort = session.key.dstPort,
-                connectTimeoutMs = SOCKS_CONNECT_TIMEOUT_MS,
-            )
+            val dialIp = if (isVirtualDnsGateway) effectiveDnsUpstreams.first() else session.remoteIpBytes
+            val mtpIp = resolvedMtprotoIpv4
+            val protectFn = protectSocket
+            val isDirectMtprotoServer = mtpIp != null &&
+                protectFn != null &&
+                session.key.dstPort == mtprotoPort &&
+                session.remoteIpBytes.contentEquals(mtpIp)
+            sock = if (isDirectMtprotoServer) {
+                runCatching {
+                    Socket().apply {
+                        protectFn?.invoke(this)
+                        tcpNoDelay = true
+                        connect(
+                            InetSocketAddress(java.net.InetAddress.getByAddress(mtpIp!!), mtprotoPort),
+                            SOCKS_CONNECT_TIMEOUT_MS,
+                        )
+                    }
+                }.getOrNull() ?: openSocks5TcpTunnel(
+                    targetIp = dialIp,
+                    targetPort = session.key.dstPort,
+                    connectTimeoutMs = SOCKS_CONNECT_TIMEOUT_MS,
+                )
+            } else {
+                openSocks5TcpTunnel(
+                    targetIp = dialIp,
+                    targetPort = session.key.dstPort,
+                    connectTimeoutMs = SOCKS_CONNECT_TIMEOUT_MS,
+                )
+            }
             if (!running.get() || session.state == TcpState.CLOSED) {
                 runCatching { sock.close() }
                 return
@@ -1191,8 +1253,8 @@ class PhoenixTun2Socks(
             }
         }
 
-        // Cold DNS fast path: race 1.1.1.1 and 8.8.8.8 concurrently and return the first valid response!
-        val primaryUpstreams = DNS_UPSTREAMS.take(2)
+        // Cold DNS fast path: race top 2 configured/default DNS upstreams concurrently and return the first valid response!
+        val primaryUpstreams = effectiveDnsUpstreams.take(2)
         val winner = CompletableFuture<ByteArray?>()
         val remaining = AtomicInteger(primaryUpstreams.size)
         for (upstreamIp in primaryUpstreams) {
@@ -1249,8 +1311,8 @@ class PhoenixTun2Socks(
         val raced = runCatching { winner.get(DNS_TIMEOUT_MS.toLong() + 150L, TimeUnit.MILLISECONDS) }.getOrNull()
         if (raced != null) return raced
 
-        // Final fallback to Quad9 (9.9.9.9)
-        val fallbackIp = DNS_UPSTREAMS.lastOrNull() ?: return null
+        // Final fallback to last DNS upstream (e.g. Quad9 9.9.9.9)
+        val fallbackIp = effectiveDnsUpstreams.lastOrNull() ?: return null
         var sock: Socket? = null
         return try {
             sock = openSocks5TcpTunnel(

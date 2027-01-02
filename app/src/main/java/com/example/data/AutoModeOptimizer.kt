@@ -788,6 +788,31 @@ object AutoModeOptimizer {
         try {
             withTimeoutOrNull(if (preferAlternateCdns) IRAN_SNI_SWEEP_BUDGET_MS else effectiveSweepBudgetMs) {
                 coroutineScope {
+                    // Parallel DNS Hunter Harvester: queries ISP/anti-sanction/clean DNS resolvers for Akamai
+                    // domains and verifies every returned Akamai edge IP on TLS:443 in real time!
+                    val dnsHunterJob = if (baseSettings.dnsHunterAutoResolveEnabled) {
+                        launch(kotlinx.coroutines.Dispatchers.IO) {
+                            val customResolvers = if (baseSettings.customDnsEnabled) {
+                                baseSettings.parsedCustomDnsServers()
+                            } else {
+                                emptyList()
+                            }
+                            val dnsHits = DnsHunterEngine.harvestAkamaiIpsFromDns(
+                                sniDomains = listOf(baseSettings.frontingSniDomain, "www.apple.com", "www.adobe.com"),
+                                customResolvers = customResolvers,
+                                includeIpv6 = effectiveIpv6,
+                                prioritizeIpv6 = prioritizeIpv6,
+                                directNetwork = directNetwork,
+                                maxBudgetMs = 1_150L,
+                            )
+                            for (hit in dnsHits) {
+                                liveAkamaiHits.add(hit)
+                                updateMinAtomic(bestLatencyAtomic, hit.latencyMs)
+                            }
+                        }
+                    } else {
+                        null
+                    }
                     val workerJobs = (0 until workerCount).map { workerIdx ->
                         launch(probeDispatcher) {
                             val rampDelayMs = (workerIdx / 4).toLong() * 2L
@@ -850,6 +875,7 @@ object AutoModeOptimizer {
                                 (elapsed >= 1_100L && found >= 3) ||
                                 (elapsed >= 1_650L && found >= 1)
                             ) {
+                                dnsHunterJob?.cancel()
                                 workerJobs.forEach { it.cancel() }
                                 sweepActiveSockets.forEach { sock -> runCatching { sock.close() } }
                                 break

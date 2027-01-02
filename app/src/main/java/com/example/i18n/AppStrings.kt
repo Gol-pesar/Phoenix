@@ -320,6 +320,40 @@ interface PhoenixStrings {
     val testCountryServersDesc: String
     val testingCountriesProgress: String
     val countryUnreachableLabel: String
+    // MTProto Upstream Proxy & Link Import
+    val mtprotoLinkLabel: String
+    val mtprotoLinkPlaceholder: String
+    val mtprotoImportBtn: String
+    val mtprotoImportSuccess: String
+    val mtprotoImportInvalid: String
+    val mtprotoSecretLabel: String
+    val mtprotoSecretHint: String
+    val mtprotoFakeTlsBadge: String
+    val mtprotoDdBadge: String
+    val mtprotoStdBadge: String
+    val mtprotoModeNote: String
+    // DNS Hunter & ISP-DNS Akamai Edge Harvester
+    val dnsHunterTitle: String
+    val dnsHunterSubtitle: String
+    val dnsHunterAutoTitle: String
+    val dnsHunterAutoSubtitle: String
+    val dnsHunterCustomDnsTitle: String
+    val dnsHunterCustomDnsSubtitle: String
+    val dnsHunterDomainLabel: String
+    val dnsHunterCustomResolversLabel: String
+    val dnsHunterStartBtn: String
+    val dnsHunterStopBtn: String
+    val dnsHunterPhaseResolvers: String
+    val dnsHunterPhaseEdges: String
+    val dnsHunterCleanResolversLabel: String
+    val dnsHunterVerifiedAkamaiLabel: String
+    val dnsHunterPoisonedBadge: String
+    val dnsHunterCleanBadge: String
+    val dnsHunterUseDnsBtn: String
+    val dnsHunterSelectedDnsBadge: String
+    val dnsHunterApplyAkamaiIpsBtn: String
+    val dnsHunterAppliedToast: String
+    val dnsHunterNoResults: String
 
     fun paletteName(palette: PhoenixColorPalette): String = when (palette) {
         PhoenixColorPalette.EMBER -> paletteEmber

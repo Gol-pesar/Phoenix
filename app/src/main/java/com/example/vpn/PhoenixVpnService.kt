@@ -76,6 +76,12 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
         val httpPort: Int = 23081,
         val egressRegion: String = "",
         val upstreamEnabled: Boolean = false,
+        val upstreamProtocol: com.example.model.UpstreamProxyProtocol = com.example.model.UpstreamProxyProtocol.HTTP,
+        val upstreamHost: String = "",
+        val upstreamPort: Int = 8080,
+        val upstreamSecret: String = "",
+        val customDnsEnabled: Boolean = false,
+        val customDnsServers: List<String> = emptyList(),
         val psiphonInPsiphon: Boolean = false,
         val psiphonCloudflare: Boolean = false,
         val cfWorkerUrl: String = CloudflareWorkerBridge.DEFAULT_WORKER_URL,
@@ -96,6 +102,8 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
         val attemptId: Long = 0L,
     ) {
         val isTwoHop: Boolean get() = psiphonCloudflare || psiphonInPsiphon
+        val isExternalPsiphonUpstream: Boolean
+            get() = upstreamEnabled && upstreamProtocol != com.example.model.UpstreamProxyProtocol.MTPROTO
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -362,6 +370,14 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
             httpPort = intent.getIntExtra(PhoenixVpnIpc.EXTRA_HTTP_PORT, 23081),
             egressRegion = intent.getStringExtra(PhoenixVpnIpc.EXTRA_EGRESS_REGION).orEmpty(),
             upstreamEnabled = intent.getBooleanExtra(PhoenixVpnIpc.EXTRA_UPSTREAM_ENABLED, false),
+            upstreamProtocol = com.example.model.UpstreamProxyProtocol.fromName(
+                intent.getStringExtra(PhoenixVpnIpc.EXTRA_UPSTREAM_PROTOCOL).orEmpty(),
+            ),
+            upstreamHost = intent.getStringExtra(PhoenixVpnIpc.EXTRA_UPSTREAM_HOST).orEmpty(),
+            upstreamPort = intent.getIntExtra(PhoenixVpnIpc.EXTRA_UPSTREAM_PORT, 8080),
+            upstreamSecret = intent.getStringExtra(PhoenixVpnIpc.EXTRA_UPSTREAM_SECRET).orEmpty(),
+            customDnsEnabled = intent.getBooleanExtra(PhoenixVpnIpc.EXTRA_CUSTOM_DNS_ENABLED, false),
+            customDnsServers = intent.getStringArrayListExtra(PhoenixVpnIpc.EXTRA_CUSTOM_DNS_SERVERS)?.toList().orEmpty(),
             psiphonInPsiphon = intent.getBooleanExtra(PhoenixVpnIpc.EXTRA_PSIPHON_IN_PSIPHON, false),
             psiphonCloudflare = intent.getBooleanExtra(PhoenixVpnIpc.EXTRA_PSIPHON_CLOUDFLARE, false),
             cfWorkerUrl = intent.getStringExtra(PhoenixVpnIpc.EXTRA_CF_WORKER_URL).orEmpty().trim(),
@@ -462,13 +478,15 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
                     return@launch
                 }
 
-                // Launch Anti-DPI Fragmentation Proxy when enabled (or Multi-Profile Race is active) and no custom external upstream proxy is configured
-                if ((params.dpiEvasionMode != DpiEvasionMode.OFF || params.dpiMultiRace) && !params.upstreamEnabled) {
+                // Launch Anti-DPI Fragmentation Proxy when enabled (or Multi-Profile Race is active) and no HTTP/SOCKS5 external upstream proxy is configured
+                if ((params.dpiEvasionMode != DpiEvasionMode.OFF || params.dpiMultiRace) && !params.isExternalPsiphonUpstream) {
                     val proxy = PhoenixDpiEvasionProxy(
                         mode = params.dpiEvasionMode,
                         fragmentSize = params.dpiFragmentSize,
                         jitterMs = params.dpiJitterMs,
                         multiProfileRace = params.dpiMultiRace,
+                        customDnsResolvers = if (params.customDnsEnabled) params.customDnsServers else emptyList(),
+                        protectDatagram = { ds -> protect(ds) },
                         protectSocket = { sock -> protect(sock) },
                         onLog = { lvl, msg -> emitLog(lvl, msg) },
                     )
@@ -755,6 +773,20 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
             ?: throw IOException("VpnService.Builder.establish() returned null (VPN permission not granted)")
         vpnInterface = established
 
+        val activeCustomDns = if (params.customDnsEnabled) params.customDnsServers else emptyList()
+        val isMtprotoActive = params.upstreamEnabled &&
+            params.upstreamProtocol == com.example.model.UpstreamProxyProtocol.MTPROTO &&
+            params.upstreamHost.isNotBlank() &&
+            params.upstreamPort in 1..65535
+        if (activeCustomDns.isNotEmpty()) {
+            emitLog(LogLevel.INFO, "[DNS Hunter] Custom DNS resolvers active in tunnel: ${activeCustomDns.joinToString(", ")}")
+        }
+        if (isMtprotoActive) {
+            val (_, fakeTlsSni) = com.example.data.MtprotoProxyUtils.decodeSecretInfo(params.upstreamSecret)
+            val sniNote = if (fakeTlsSni.isNotBlank()) " • FakeTLS SNI=$fakeTlsSni" else ""
+            emitLog(LogLevel.INFO, "[MTProto] Upstream direct lane active -> ${params.upstreamHost}:${params.upstreamPort}$sniNote")
+        }
+
         tun2Socks?.stop()
         tun2Socks = PhoenixTun2Socks(
             vpnInterface = established,
@@ -762,6 +794,10 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
             socksPort = socksProxyPort,
             muxEnabled = params.muxEnabled,
             muxConcurrency = params.muxConcurrency,
+            customDnsServers = activeCustomDns,
+            mtprotoHost = if (isMtprotoActive) params.upstreamHost else "",
+            mtprotoPort = if (isMtprotoActive) params.upstreamPort else 0,
+            protectSocket = { sock -> protect(sock) },
             onLog = { level, message -> emitLog(level, message) },
         ).also { it.start() }
         activeBoundSocksPort.set(socksProxyPort)
@@ -941,7 +977,7 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
             PsiphonConfigBuilder.buildConfigJson(applicationContext, com.example.model.PhoenixSettings())
         }
         val dpiPort = activeDpiProxyPort
-        val needsUpstreamDpi = dpiPort > 0 && !activeParams.upstreamEnabled
+        val needsUpstreamDpi = dpiPort > 0 && !activeParams.isExternalPsiphonUpstream
         val forceHop1Auto = activeParams.isTwoHop
         val json = if (needsUpstreamDpi || forceHop1Auto) {
             runCatching {
