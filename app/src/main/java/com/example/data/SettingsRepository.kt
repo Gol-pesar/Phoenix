@@ -370,6 +370,10 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.DPI_FRAGMENT_SIZE] = strategy.dpiFragmentSize.coerceIn(2, 32)
             prefs[Keys.DPI_FRAGMENT_JITTER_MS] = strategy.dpiFragmentJitterMs.coerceIn(0, 10)
             prefs[Keys.DPI_AUTO_TLS_ROTATE] = strategy.dpiAutoTlsRotate
+            if (strategy.customDnsEnabled && strategy.customDnsServers.isNotBlank()) {
+                prefs[Keys.CUSTOM_DNS_ENABLED] = true
+                prefs[Keys.CUSTOM_DNS_SERVERS] = strategy.customDnsServers.trim()
+            }
             if (strategy.lastConnectedRegion.isNotBlank()) {
                 prefs[Keys.LAST_CONNECTED_REGION] = strategy.lastConnectedRegion.trim().uppercase()
             }
@@ -554,6 +558,60 @@ class SettingsRepository(private val context: Context) {
     suspend fun setDnsHunterAutoResolveEnabled(enabled: Boolean) {
         context.phoenixDataStore.edit { prefs ->
             prefs[Keys.DNS_HUNTER_AUTO_RESOLVE_ENABLED] = enabled
+        }
+    }
+
+    /**
+     * Atomically binds winning DNS resolver(s) + their pinged Akamai SNIs + any verified edge IPs
+     * so Phoenix routes Akamai Domain Fronting directly through the selected DNS server(s).
+     */
+    suspend fun applyDnsBridgeConfig(
+        dnsServers: List<String>,
+        winningSnis: List<String>,
+        verifiedEdgeIps: List<String>,
+        useDnsDirectFronting: Boolean,
+    ) {
+        val cleanDns = dnsServers
+            .map { NetworkUtils.normalizeIpLiteral(it) }
+            .filter { DnsHunterEngine.isValidIpv4Literal(it) }
+            .distinct()
+            .take(6)
+        val cleanSnis = winningSnis
+            .map { it.trim().lowercase() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .take(8)
+        val cleanEdges = verifiedEdgeIps
+            .map { NetworkUtils.normalizeIpLiteral(it) }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .take(40)
+        if (cleanDns.isEmpty()) return
+
+        context.phoenixDataStore.edit { prefs ->
+            prefs[Keys.CUSTOM_DNS_ENABLED] = true
+            prefs[Keys.CUSTOM_DNS_SERVERS] = cleanDns.joinToString("\n")
+            prefs[Keys.DOMAIN_FRONTING_ENABLED] = true
+            prefs[Keys.FRONTING_CDN_PROVIDER] = FrontingCdnProvider.AKAMAI.name
+            prefs[Keys.FRONTING_EMPTY_SNI] = false
+            if (cleanSnis.isNotEmpty()) {
+                prefs[Keys.FRONTING_SNI_DOMAIN] = cleanSnis.joinToString(",")
+            }
+            if (useDnsDirectFronting || cleanEdges.isEmpty()) {
+                prefs[Keys.IP_FRONTING_ENABLED] = false
+            } else {
+                prefs[Keys.IP_FRONTING_ENABLED] = true
+                prefs[Keys.FRONTING_CLEAN_IP] = cleanEdges.joinToString("\n")
+                val existingSaved = prefs[Keys.SAVED_SUCCESSFUL_IPS].orEmpty()
+                    .split(',', '\n', ';', ' ')
+                    .map { NetworkUtils.normalizeIpLiteral(it) }
+                    .filter { it.isNotEmpty() }
+                prefs[Keys.SAVED_SUCCESSFUL_IPS] = (cleanEdges + existingSaved).distinct().take(80).joinToString("\n")
+                if (cleanEdges.size >= 2) {
+                    prefs[Keys.MULTI_CONNECTION_ENABLED] = true
+                    prefs[Keys.MULTI_CONNECTION_COUNT] = cleanEdges.size.coerceIn(2, 8)
+                }
+            }
         }
     }
 

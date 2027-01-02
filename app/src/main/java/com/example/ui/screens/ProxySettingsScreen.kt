@@ -89,6 +89,7 @@ import com.example.model.PhoenixSettings
 import com.example.model.TlsProfilePreset
 import com.example.model.TunnelProtocolPreset
 import com.example.data.DnsHunterProgress
+import com.example.data.DnsHunterResolverResult
 import com.example.data.MtprotoProxyUtils
 import com.example.data.MtprotoSecretKind
 import com.example.data.ParsedMtprotoLink
@@ -161,6 +162,8 @@ fun ProxySettingsScreen(
     onStartDnsHunter: (targetDomains: String, customResolvers: String) -> Unit,
     onStopDnsHunter: () -> Unit,
     onApplyDnsHunterAkamaiIps: () -> Unit,
+    onConnectViaDnsResolver: (DnsHunterResolverResult) -> Unit,
+    onConnectBestDnsBridge: () -> Unit,
     onSaveFronting: (
         domainFrontingEnabled: Boolean,
         ipFrontingEnabled: Boolean,
@@ -1595,6 +1598,8 @@ fun ProxySettingsScreen(
                             onStartHunt = onStartDnsHunter,
                             onStopHunt = onStopDnsHunter,
                             onApplyAkamaiIps = onApplyDnsHunterAkamaiIps,
+                            onConnectViaDnsResolver = onConnectViaDnsResolver,
+                            onConnectBestDnsBridge = onConnectBestDnsBridge,
                         )
                     }
 

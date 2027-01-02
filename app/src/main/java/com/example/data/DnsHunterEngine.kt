@@ -42,20 +42,67 @@ data class DnsResolverTarget(
     val category: DnsResolverCategory,
 )
 
+/**
+ * Per-SNI probe result returned by a specific DNS resolver.
+ */
+data class SniDnsHit(
+    val sni: String,
+    val dnsLatencyMs: Long,
+    val resolvedIps: List<String>,
+    val isPoisoned: Boolean,
+    val verifiedTlsLatencyMs: Long? = null,
+    val verifiedEdgeIp: String = "",
+    val isMeekReady: Boolean = false,
+)
+
 data class DnsHunterResolverResult(
     val ip: String,
     val name: String,
     val category: DnsResolverCategory,
     val latencyMs: Long,
-    val resolvedIpv4s: List<String>,
-    val resolvedIpv6s: List<String>,
-    val isPoisoned: Boolean,
+    val totalSnisTested: Int = 0,
+    val matchedSniHits: List<SniDnsHit> = emptyList(),
+    val resolvedIpv4s: List<String> = emptyList(),
+    val resolvedIpv6s: List<String> = emptyList(),
+    val isPoisoned: Boolean = false,
     val verifiedAkamaiCount: Int = 0,
+    val meekReadyCount: Int = 0,
+) {
+    val cleanSniHits: List<SniDnsHit>
+        get() = matchedSniHits.filter { !it.isPoisoned && it.resolvedIps.isNotEmpty() }
+
+    val cleanSniCount: Int
+        get() = cleanSniHits.size
+
+    val bestSni: String
+        get() = matchedSniHits
+            .filter { !it.isPoisoned && it.resolvedIps.isNotEmpty() }
+            .sortedWith(
+                compareByDescending<SniDnsHit> { it.isMeekReady }
+                    .thenBy { it.verifiedTlsLatencyMs ?: Long.MAX_VALUE }
+                    .thenBy { it.dnsLatencyMs },
+            )
+            .firstOrNull()?.sni.orEmpty()
+
+    val hasAkamaiPath: Boolean
+        get() = !isPoisoned && cleanSniCount > 0
+}
+
+/**
+ * Complete DNS-to-Akamai bridge discovery snapshot used by Auto Mode and Manual Mode:
+ * - [winningDnsResolvers]: DNS resolvers that pinged & resolved Akamai SNIs cleanly (fastest/richest first)
+ * - [winningSnis]: Akamai SNIs confirmed reachable through those winning DNS servers
+ * - [verifiedEdges]: Akamai edge IPs returned by those DNS servers & verified on TLS:443 with matching SNI
+ */
+data class DnsAkamaiBridgeDiscovery(
+    val winningDnsResolvers: List<DnsHunterResolverResult> = emptyList(),
+    val winningSnis: List<String> = emptyList(),
+    val verifiedEdges: List<ScannedIpResult> = emptyList(),
 )
 
 data class DnsHunterProgress(
     val isHunting: Boolean = false,
-    val phase: Int = 0, // 0=idle, 1=probing DNS resolvers, 2=verifying Akamai edges on TLS:443
+    val phase: Int = 0, // 0=idle, 1=probing DNS resolvers across Akamai SNIs, 2=verifying (SNI -> Edge IP) on TLS:443
     val testedResolvers: Int = 0,
     val totalResolvers: Int = 0,
     val cleanResolversCount: Int = 0,
@@ -64,12 +111,13 @@ data class DnsHunterProgress(
     val totalAkamaiIps: Int = 0,
     val resolverResults: List<DnsHunterResolverResult> = emptyList(),
     val verifiedAkamaiIps: List<ScannedIpResult> = emptyList(),
+    val testedSnis: List<String> = emptyList(),
     val targetDomain: String = "www.apple.com",
     val lastError: String? = null,
 )
 
 data class DnsHunterConfig(
-    val targetDomains: List<String> = listOf("www.apple.com", "www.adobe.com", "a248.e.akamai.net"),
+    val targetDomains: List<String> = DnsHunterEngine.DEFAULT_AKAMAI_SNI_SUITE,
     val customResolverInput: String = "",
     val includeIpv6: Boolean = true,
     val prioritizeIpv6: Boolean = true,
@@ -79,26 +127,42 @@ data class DnsHunterConfig(
 )
 
 /**
- * Pure-Kotlin DNS Hunter & ISP-DNS Akamai Edge Harvester (inspired by mirarr-app/network-checker's DNS Hunter).
+ * SNI-First DNS Hunter & DNS-to-Akamai Bridge Engine.
  *
- * 1. Sends raw RFC 1035 UDP/TCP port-53 A & AAAA queries directly to Iranian ISP, datacenter,
- *    anti-sanction, global, and custom DNS resolvers — completely bypassing Android's system DNS.
- * 2. Detects and rejects Iranian DNS poisoning/sinkholes (`10.10.34.x`, loopback, RFC1918).
- * 3. Harvests all unique unpoisoned Akamai IPv4 & IPv6 edge IPs returned by those responding resolvers
- *    and verifies each one on live TLS port 443 (`FrontingIpScanner.probeFrontingIp`) so Phoenix
- *    can immediately connect through ISP-peered Akamai edges that actually ping and route!
+ * Workflow:
+ * 1. Starts from a multi-SNI Akamai probe suite (global Akamai SNIs + BuiltWith Iran Akamai SNIs + user SNIs).
+ * 2. Tests Iranian ISP, Anti-Sanction, Global, and Custom DNS resolvers via raw RFC 1035 UDP/TCP-53
+ *    against EACH Akamai SNI, measuring exact per-SNI ping (RTT ms) and filtering Iranian sinkhole poisoning.
+ * 3. Any DNS server that pings & resolves Akamai SNIs cleanly proves a live route toward Akamai!
+ * 4. Verifies every `(SNI -> Resolved IP)` pair returned by those winning DNS resolvers on TLS:443 using
+ *    the EXACT matching SNI (preventing SNI/Host mismatches), and exposes both:
+ *    - Verified Akamai Edge IPs paired with their winning SNIs, AND
+ *    - Winning DNS Resolver IPs so `PhoenixDpiEvasionProxy` + `PhoenixTun2Socks` route Akamai SNI resolution
+ *      and tunnel traffic directly through the winning DNS bridge!
  */
 object DnsHunterEngine {
 
     private const val QTYPE_A = 1
     private const val QTYPE_AAAA = 28
 
-    val QUICK_AKAMAI_DOMAINS: List<String> = listOf(
+    /** Default multi-SNI Akamai suite tested first across every DNS server. */
+    val DEFAULT_AKAMAI_SNI_SUITE: List<String> = listOf(
         "www.apple.com",
         "www.adobe.com",
         "a248.e.akamai.net",
         "www.microsoft.com",
         "karangmotor.ir",
+        "adco.ir",
+    )
+
+    val QUICK_AKAMAI_DOMAINS: List<String> = listOf(
+        "www.apple.com",
+        "www.adobe.com",
+        "a248.e.akamai.net",
+        "www.microsoft.com",
+        "www.nvidia.com",
+        "karangmotor.ir",
+        "adco.ir",
     )
 
     val DEFAULT_RESOLVERS: List<DnsResolverTarget> = listOf(
@@ -114,7 +178,7 @@ object DnsHunterEngine {
         DnsResolverTarget("2.189.44.44", "Sabanet IR", DnsResolverCategory.IRAN_ISP),
         DnsResolverTarget("185.231.182.126", "Iran DC / Arvan", DnsResolverCategory.IRAN_ISP),
         DnsResolverTarget("193.151.132.1", "Irancell Edge", DnsResolverCategory.IRAN_ISP),
-        // Anti-Sanction Domestic Resolvers
+        // Anti-Sanction Domestic Resolvers (often return domestic SNI-proxy / peered edges!)
         DnsResolverTarget("178.22.122.100", "Shecan #1", DnsResolverCategory.ANTI_SANCTION),
         DnsResolverTarget("185.51.200.2", "Shecan #2", DnsResolverCategory.ANTI_SANCTION),
         DnsResolverTarget("10.202.10.202", "403.online #1", DnsResolverCategory.ANTI_SANCTION),
@@ -204,25 +268,27 @@ object DnsHunterEngine {
     }
 
     /**
-     * Runs a full interactive DNS Hunter session:
-     * Phase 1: Probes all ISP, anti-sanction, global, and custom DNS resolvers against the target Akamai domain(s).
-     * Phase 2: Verifies every unique unpoisoned Akamai IPv4 & IPv6 edge discovered from those resolvers on TLS:443.
+     * Runs the SNI-First DNS Hunter matrix scan:
+     * - Phase 1: Tests all DNS resolvers across every target Akamai SNI, measuring per-SNI DNS ping &
+     *   discovering which DNS servers actually have a clean path to Akamai SNIs.
+     * - Phase 2: Verifies every `(Edge IP, Exact Matching SNI)` pair returned by those DNS resolvers
+     *   on live TLS:443 + Akamai HTTP check so we know exact working DNS -> Akamai bridges!
      */
     fun hunt(config: DnsHunterConfig): Flow<DnsHunterProgress> = channelFlow {
         val cleanedTargets = config.targetDomains
             .map { it.trim().lowercase(Locale.US) }
             .filter { it.isNotEmpty() }
             .distinct()
-            .ifEmpty { listOf("www.apple.com") }
+            .ifEmpty { DEFAULT_AKAMAI_SNI_SUITE }
 
         val customTargets = parseCustomResolvers(config.customResolverInput)
         val resolvers = (customTargets + DEFAULT_RESOLVERS).distinctBy { it.ip }
-        val primaryDomainLabel = cleanedTargets.first()
-
-        // If user directly pasted an IP address as target alongside domains, also verify it in Phase 2
         val directIpInputs = cleanedTargets.filter { isValidIpv4Literal(it) || it.contains(':') }
-        val queryDomains = cleanedTargets.filter { !isValidIpv4Literal(it) && !it.contains(':') }
-            .ifEmpty { listOf("www.apple.com", "www.adobe.com") }
+        val querySnis = cleanedTargets
+            .filter { !isValidIpv4Literal(it) && !it.contains(':') && it.contains('.') }
+            .ifEmpty { DEFAULT_AKAMAI_SNI_SUITE }
+            .take(8)
+        val primaryDomainLabel = querySnis.first()
 
         send(
             DnsHunterProgress(
@@ -230,12 +296,14 @@ object DnsHunterEngine {
                 phase = 1,
                 testedResolvers = 0,
                 totalResolvers = resolvers.size,
+                testedSnis = querySnis,
                 targetDomain = primaryDomainLabel,
             ),
         )
 
         val resolverResultsMap = ConcurrentHashMap<String, DnsHunterResolverResult>()
-        val ipToOriginResolvers = ConcurrentHashMap<String, MutableSet<String>>()
+        // Maps (edgeIp to matchingSni) -> set of DNS resolver IPs that returned it
+        val pairToOriginResolvers = ConcurrentHashMap<Pair<String, String>, MutableSet<String>>()
         val testedResolversCounter = AtomicInteger(0)
         val cleanResolversCounter = AtomicInteger(0)
         val poisonedResolversCounter = AtomicInteger(0)
@@ -246,7 +314,7 @@ object DnsHunterEngine {
         val dispatcher = executor.asCoroutineDispatcher()
 
         try {
-            // Phase 1: Concurrent DNS resolver scan (UDP port 53 + TCP-53 fallback)
+            // Phase 1: SNI-First matrix probe across every DNS resolver
             coroutineScope {
                 val queue = ConcurrentLinkedQueue(resolvers)
                 val workerCount = resolvers.size.coerceAtMost(24)
@@ -255,9 +323,9 @@ object DnsHunterEngine {
                         while (true) {
                             coroutineContext.ensureActive()
                             val target = queue.poll() ?: break
-                            val res = probeResolver(
+                            val res = probeResolverAcrossSnis(
                                 target = target,
-                                domains = queryDomains,
+                                snis = querySnis,
                                 includeIpv6 = config.includeIpv6,
                                 timeoutMs = config.dnsTimeoutMs,
                                 directNetwork = config.directNetwork,
@@ -267,17 +335,18 @@ object DnsHunterEngine {
                                 resolverResultsMap[res.ip] = res
                                 if (res.isPoisoned) {
                                     poisonedResolversCounter.incrementAndGet()
-                                } else {
+                                } else if (res.cleanSniCount > 0) {
                                     cleanResolversCounter.incrementAndGet()
-                                    (res.resolvedIpv4s + res.resolvedIpv6s).forEach { edgeIp ->
-                                        ipToOriginResolvers.computeIfAbsent(edgeIp) {
-                                            ConcurrentHashMap.newKeySet()
-                                        }.add(res.ip)
+                                    res.cleanSniHits.forEach { hit ->
+                                        hit.resolvedIps.forEach { edgeIp ->
+                                            pairToOriginResolvers.computeIfAbsent(edgeIp to hit.sni) {
+                                                ConcurrentHashMap.newKeySet()
+                                            }.add(res.ip)
+                                        }
                                     }
                                 }
                             }
                             if (done % 2 == 0 || done == resolvers.size) {
-                                val sorted = sortResolverResults(resolverResultsMap.values)
                                 trySend(
                                     DnsHunterProgress(
                                         isHunting = true,
@@ -286,7 +355,8 @@ object DnsHunterEngine {
                                         totalResolvers = resolvers.size,
                                         cleanResolversCount = cleanResolversCounter.get(),
                                         poisonedResolversCount = poisonedResolversCounter.get(),
-                                        resolverResults = sorted,
+                                        resolverResults = sortResolverResults(resolverResultsMap.values),
+                                        testedSnis = querySnis,
                                         targetDomain = primaryDomainLabel,
                                     ),
                                 )
@@ -296,15 +366,25 @@ object DnsHunterEngine {
                 }
             }
 
-            // Collect all unique unpoisoned candidate Akamai edges harvested from ISP & clean DNS resolvers
-            val candidateEdges = (directIpInputs + ipToOriginResolvers.keys)
-                .map { NetworkUtils.normalizeIpLiteral(it) }
-                .filter { it.isNotEmpty() && !isPoisonedOrInvalidExternalIp(it) }
-                .filter { config.includeIpv6 || !it.contains(':') }
-                .distinct()
+            // Build unique (edgeIp, exactMatchingSni) candidates discovered by responding DNS servers
+            val candidatePairs = LinkedHashMap<String, String>()
+            for (directIp in directIpInputs) {
+                val norm = NetworkUtils.normalizeIpLiteral(directIp)
+                if (norm.isNotEmpty() && !isPoisonedOrInvalidExternalIp(norm)) {
+                    candidatePairs.putIfAbsent(norm, primaryDomainLabel)
+                }
+            }
+            for ((edgeIp, sni) in pairToOriginResolvers.keys) {
+                val norm = NetworkUtils.normalizeIpLiteral(edgeIp)
+                if (norm.isNotEmpty() && !isPoisonedOrInvalidExternalIp(norm) && (config.includeIpv6 || !norm.contains(':'))) {
+                    candidatePairs.putIfAbsent(norm, sni)
+                }
+            }
+            val orderedPairs = candidatePairs.entries
+                .map { it.key to it.value }
                 .let { list ->
                     if (config.includeIpv6 && config.prioritizeIpv6) {
-                        list.sortedByDescending { it.contains(':') }
+                        list.sortedByDescending { it.first.contains(':') }
                     } else {
                         list
                     }
@@ -322,53 +402,73 @@ object DnsHunterEngine {
                     cleanResolversCount = cleanResolversCounter.get(),
                     poisonedResolversCount = poisonedResolversCounter.get(),
                     testedAkamaiIps = 0,
-                    totalAkamaiIps = candidateEdges.size,
+                    totalAkamaiIps = orderedPairs.size,
                     resolverResults = sortResolverResults(resolverResultsMap.values),
+                    testedSnis = querySnis,
                     targetDomain = primaryDomainLabel,
                 ),
             )
 
-            // Phase 2: Verify every DNS-harvested Akamai IP on real TLS port 443 + Akamai HTTP HEAD!
-            if (candidateEdges.isNotEmpty()) {
-                val primarySni = queryDomains.first()
-                val probeConfig = FrontingScanConfig(
-                    provider = FrontingCdnProvider.AKAMAI,
-                    cidrs = emptyList(),
-                    sniDomain = primarySni,
-                    emptySni = false,
-                    meekFrontingHost = "",
-                    timeoutMs = config.tlsVerifyTimeoutMs.coerceIn(500, 3_500),
-                    directNetwork = config.directNetwork,
-                    includeIpv6 = config.includeIpv6,
-                    prioritizeIpv6 = config.prioritizeIpv6,
-                )
+            // Phase 2: Verify every (Edge IP, Matching SNI) pair on TLS:443 with exact matching SNI!
+            if (orderedPairs.isNotEmpty()) {
                 val sslFactory = FrontingIpScanner.createPermissiveSslSocketFactory()
-                val edgeQueue = ConcurrentLinkedQueue(candidateEdges)
-
+                val edgeQueue = ConcurrentLinkedQueue(orderedPairs)
                 coroutineScope {
-                    val edgeWorkers = candidateEdges.size.coerceAtMost(24)
+                    val edgeWorkers = orderedPairs.size.coerceAtMost(24)
                     repeat(edgeWorkers) {
                         launch(dispatcher) {
                             while (true) {
                                 coroutineContext.ensureActive()
-                                val edgeIp = edgeQueue.poll() ?: break
+                                val (edgeIp, matchingSni) = edgeQueue.poll() ?: break
+                                val probeConfig = FrontingScanConfig(
+                                    provider = FrontingCdnProvider.AKAMAI,
+                                    cidrs = emptyList(),
+                                    sniDomain = matchingSni,
+                                    emptySni = false,
+                                    meekFrontingHost = matchingSni,
+                                    timeoutMs = config.tlsVerifyTimeoutMs.coerceIn(500, 3_500),
+                                    directNetwork = config.directNetwork,
+                                    includeIpv6 = config.includeIpv6,
+                                    prioritizeIpv6 = config.prioritizeIpv6,
+                                )
                                 val hit = FrontingIpScanner.probeFrontingIp(
                                     ip = edgeIp,
-                                    cidr = "DNS-Hunter",
+                                    cidr = "DNS:$matchingSni",
                                     config = probeConfig,
                                     sslFactory = sslFactory,
                                 )
                                 val done = testedEdgesCounter.incrementAndGet()
                                 if (hit != null) {
                                     verifiedMap[hit.ip] = hit
-                                    // Credit every DNS resolver that returned this verified Akamai IP
-                                    ipToOriginResolvers[hit.ip]?.forEach { resolverIp ->
+                                    // Credit every DNS resolver whose SNI returned this verified edge IP
+                                    val owners = pairToOriginResolvers[edgeIp to matchingSni].orEmpty()
+                                    for (resolverIp in owners) {
                                         resolverResultsMap.computeIfPresent(resolverIp) { _, prev ->
-                                            prev.copy(verifiedAkamaiCount = prev.verifiedAkamaiCount + 1)
+                                            val updatedHits = prev.matchedSniHits.map { sh ->
+                                                if (sh.sni == matchingSni && edgeIp in sh.resolvedIps) {
+                                                    val betterLatency = sh.verifiedTlsLatencyMs == null || hit.latencyMs < sh.verifiedTlsLatencyMs
+                                                    if (betterLatency) {
+                                                        sh.copy(
+                                                            verifiedTlsLatencyMs = hit.latencyMs,
+                                                            verifiedEdgeIp = hit.ip,
+                                                            isMeekReady = sh.isMeekReady || hit.isClusterMatch,
+                                                        )
+                                                    } else {
+                                                        sh.copy(isMeekReady = sh.isMeekReady || hit.isClusterMatch)
+                                                    }
+                                                } else {
+                                                    sh
+                                                }
+                                            }
+                                            prev.copy(
+                                                matchedSniHits = updatedHits,
+                                                verifiedAkamaiCount = prev.verifiedAkamaiCount + 1,
+                                                meekReadyCount = prev.meekReadyCount + if (hit.isClusterMatch) 1 else 0,
+                                            )
                                         }
                                     }
                                 }
-                                if (done % 2 == 0 || done == candidateEdges.size) {
+                                if (done % 2 == 0 || done == orderedPairs.size) {
                                     trySend(
                                         DnsHunterProgress(
                                             isHunting = true,
@@ -378,9 +478,10 @@ object DnsHunterEngine {
                                             cleanResolversCount = cleanResolversCounter.get(),
                                             poisonedResolversCount = poisonedResolversCounter.get(),
                                             testedAkamaiIps = done,
-                                            totalAkamaiIps = candidateEdges.size,
+                                            totalAkamaiIps = orderedPairs.size,
                                             resolverResults = sortResolverResults(resolverResultsMap.values),
                                             verifiedAkamaiIps = sortVerifiedEdges(verifiedMap.values, config.prioritizeIpv6),
+                                            testedSnis = querySnis,
                                             targetDomain = primaryDomainLabel,
                                         ),
                                     )
@@ -399,10 +500,11 @@ object DnsHunterEngine {
                     totalResolvers = resolvers.size,
                     cleanResolversCount = cleanResolversCounter.get(),
                     poisonedResolversCount = poisonedResolversCounter.get(),
-                    testedAkamaiIps = candidateEdges.size,
-                    totalAkamaiIps = candidateEdges.size,
+                    testedAkamaiIps = orderedPairs.size,
+                    totalAkamaiIps = orderedPairs.size,
                     resolverResults = sortResolverResults(resolverResultsMap.values),
                     verifiedAkamaiIps = sortVerifiedEdges(verifiedMap.values, config.prioritizeIpv6),
+                    testedSnis = querySnis,
                     targetDomain = primaryDomainLabel,
                 ),
             )
@@ -412,69 +514,76 @@ object DnsHunterEngine {
     }
 
     /**
-     * Ultra-fast (~500–900ms) Akamai IP harvester used automatically during Auto Mode & Manual Connect:
-     * Queries user-chosen custom DNS resolvers + fast Iranian ISP/anti-sanction/global resolvers for
-     * Akamai domains, collects every unique unpoisoned A & AAAA edge IP, and verifies them on TLS-443!
+     * Rapid (~900–1300ms) SNI-First DNS-to-Akamai Bridge Discovery for Auto Mode & Manual Mode:
+     * 1. Probes ISP, Anti-Sanction, Global, and Custom DNS resolvers across multiple Akamai SNIs.
+     * 2. Identifies WHICH DNS resolvers ping & resolve Akamai SNIs cleanly (ranked fastest first).
+     * 3. Verifies resolved `(Akamai Edge IP, Exact Matching SNI)` pairs on TLS:443.
+     * Returns winning DNS resolvers + winning Akamai SNIs + verified edge IPs so Phoenix can connect
+     * BOTH via the verified Akamai IPs AND directly through those winning DNS servers!
      */
-    suspend fun harvestAkamaiIpsFromDns(
+    suspend fun discoverDnsAkamaiBridge(
         sniDomains: List<String>,
         customResolvers: List<String> = emptyList(),
         includeIpv6: Boolean = true,
         prioritizeIpv6: Boolean = true,
         directNetwork: Network? = null,
-        maxBudgetMs: Long = 1_100L,
-    ): List<ScannedIpResult> = withContext(Dispatchers.IO) {
-        val domains = sniDomains
-            .map { it.trim().lowercase(Locale.US) }
-            .filter { it.isNotEmpty() && !it.equals("ALL", true) && !it.equals("EMPTY", true) && it.contains('.') }
-            .distinct()
-            .take(3)
-            .ifEmpty { listOf("www.apple.com", "www.adobe.com") }
+        maxBudgetMs: Long = 1_300L,
+    ): DnsAkamaiBridgeDiscovery = withContext(Dispatchers.IO) {
+        val snis = (
+            sniDomains
+                .map { it.trim().lowercase(Locale.US) }
+                .filter { it.isNotEmpty() && !it.equals("ALL", true) && !it.equals("EMPTY", true) && it.contains('.') } +
+                DEFAULT_AKAMAI_SNI_SUITE
+            ).distinct().take(5)
 
-        val fastResolverIps = (
-            customResolvers.filter { isValidIpv4Literal(it) } +
-                listOf(
-                    "217.218.127.127",
-                    "85.15.1.14",
-                    "178.22.122.100",
-                    "185.51.200.2",
-                    "10.202.10.202",
-                    "185.55.226.26",
-                    "78.157.42.100",
-                    "5.200.200.200",
-                    "1.1.1.1",
-                    "8.8.8.8",
-                    "9.9.9.9",
-                )
-            ).distinct().take(14)
+        val priorityTargets = buildList {
+            customResolvers.filter { isValidIpv4Literal(it) }.forEach { ip ->
+                add(DnsResolverTarget(ip, "Selected DNS", DnsResolverCategory.CUSTOM))
+            }
+            val fastDefaultIps = setOf(
+                "217.218.127.127",
+                "85.15.1.14",
+                "91.99.101.12",
+                "5.200.200.200",
+                "178.22.122.100",
+                "185.51.200.2",
+                "10.202.10.202",
+                "185.55.226.26",
+                "78.157.42.100",
+                "10.202.10.10",
+                "1.1.1.1",
+                "8.8.8.8",
+                "9.9.9.9",
+                "94.140.14.14",
+            )
+            DEFAULT_RESOLVERS.filter { it.ip in fastDefaultIps }.forEach { add(it) }
+        }.distinctBy { it.ip }
 
-        val discoveredIps = ConcurrentHashMap.newKeySet<String>()
-        val verifiedHits = ConcurrentHashMap<String, ScannedIpResult>()
+        val resolverMap = ConcurrentHashMap<String, DnsHunterResolverResult>()
+        val pairToOwners = ConcurrentHashMap<Pair<String, String>, MutableSet<String>>()
+        val verifiedEdges = ConcurrentHashMap<String, ScannedIpResult>()
 
         withTimeoutOrNull(maxBudgetMs) {
-            // Step 1 (~350ms): Concurrent raw UDP-53 A + AAAA resolution
-            withTimeoutOrNull((maxBudgetMs * 45L / 100L).coerceAtLeast(320L)) {
+            // Step 1 (~500ms): Probe DNS resolvers across Akamai SNIs concurrently
+            withTimeoutOrNull((maxBudgetMs * 48L / 100L).coerceAtLeast(450L)) {
                 coroutineScope {
-                    for (resolverIp in fastResolverIps) {
+                    for (target in priorityTargets) {
                         launch(Dispatchers.IO) {
-                            for (dom in domains) {
-                                val (_, v4s) = queryResolverOnce(
-                                    resolverIp = resolverIp,
-                                    domain = dom,
-                                    qtype = QTYPE_A,
-                                    timeoutMs = 420,
-                                    directNetwork = directNetwork,
-                                )
-                                v4s.filter { !isPoisonedOrInvalidExternalIp(it) }.forEach { discoveredIps.add(it) }
-                                if (includeIpv6) {
-                                    val (_, v6s) = queryResolverOnce(
-                                        resolverIp = resolverIp,
-                                        domain = dom,
-                                        qtype = QTYPE_AAAA,
-                                        timeoutMs = 420,
-                                        directNetwork = directNetwork,
-                                    )
-                                    v6s.filter { !isPoisonedOrInvalidExternalIp(it) }.forEach { discoveredIps.add(it) }
+                            val res = probeResolverAcrossSnis(
+                                target = target,
+                                snis = snis,
+                                includeIpv6 = includeIpv6,
+                                timeoutMs = 480,
+                                directNetwork = directNetwork,
+                            )
+                            if (res != null && res.hasAkamaiPath) {
+                                resolverMap[res.ip] = res
+                                res.cleanSniHits.forEach { hit ->
+                                    hit.resolvedIps.forEach { edgeIp ->
+                                        pairToOwners.computeIfAbsent(edgeIp to hit.sni) {
+                                            ConcurrentHashMap.newKeySet()
+                                        }.add(res.ip)
+                                    }
                                 }
                             }
                         }
@@ -482,38 +591,52 @@ object DnsHunterEngine {
                 }
             }
 
-            // Step 2 (~650ms): Verify discovered edge IPs concurrently on TLS:443
-            val candidates = discoveredIps
-                .filter { includeIpv6 || !it.contains(':') }
+            // Step 2 (~650ms): Verify unique (Edge IP, Matching SNI) pairs on TLS:443
+            val uniquePairs = LinkedHashMap<String, String>()
+            for ((edgeIp, sni) in pairToOwners.keys) {
+                if (includeIpv6 || !edgeIp.contains(':')) {
+                    uniquePairs.putIfAbsent(edgeIp, sni)
+                }
+            }
+            val candidates = uniquePairs.entries
+                .map { it.key to it.value }
                 .let { list ->
-                    if (includeIpv6 && prioritizeIpv6) list.sortedByDescending { it.contains(':') } else list
+                    if (includeIpv6 && prioritizeIpv6) list.sortedByDescending { it.first.contains(':') } else list
                 }
                 .take(24)
 
             if (candidates.isNotEmpty()) {
-                val probeCfg = FrontingScanConfig(
-                    provider = FrontingCdnProvider.AKAMAI,
-                    cidrs = emptyList(),
-                    sniDomain = domains.first(),
-                    emptySni = false,
-                    meekFrontingHost = "",
-                    timeoutMs = 650,
-                    directNetwork = directNetwork,
-                    includeIpv6 = includeIpv6,
-                    prioritizeIpv6 = prioritizeIpv6,
-                )
                 val sslFactory = FrontingIpScanner.createPermissiveSslSocketFactory()
                 coroutineScope {
-                    for (edgeIp in candidates) {
+                    for ((edgeIp, matchingSni) in candidates) {
                         launch(Dispatchers.IO) {
+                            val probeCfg = FrontingScanConfig(
+                                provider = FrontingCdnProvider.AKAMAI,
+                                cidrs = emptyList(),
+                                sniDomain = matchingSni,
+                                emptySni = false,
+                                meekFrontingHost = matchingSni,
+                                timeoutMs = 680,
+                                directNetwork = directNetwork,
+                                includeIpv6 = includeIpv6,
+                                prioritizeIpv6 = prioritizeIpv6,
+                            )
                             val hit = FrontingIpScanner.probeFrontingIp(
                                 ip = edgeIp,
-                                cidr = "DNS-Hunter",
+                                cidr = "DNS:$matchingSni",
                                 config = probeCfg,
                                 sslFactory = sslFactory,
                             )
                             if (hit != null) {
-                                verifiedHits[hit.ip] = hit
+                                verifiedEdges[hit.ip] = hit
+                                pairToOwners[edgeIp to matchingSni]?.forEach { resolverIp ->
+                                    resolverMap.computeIfPresent(resolverIp) { _, prev ->
+                                        prev.copy(
+                                            verifiedAkamaiCount = prev.verifiedAkamaiCount + 1,
+                                            meekReadyCount = prev.meekReadyCount + if (hit.isClusterMatch) 1 else 0,
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -521,12 +644,23 @@ object DnsHunterEngine {
             }
         }
 
-        sortVerifiedEdges(verifiedHits.values, prioritizeIpv6)
+        val rankedResolvers = sortResolverResults(resolverMap.values).filter { it.hasAkamaiPath }
+        val rankedEdges = sortVerifiedEdges(verifiedEdges.values, prioritizeIpv6)
+        val winningSnis = (
+            rankedEdges.mapNotNull { it.matchedSni.takeIf { s -> s.isNotBlank() && !s.equals("EMPTY", true) } } +
+                rankedResolvers.flatMap { r -> r.cleanSniHits.sortedBy { it.dnsLatencyMs }.map { it.sni } }
+            ).distinct()
+
+        DnsAkamaiBridgeDiscovery(
+            winningDnsResolvers = rankedResolvers,
+            winningSnis = winningSnis,
+            verifiedEdges = rankedEdges,
+        )
     }
 
     /**
      * Resolves a hostname directly against a list of custom DNS resolvers (UDP-53 + TCP-53 fallback),
-     * protecting sockets via [protectSocket] when running inside `VpnService` (`:vpn` process).
+     * protecting sockets via [protectDatagram]/[protectSocket] when running inside `VpnService`.
      * Rejects Iranian DNS sinkholes (`10.10.34.x`).
      */
     fun resolveHostViaResolvers(
@@ -561,73 +695,101 @@ object DnsHunterEngine {
         return null
     }
 
-    private fun probeResolver(
+    private fun probeResolverAcrossSnis(
         target: DnsResolverTarget,
-        domains: List<String>,
+        snis: List<String>,
         includeIpv6: Boolean,
         timeoutMs: Int,
         directNetwork: Network?,
     ): DnsHunterResolverResult? {
+        val sniHits = ArrayList<SniDnsHit>(snis.size)
         val v4Set = LinkedHashSet<String>()
         val v6Set = LinkedHashSet<String>()
         var minRtt = Long.MAX_VALUE
         var anyResponse = false
-        var anyPoisoned = false
+        var consecutiveTimeouts = 0
 
-        for (dom in domains.take(3)) {
+        for (sni in snis) {
             val (rtt4, ips4) = queryResolverOnce(
                 resolverIp = target.ip,
-                domain = dom,
+                domain = sni,
                 qtype = QTYPE_A,
                 timeoutMs = timeoutMs,
                 directNetwork = directNetwork,
             )
+            var sniBestRtt = if (rtt4 > 0L) rtt4 else Long.MAX_VALUE
+            val cleanForSni = LinkedHashSet<String>()
+            var poisonedForSni = false
+
             if (rtt4 > 0L) {
                 anyResponse = true
+                consecutiveTimeouts = 0
                 if (rtt4 < minRtt) minRtt = rtt4
                 for (ip in ips4) {
                     if (isPoisonedOrInvalidExternalIp(ip)) {
-                        anyPoisoned = true
+                        poisonedForSni = true
                     } else {
                         v4Set.add(ip)
+                        cleanForSni.add(ip)
                     }
                 }
             }
-            if (includeIpv6) {
+
+            if (includeIpv6 && (rtt4 > 0L || consecutiveTimeouts == 0)) {
                 val (rtt6, ips6) = queryResolverOnce(
                     resolverIp = target.ip,
-                    domain = dom,
+                    domain = sni,
                     qtype = QTYPE_AAAA,
-                    timeoutMs = (timeoutMs * 75 / 100).coerceAtLeast(500),
+                    timeoutMs = (timeoutMs * 70 / 100).coerceAtLeast(420),
                     directNetwork = directNetwork,
                 )
                 if (rtt6 > 0L) {
                     anyResponse = true
+                    consecutiveTimeouts = 0
                     if (rtt6 < minRtt) minRtt = rtt6
+                    if (rtt6 < sniBestRtt) sniBestRtt = rtt6
                     for (ip in ips6) {
                         if (isPoisonedOrInvalidExternalIp(ip)) {
-                            anyPoisoned = true
+                            poisonedForSni = true
                         } else {
                             v6Set.add(ip)
+                            cleanForSni.add(ip)
                         }
                     }
                 }
             }
-            // If first domain timed out completely on this resolver, don't waste budget on more domains
-            if (!anyResponse) break
+
+            if (sniBestRtt < Long.MAX_VALUE) {
+                sniHits.add(
+                    SniDnsHit(
+                        sni = sni,
+                        dnsLatencyMs = sniBestRtt,
+                        resolvedIps = cleanForSni.toList(),
+                        isPoisoned = poisonedForSni && cleanForSni.isEmpty(),
+                    ),
+                )
+            } else {
+                consecutiveTimeouts++
+                // If first 2 distinct Akamai SNIs completely time out on this resolver, stop wasting budget
+                if (!anyResponse && consecutiveTimeouts >= 2) break
+            }
         }
 
         if (!anyResponse) return null
-        val isPoisoned = anyPoisoned && v4Set.isEmpty() && v6Set.isEmpty()
+        val anyClean = sniHits.any { !it.isPoisoned && it.resolvedIps.isNotEmpty() }
+        val allPoisoned = !anyClean && sniHits.any { it.isPoisoned }
         return DnsHunterResolverResult(
             ip = target.ip,
             name = target.name,
             category = target.category,
             latencyMs = if (minRtt == Long.MAX_VALUE) timeoutMs.toLong() else minRtt,
+            totalSnisTested = snis.size,
+            matchedSniHits = sniHits.sortedBy { it.dnsLatencyMs },
             resolvedIpv4s = v4Set.toList(),
             resolvedIpv6s = v6Set.toList(),
-            isPoisoned = isPoisoned,
+            isPoisoned = allPoisoned,
             verifiedAkamaiCount = 0,
+            meekReadyCount = 0,
         )
     }
 
@@ -672,12 +834,11 @@ object DnsHunterEngine {
                 rttMs to emptyList()
             }
         } catch (_: Exception) {
-            // Try TCP-53 fallback quickly if UDP-53 is blocked on ISP/mobile NAT
             return queryResolverTcp(
                 resolverIp = resolverIp,
                 query = query,
                 txId = txId,
-                timeoutMs = (timeoutMs * 70 / 100).coerceAtLeast(450),
+                timeoutMs = (timeoutMs * 65 / 100).coerceAtLeast(400),
                 directNetwork = directNetwork,
                 protectSocket = protectSocket,
             )
@@ -728,17 +889,15 @@ object DnsHunterEngine {
 
     private fun buildDnsQueryPacket(domain: String, qtype: Int, txId: Int): ByteArray {
         val out = ByteArrayOutputStream(64)
-        // Header (12 bytes)
         out.write((txId ushr 8) and 0xFF)
         out.write(txId and 0xFF)
-        out.write(0x01) // RD = 1 (Recursion Desired)
+        out.write(0x01) // RD = 1
         out.write(0x00)
         out.write(0x00); out.write(0x01) // QDCOUNT = 1
-        out.write(0x00); out.write(0x00) // ANCOUNT = 0
-        out.write(0x00); out.write(0x00) // NSCOUNT = 0
-        out.write(0x00); out.write(0x00) // ARCOUNT = 0
+        out.write(0x00); out.write(0x00)
+        out.write(0x00); out.write(0x00)
+        out.write(0x00); out.write(0x00)
 
-        // Question QNAME
         val labels = domain.trim().trimEnd('.').split('.')
         for (label in labels) {
             val bytes = label.toByteArray(Charsets.US_ASCII)
@@ -746,10 +905,10 @@ object DnsHunterEngine {
             out.write(bytes.size)
             out.write(bytes)
         }
-        out.write(0x00) // root terminator
+        out.write(0x00)
         out.write((qtype ushr 8) and 0xFF)
         out.write(qtype and 0xFF)
-        out.write(0x00); out.write(0x01) // QCLASS = IN
+        out.write(0x00); out.write(0x01)
         return out.toByteArray()
     }
 
@@ -774,7 +933,6 @@ object DnsHunterEngine {
         val anCount = ((buf[6].toInt() and 0xFF) shl 8) or (buf[7].toInt() and 0xFF)
 
         var offset = 12
-        // Skip questions
         for (i in 0 until qdCount) {
             offset = skipDnsName(buf, length, offset)
             if (offset < 0 || offset + 4 > length) return ParsedDnsPacket(rcode, emptyList(), truncated)
@@ -824,8 +982,9 @@ object DnsHunterEngine {
     private fun sortResolverResults(items: Collection<DnsHunterResolverResult>): List<DnsHunterResolverResult> =
         items.sortedWith(
             compareBy<DnsHunterResolverResult> { it.isPoisoned }
+                .thenByDescending { it.meekReadyCount }
                 .thenByDescending { it.verifiedAkamaiCount }
-                .thenByDescending { it.resolvedIpv4s.size + it.resolvedIpv6s.size }
+                .thenByDescending { it.cleanSniCount }
                 .thenBy { it.latencyMs },
         )
 

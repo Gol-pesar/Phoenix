@@ -172,14 +172,23 @@ fun PhoenixApp(
     }
 
     var pendingGhostResume by remember { mutableStateOf(false) }
+    var pendingDnsBridgeSettings by remember { mutableStateOf<com.example.model.PhoenixSettings?>(null) }
 
     val vpnPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult(),
     ) { result ->
         val resumeGhost = pendingGhostResume
+        val dnsOverride = pendingDnsBridgeSettings
         pendingGhostResume = false
+        pendingDnsBridgeSettings = null
         if (result.resultCode == Activity.RESULT_OK) {
-            if (resumeGhost) {
+            if (dnsOverride != null) {
+                viewModel.startVpnService(
+                    bypassAutoCache = true,
+                    overrideSettings = dnsOverride,
+                    isExplicitDnsBridgeConnect = true,
+                )
+            } else if (resumeGhost) {
                 viewModel.resumeFromGhostMode()
             } else {
                 viewModel.startVpnService()
@@ -195,11 +204,27 @@ fun PhoenixApp(
         val prepareIntent = VpnService.prepare(context)
         if (prepareIntent != null) {
             pendingGhostResume = resumeGhost
+            pendingDnsBridgeSettings = null
             vpnPermissionLauncher.launch(prepareIntent)
         } else if (resumeGhost) {
             viewModel.resumeFromGhostMode()
         } else {
             viewModel.startVpnService()
+        }
+    }
+
+    val startVpnWithDnsBridge: (com.example.model.PhoenixSettings) -> Unit = { dnsOverride ->
+        val prepareIntent = VpnService.prepare(context)
+        if (prepareIntent != null) {
+            pendingGhostResume = false
+            pendingDnsBridgeSettings = dnsOverride
+            vpnPermissionLauncher.launch(prepareIntent)
+        } else {
+            viewModel.startVpnService(
+                bypassAutoCache = true,
+                overrideSettings = dnsOverride,
+                isExplicitDnsBridgeConnect = true,
+            )
         }
     }
 
@@ -765,6 +790,32 @@ fun PhoenixApp(
                                                 coroutineScope.launch {
                                                     snackbarHostState.showSnackbar(
                                                         String.format(strings.dnsHunterAppliedToast, count),
+                                                    )
+                                                }
+                                            }
+                                        },
+                                        onConnectViaDnsResolver = { resolver ->
+                                            val ready = viewModel.buildSettingsForDnsHunterResolver(resolver)
+                                            if (ready != null) {
+                                                startVpnWithDnsBridge(ready)
+                                                navigateToPage(PAGE_TUNNEL)
+                                                coroutineScope.launch {
+                                                    snackbarHostState.showSnackbar(
+                                                        String.format(strings.dnsHunterConnectedViaDnsToast, resolver.ip),
+                                                    )
+                                                }
+                                            }
+                                        },
+                                        onConnectBestDnsBridge = {
+                                            val pair = viewModel.buildSettingsForBestDnsHunterBridge()
+                                            if (pair != null) {
+                                                val (ready, _) = pair
+                                                val firstDns = ready.parsedCustomDnsServers().firstOrNull().orEmpty()
+                                                startVpnWithDnsBridge(ready)
+                                                navigateToPage(PAGE_TUNNEL)
+                                                coroutineScope.launch {
+                                                    snackbarHostState.showSnackbar(
+                                                        String.format(strings.dnsHunterConnectedViaDnsToast, firstDns),
                                                     )
                                                 }
                                             }

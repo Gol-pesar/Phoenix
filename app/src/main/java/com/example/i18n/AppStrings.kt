@@ -354,6 +354,11 @@ interface PhoenixStrings {
     val dnsHunterApplyAkamaiIpsBtn: String
     val dnsHunterAppliedToast: String
     val dnsHunterNoResults: String
+    val dnsHunterSniStepLabel: String
+    val dnsHunterConnectViaDnsBtn: String
+    val dnsHunterConnectBestDnsBtn: String
+    val dnsHunterConnectedViaDnsToast: String
+    val dnsHunterAkamaiPathBadge: String
 
     fun paletteName(palette: PhoenixColorPalette): String = when (palette) {
         PhoenixColorPalette.EMBER -> paletteEmber

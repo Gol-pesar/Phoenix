@@ -327,7 +327,12 @@ internal object EnglishStrings : PhoenixStrings {
     override val dnsHunterCleanBadge = "Clean"
     override val dnsHunterUseDnsBtn = "Select"
     override val dnsHunterSelectedDnsBadge = "Active"
-    override val dnsHunterApplyAkamaiIpsBtn = "Use %d Verified Akamai IPs for Connect"
+    override val dnsHunterApplyAkamaiIpsBtn = "Save %d Verified Akamai IPs"
     override val dnsHunterAppliedToast = "Applied %d DNS-Hunter Akamai IPs to your active pool!"
     override val dnsHunterNoResults = "No scan results yet. Tap Start DNS Hunter to scan."
+    override val dnsHunterSniStepLabel = "Step 1 — Pick Akamai SNIs to ping across DNS servers:"
+    override val dnsHunterConnectViaDnsBtn = "Connect"
+    override val dnsHunterConnectBestDnsBtn = "Connect to Akamai via %d Responding DNS"
+    override val dnsHunterConnectedViaDnsToast = "Connecting to Akamai via DNS %s…"
+    override val dnsHunterAkamaiPathBadge = "%d/%d SNI"
 }

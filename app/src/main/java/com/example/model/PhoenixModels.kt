@@ -560,6 +560,8 @@ data class CachedAutoStrategy(
     val muxConcurrency: Int = 8,
     val dpiAutoTlsRotate: Boolean = true,
     val preferredIpv6: Boolean = false,
+    val customDnsEnabled: Boolean = false,
+    val customDnsServers: String = "",
     val savedAtMs: Long = 0L,
 ) {
     fun applyTo(
@@ -586,6 +588,8 @@ data class CachedAutoStrategy(
         dpiFragmentSize = dpiFragmentSize.coerceIn(2, 32),
         dpiFragmentJitterMs = dpiFragmentJitterMs.coerceIn(0, 10),
         dpiAutoTlsRotate = dpiAutoTlsRotate,
+        customDnsEnabled = if (customDnsEnabled && customDnsServers.isNotBlank()) true else baseSettings.customDnsEnabled,
+        customDnsServers = if (customDnsEnabled && customDnsServers.isNotBlank()) customDnsServers else baseSettings.customDnsServers,
     )
 
     fun toJsonString(): String = org.json.JSONObject().apply {
@@ -611,6 +615,8 @@ data class CachedAutoStrategy(
         put("muxEnabled", muxEnabled)
         put("muxConcurrency", muxConcurrency)
         put("preferredIpv6", preferredIpv6)
+        put("customDnsEnabled", customDnsEnabled)
+        put("customDnsServers", customDnsServers)
         put("savedAtMs", savedAtMs)
     }.toString()
 
@@ -644,6 +650,8 @@ data class CachedAutoStrategy(
                 muxConcurrency = s.muxConcurrency.coerceIn(2, 32),
                 dpiAutoTlsRotate = s.dpiAutoTlsRotate,
                 preferredIpv6 = cleanIps.any { it.contains(':') },
+                customDnsEnabled = s.customDnsEnabled,
+                customDnsServers = s.customDnsServers.trim(),
                 savedAtMs = System.currentTimeMillis(),
             )
         }
@@ -677,6 +685,8 @@ data class CachedAutoStrategy(
                     muxConcurrency = obj.optInt("muxConcurrency", 8).coerceIn(2, 32),
                     dpiAutoTlsRotate = obj.optBoolean("dpiAutoTlsRotate", true),
                     preferredIpv6 = obj.optBoolean("preferredIpv6", cleanIpRaw.contains(':')),
+                    customDnsEnabled = obj.optBoolean("customDnsEnabled", false),
+                    customDnsServers = obj.optString("customDnsServers", "").trim(),
                     savedAtMs = obj.optLong("savedAtMs", 0L),
                 )
             }.getOrNull()

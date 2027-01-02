@@ -65,16 +65,23 @@ fun DnsHunterSectionCard(
     onStartHunt: (targetDomains: String, customResolvers: String) -> Unit,
     onStopHunt: () -> Unit,
     onApplyAkamaiIps: () -> Unit,
+    onConnectViaDnsResolver: (DnsHunterResolverResult) -> Unit,
+    onConnectBestDnsBridge: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val strings = LocalAppStrings.current
     val cs = MaterialTheme.colorScheme
 
-    var targetDomainText by remember { mutableStateOf("www.apple.com, www.adobe.com") }
+    var targetDomainText by remember {
+        mutableStateOf(DnsHunterEngine.DEFAULT_AKAMAI_SNI_SUITE.joinToString(", "))
+    }
     var customResolversInput by remember { mutableStateOf("") }
     var customDnsEnabled by remember(settings.customDnsEnabled) { mutableStateOf(settings.customDnsEnabled) }
     var customDnsServersText by remember(settings.customDnsServers) { mutableStateOf(settings.customDnsServers) }
     val selectedDnsSet = remember(settings.customDnsServers) { settings.parsedCustomDnsServers().toSet() }
+    val winningResolversCount = remember(dnsHunterProgress.resolverResults) {
+        dnsHunterProgress.resolverResults.count { it.hasAkamaiPath }
+    }
 
     Surface(
         modifier = modifier.fillMaxWidth(),
@@ -127,7 +134,7 @@ fun DnsHunterSectionCard(
                 }
             }
 
-            // Toggle 1: Auto-Harvest Akamai IPs from ISP/Clean DNS during Auto & Manual Connect
+            // Toggle 1: Auto-Bridge Akamai through responding DNS during Auto & Manual Connect
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -201,7 +208,7 @@ fun DnsHunterSectionCard(
                         customDnsServersText = value
                         onUpdateCustomDns(customDnsEnabled, value)
                     },
-                    label = { Text("DNS (e.g. 178.22.122.100, 1.1.1.1)") },
+                    label = { Text("DNS (e.g. 217.218.127.127, 178.22.122.100)") },
                     minLines = 1,
                     maxLines = 3,
                     modifier = Modifier
@@ -212,17 +219,38 @@ fun DnsHunterSectionCard(
 
             HorizontalDivider(color = cs.outline.copy(alpha = 0.25f))
 
-            // Quick Akamai SNI / Domain chips
+            // Step 1: Select Akamai SNIs to ping across DNS servers (multi-select toggle chips)
+            Text(
+                text = strings.dnsHunterSniStepLabel,
+                style = MaterialTheme.typography.labelMedium,
+                color = cs.primary,
+                fontWeight = FontWeight.SemiBold,
+            )
+
+            val selectedSnis = remember(targetDomainText) {
+                targetDomainText
+                    .split(',', ';', '\n', ' ')
+                    .map { it.trim().lowercase() }
+                    .filter { it.isNotEmpty() }
+                    .distinct()
+            }
+
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 DnsHunterEngine.QUICK_AKAMAI_DOMAINS.forEach { domain ->
-                    val isIncluded = targetDomainText.contains(domain, ignoreCase = true)
+                    val isIncluded = selectedSnis.any { it.equals(domain, ignoreCase = true) }
                     FilterChip(
                         selected = isIncluded,
                         onClick = {
-                            targetDomainText = domain
+                            val next = if (isIncluded) {
+                                val remaining = selectedSnis.filterNot { it.equals(domain, ignoreCase = true) }
+                                if (remaining.isEmpty()) listOf(domain) else remaining
+                            } else {
+                                (selectedSnis + domain).distinct()
+                            }
+                            targetDomainText = next.joinToString(", ")
                         },
                         label = {
                             Text(
@@ -240,7 +268,8 @@ fun DnsHunterSectionCard(
                 value = targetDomainText,
                 onValueChange = { targetDomainText = it },
                 label = { Text(strings.dnsHunterDomainLabel) },
-                singleLine = true,
+                minLines = 1,
+                maxLines = 2,
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("dns_hunter_domain_input"),
@@ -360,7 +389,7 @@ fun DnsHunterSectionCard(
                                 horizontalAlignment = Alignment.CenterHorizontally,
                             ) {
                                 Text(
-                                    text = "${dnsHunterProgress.cleanResolversCount}",
+                                    text = "$winningResolversCount",
                                     style = MaterialTheme.typography.titleMedium,
                                     fontFamily = MonoFontFamily,
                                     fontWeight = FontWeight.Bold,
@@ -402,13 +431,13 @@ fun DnsHunterSectionCard(
                         }
                     }
 
-                    // One-Tap Apply Verified Akamai IPs harvested from DNS Hunter
-                    if (dnsHunterProgress.verifiedAkamaiIps.isNotEmpty()) {
+                    // Primary CTA: Connect directly to Akamai through the top responding DNS servers!
+                    if (winningResolversCount > 0) {
                         Button(
-                            onClick = onApplyAkamaiIps,
+                            onClick = onConnectBestDnsBridge,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .testTag("apply_dns_hunter_ips_button"),
+                                .testTag("connect_best_dns_bridge_button"),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = cs.tertiary,
                                 contentColor = cs.onTertiary,
@@ -422,6 +451,25 @@ fun DnsHunterSectionCard(
                             Spacer(Modifier.width(8.dp))
                             Text(
                                 text = String.format(
+                                    strings.dnsHunterConnectBestDnsBtn,
+                                    winningResolversCount.coerceAtMost(3),
+                                ),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+
+                    // Secondary Action: Save verified live Akamai IPs without connecting immediately
+                    if (dnsHunterProgress.verifiedAkamaiIps.isNotEmpty()) {
+                        OutlinedButton(
+                            onClick = onApplyAkamaiIps,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("apply_dns_hunter_ips_button"),
+                        ) {
+                            Text(
+                                text = String.format(
                                     strings.dnsHunterApplyAkamaiIpsBtn,
                                     dnsHunterProgress.verifiedAkamaiIps.size,
                                 ),
@@ -430,7 +478,7 @@ fun DnsHunterSectionCard(
                             )
                         }
 
-                        // Preview top verified live Akamai IPs
+                        // Preview top verified live Akamai IPs with their matched SNI
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -441,7 +489,7 @@ fun DnsHunterSectionCard(
                                     color = cs.primaryContainer.copy(alpha = 0.65f),
                                 ) {
                                     Text(
-                                        text = "${edge.ip} • ${edge.latencyMs}ms",
+                                        text = "${edge.ip} • ${edge.latencyMs}ms${if (edge.matchedSni.isNotBlank()) " (${edge.matchedSni})" else ""}",
                                         fontFamily = MonoFontFamily,
                                         fontSize = 10.sp,
                                         color = cs.onPrimaryContainer,
@@ -452,14 +500,15 @@ fun DnsHunterSectionCard(
                         }
                     }
 
-                    // Top Responding DNS Resolvers List (up to 10 best)
+                    // Top Responding DNS Resolvers List (up to 12 best, showing per-SNI pings & 1-tap Connect!)
                     if (dnsHunterProgress.resolverResults.isNotEmpty()) {
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            dnsHunterProgress.resolverResults.take(10).forEach { resolver ->
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            dnsHunterProgress.resolverResults.take(12).forEach { resolver ->
                                 DnsResolverResultRow(
                                     resolver = resolver,
                                     isSelected = resolver.ip in selectedDnsSet,
                                     onToggleSelect = { onToggleCustomDnsResolver(resolver.ip) },
+                                    onConnectViaThisDns = { onConnectViaDnsResolver(resolver) },
                                 )
                             }
                         }
@@ -470,11 +519,13 @@ fun DnsHunterSectionCard(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DnsResolverResultRow(
     resolver: DnsHunterResolverResult,
     isSelected: Boolean,
     onToggleSelect: () -> Unit,
+    onConnectViaThisDns: () -> Unit,
 ) {
     val strings = LocalAppStrings.current
     val cs = MaterialTheme.colorScheme
@@ -484,7 +535,6 @@ private fun DnsResolverResultRow(
         DnsResolverCategory.GLOBAL -> "GLOBAL"
         DnsResolverCategory.CUSTOM -> "CUSTOM"
     }
-    val resolvedPreview = (resolver.resolvedIpv4s + resolver.resolvedIpv6s).take(2).joinToString(", ")
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -494,95 +544,174 @@ private fun DnsResolverResultRow(
             1.dp,
             when {
                 resolver.isPoisoned -> cs.error.copy(alpha = 0.45f)
-                isSelected -> cs.secondary.copy(alpha = 0.7f)
+                resolver.hasAkamaiPath && isSelected -> cs.tertiary.copy(alpha = 0.75f)
+                resolver.hasAkamaiPath -> cs.tertiary.copy(alpha = 0.35f)
                 else -> cs.outline.copy(alpha = 0.2f)
             },
         ),
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Text(
-                        text = resolver.ip,
-                        fontFamily = MonoFontFamily,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 12.sp,
-                        color = cs.onSurface,
-                    )
-                    Surface(
-                        shape = RoundedCornerShape(6.dp),
-                        color = cs.surfaceContainerHighest,
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Text(
-                            text = categoryTag,
+                            text = resolver.ip,
                             fontFamily = MonoFontFamily,
-                            fontSize = 9.sp,
-                            color = cs.onSurfaceVariant,
-                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp,
+                            color = cs.onSurface,
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = cs.surfaceContainerHighest,
+                        ) {
+                            Text(
+                                text = categoryTag,
+                                fontFamily = MonoFontFamily,
+                                fontSize = 9.sp,
+                                color = cs.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                            )
+                        }
+                        if (resolver.hasAkamaiPath) {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = cs.tertiaryContainer,
+                            ) {
+                                Text(
+                                    text = String.format(
+                                        strings.dnsHunterAkamaiPathBadge,
+                                        resolver.cleanSniCount,
+                                        resolver.totalSnisTested.coerceAtLeast(1),
+                                    ),
+                                    fontFamily = MonoFontFamily,
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = cs.onTertiaryContainer,
+                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                )
+                            }
+                        }
+                        Text(
+                            text = "${resolver.latencyMs}ms",
+                            fontFamily = MonoFontFamily,
+                            fontSize = 11.sp,
+                            color = if (resolver.isPoisoned) cs.error else cs.tertiary,
                         )
                     }
                     Text(
-                        text = "${resolver.latencyMs}ms",
-                        fontFamily = MonoFontFamily,
-                        fontSize = 11.sp,
-                        color = if (resolver.isPoisoned) cs.error else cs.tertiary,
+                        text = buildString {
+                            append(resolver.name)
+                            if (resolver.meekReadyCount > 0) {
+                                append(" • MEEK ✓")
+                            } else if (resolver.verifiedAkamaiCount > 0) {
+                                append(" • ${resolver.verifiedAkamaiCount} TLS:443")
+                            }
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = cs.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
-                Text(
-                    text = buildString {
-                        append(resolver.name)
-                        if (resolver.verifiedAkamaiCount > 0) {
-                            append(" • ${resolver.verifiedAkamaiCount} TLS:443")
-                        }
-                        if (resolvedPreview.isNotBlank()) {
-                            append(" → $resolvedPreview")
-                        }
-                    },
-                    style = MaterialTheme.typography.labelSmall,
-                    color = cs.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+
+                if (resolver.isPoisoned) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = cs.errorContainer,
+                    ) {
+                        Text(
+                            text = strings.dnsHunterPoisonedBadge,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = cs.onErrorContainer,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        )
+                    }
+                }
             }
 
-            if (resolver.isPoisoned) {
-                Surface(
-                    shape = RoundedCornerShape(8.dp),
-                    color = cs.errorContainer,
+            // Per-SNI ping pills: shows exactly WHICH Akamai SNIs pinged cleanly on this DNS!
+            if (resolver.cleanSniHits.isNotEmpty()) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    Text(
-                        text = strings.dnsHunterPoisonedBadge,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = cs.onErrorContainer,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                    )
+                    resolver.cleanSniHits.take(4).forEach { hit ->
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = cs.surfaceContainerHighest.copy(alpha = 0.85f),
+                        ) {
+                            Text(
+                                text = "${hit.sni} ${hit.dnsLatencyMs}ms",
+                                fontFamily = MonoFontFamily,
+                                fontSize = 10.sp,
+                                color = cs.onSurface,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
                 }
-            } else {
-                OutlinedButton(
-                    onClick = onToggleSelect,
-                    modifier = Modifier.testTag("use_dns_resolver_${resolver.ip}"),
-                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+            }
+
+            // Action Buttons for clean resolvers: one-tap Connect via this DNS + Select toggle
+            if (!resolver.isPoisoned && resolver.hasAkamaiPath) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    if (isSelected) {
+                    Button(
+                        onClick = onConnectViaThisDns,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("connect_via_dns_${resolver.ip}"),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = cs.tertiary,
+                            contentColor = cs.onTertiary,
+                        ),
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    ) {
                         Icon(
-                            imageVector = Icons.Rounded.CheckCircle,
-                            contentDescription = strings.dnsHunterSelectedDnsBadge,
-                            tint = cs.tertiary,
-                            modifier = Modifier.size(14.dp),
+                            imageVector = PhoenixIcons.Bolt,
+                            contentDescription = strings.dnsHunterConnectViaDnsBtn,
+                            modifier = Modifier.size(15.dp),
                         )
                         Spacer(Modifier.width(4.dp))
-                        Text(strings.dnsHunterSelectedDnsBadge, fontSize = 11.sp)
-                    } else {
-                        Text(strings.dnsHunterUseDnsBtn, fontSize = 11.sp)
+                        Text(
+                            text = strings.dnsHunterConnectViaDnsBtn,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onToggleSelect,
+                        modifier = Modifier.testTag("use_dns_resolver_${resolver.ip}"),
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        if (isSelected) {
+                            Icon(
+                                imageVector = Icons.Rounded.CheckCircle,
+                                contentDescription = strings.dnsHunterSelectedDnsBadge,
+                                tint = cs.tertiary,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(strings.dnsHunterSelectedDnsBadge, fontSize = 11.sp)
+                        } else {
+                            Text(strings.dnsHunterUseDnsBtn, fontSize = 11.sp)
+                        }
                     }
                 }
             }

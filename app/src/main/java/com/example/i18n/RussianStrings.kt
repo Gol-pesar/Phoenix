@@ -327,7 +327,12 @@ internal object RussianStrings : PhoenixStrings {
     override val dnsHunterCleanBadge = "Чистый"
     override val dnsHunterUseDnsBtn = "Выбрать"
     override val dnsHunterSelectedDnsBadge = "Активен"
-    override val dnsHunterApplyAkamaiIpsBtn = "Использовать %d найденных IP Akamai"
+    override val dnsHunterApplyAkamaiIpsBtn = "Сохранить %d найденных IP Akamai"
     override val dnsHunterAppliedToast = "Применено %d проверенных IP Akamai из DNS Hunter!"
     override val dnsHunterNoResults = "Результатов пока нет. Нажмите «Запустить DNS Hunter»."
+    override val dnsHunterSniStepLabel = "Шаг 1 — Выберите SNI Akamai для проверки DNS:"
+    override val dnsHunterConnectViaDnsBtn = "Войти"
+    override val dnsHunterConnectBestDnsBtn = "Подключиться к Akamai через %d DNS"
+    override val dnsHunterConnectedViaDnsToast = "Подключение к Akamai через DNS %s…"
+    override val dnsHunterAkamaiPathBadge = "%d/%d SNI"
 }

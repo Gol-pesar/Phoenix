@@ -785,11 +785,13 @@ object AutoModeOptimizer {
 
         onScanProgress?.invoke(0, totalTargets, 0, workerCount, 0L, emptyList())
 
+        val dnsBridgeRef = java.util.concurrent.atomic.AtomicReference<DnsAkamaiBridgeDiscovery?>(null)
         try {
             withTimeoutOrNull(if (preferAlternateCdns) IRAN_SNI_SWEEP_BUDGET_MS else effectiveSweepBudgetMs) {
                 coroutineScope {
-                    // Parallel DNS Hunter Harvester: queries ISP/anti-sanction/clean DNS resolvers for Akamai
-                    // domains and verifies every returned Akamai edge IP on TLS:443 in real time!
+                    // Parallel SNI-First DNS-to-Akamai Bridge Discovery:
+                    // Starts from Akamai SNIs, finds which ISP/anti-sanction/clean DNS servers ping cleanly
+                    // on those SNIs, and verifies every (Edge IP, Matching SNI) pair on live TLS:443!
                     val dnsHunterJob = if (baseSettings.dnsHunterAutoResolveEnabled) {
                         launch(kotlinx.coroutines.Dispatchers.IO) {
                             val customResolvers = if (baseSettings.customDnsEnabled) {
@@ -797,15 +799,20 @@ object AutoModeOptimizer {
                             } else {
                                 emptyList()
                             }
-                            val dnsHits = DnsHunterEngine.harvestAkamaiIpsFromDns(
-                                sniDomains = listOf(baseSettings.frontingSniDomain, "www.apple.com", "www.adobe.com"),
+                            val sniProbeList = (
+                                listOf(baseSettings.frontingSniDomain) +
+                                    DnsHunterEngine.DEFAULT_AKAMAI_SNI_SUITE
+                                )
+                            val bridge = DnsHunterEngine.discoverDnsAkamaiBridge(
+                                sniDomains = sniProbeList,
                                 customResolvers = customResolvers,
                                 includeIpv6 = effectiveIpv6,
                                 prioritizeIpv6 = prioritizeIpv6,
                                 directNetwork = directNetwork,
-                                maxBudgetMs = 1_150L,
+                                maxBudgetMs = 1_350L,
                             )
-                            for (hit in dnsHits) {
+                            dnsBridgeRef.set(bridge)
+                            for (hit in bridge.verifiedEdges) {
                                 liveAkamaiHits.add(hit)
                                 updateMinAtomic(bestLatencyAtomic, hit.latencyMs)
                             }
@@ -911,6 +918,11 @@ object AutoModeOptimizer {
                         }
                     }
                     workerJobs.forEach { it.join() }
+                    // If raw CIDR sweep found 0 IPs, give the SNI-first DNS Bridge job a short window
+                    // to finish discovering which DNS resolvers ping Akamai SNIs so Rescue #1 can use them!
+                    if (liveAkamaiHits.isEmpty() && dnsHunterJob?.isActive == true) {
+                        withTimeoutOrNull(650L) { dnsHunterJob.join() }
+                    }
                     watcher.cancel()
                 }
             }
@@ -918,6 +930,7 @@ object AutoModeOptimizer {
             sweepActiveSockets.forEach { sock -> runCatching { sock.close() } }
             sweepActiveSockets.clear()
         }
+        val dnsBridge = dnsBridgeRef.get()
 
         val akamaiHitsRaw = liveAkamaiHits
             .distinctBy { it.ip }
@@ -977,7 +990,14 @@ object AutoModeOptimizer {
             val finalBestMs = akamaiHits.firstOrNull()?.latencyMs ?: 0L
             onScanProgress?.invoke(finalScanned, totalTargets, akamaiHits.size, effectiveThreads, finalBestMs, akamaiHits)
             val result = AutoDiscoveryResult(
-                strategies = buildAkamaiPriorityStrategies(baseSettings, akamaiHits, profile, optimalDpi, networkReport),
+                strategies = buildAkamaiPriorityStrategies(
+                    baseSettings = baseSettings,
+                    akamaiHits = akamaiHits,
+                    profile = profile,
+                    optimalDpi = optimalDpi,
+                    networkReport = networkReport,
+                    dnsBridge = dnsBridge,
+                ),
                 discoveredHits = akamaiHits,
                 bestLatencyMs = finalBestMs,
                 scannedCount = finalScanned,
@@ -992,7 +1012,7 @@ object AutoModeOptimizer {
 
         onScanProgress?.invoke(finalScanned, totalTargets, 0, effectiveThreads, 0L, emptyList())
 
-        // Zero Akamai hits on this sweep: build immediate Akamai + Unfronted rescue strategies (NO other CDNs!)
+        // Zero Akamai hits on this sweep: build immediate DNS-Bridged Akamai + Direct rescue strategies
         val directProbe = probeDirectNetworkHealth(sslFactory)
         val fallbackDpi = OptimalDpiProfile(
             mode = networkReport?.recommendedDpiMode?.takeIf { it != DpiEvasionMode.OFF } ?: DpiEvasionMode.STEALTH,
@@ -1006,9 +1026,11 @@ object AutoModeOptimizer {
                 directProbe = directProbe,
                 optimalDpi = fallbackDpi,
                 networkReport = networkReport,
+                dnsBridge = dnsBridge,
             ),
             discoveredHits = emptyList(),
-            bestLatencyMs = if (directProbe.reachable) directProbe.latencyMs else 0L,
+            bestLatencyMs = dnsBridge?.winningDnsResolvers?.firstOrNull()?.latencyMs
+                ?: if (directProbe.reachable) directProbe.latencyMs else 0L,
             scannedCount = finalScanned,
             totalCount = totalTargets,
             optimalDpiProfile = fallbackDpi,
@@ -1125,6 +1147,7 @@ object AutoModeOptimizer {
         profile: DeviceCapabilityProfile,
         optimalDpi: OptimalDpiProfile? = null,
         networkReport: NetworkQualityReport? = null,
+        dnsBridge: DnsAkamaiBridgeDiscovery? = null,
     ): List<AutoModeStrategy> {
         val prioritizeIpv6 = baseSettings.useIpv6Enabled && baseSettings.prioritizeIpv6Enabled
         val clusterHits = akamaiHits.filter { it.isClusterMatch }
@@ -1155,12 +1178,24 @@ object AutoModeOptimizer {
         val primaryFrag = (optimalDpi?.fragmentSize ?: 4).coerceIn(2, 12)
         val primaryJitter = (optimalDpi?.jitterMs ?: 3).coerceIn(2, 5)
 
-        // Put the live-verified BuiltWith Iran SNIs + EMPTY FIRST followed by proven global Akamai SNIs
-        val liveMatchedSnis = rankedPool
-            .map { it.matchedSni.trim() }
-            .filter { it.isNotEmpty() }
-            .distinct()
-            .take(6)
+        val winningDnsResolvers = dnsBridge?.winningDnsResolvers.orEmpty()
+        val hasDnsBridge = winningDnsResolvers.isNotEmpty()
+        val mergedDnsServers = if (hasDnsBridge) {
+            val userDns = if (baseSettings.customDnsEnabled) baseSettings.parsedCustomDnsServers() else emptyList()
+            (userDns + winningDnsResolvers.take(3).map { it.ip }).distinct().take(4).joinToString("\n")
+        } else {
+            baseSettings.customDnsServers
+        }
+        val effectiveCustomDnsEnabled = baseSettings.customDnsEnabled || hasDnsBridge
+        val dnsWinningSnis = dnsBridge?.winningSnis.orEmpty().take(5)
+
+        // Put the live-verified SNIs (including DNS-pinged Akamai SNIs) + EMPTY FIRST
+        val liveMatchedSnis = (
+            dnsWinningSnis +
+                rankedPool
+                    .map { it.matchedSni.trim() }
+                    .filter { it.isNotEmpty() }
+            ).distinct().take(6)
         val primarySniHeader = (
             liveMatchedSnis +
                 listOf("EMPTY", "www.adobe.com", "www.apple.com", "www.microsoft.com")
@@ -1171,9 +1206,9 @@ object AutoModeOptimizer {
                 listOf("www.adobe.com", "www.apple.com", "www.microsoft.com")
             ).distinct().take(8).joinToString(",")
 
-        // Strategy 1 (Primary Multi-Cylinder DPI-Buster: ALL discovered Akamai IPs + Active Paced Anti-DPI + RACE4x)
+        // Strategy 1 (Primary Multi-Cylinder DPI-Buster: ALL discovered Akamai IPs + Winning DNS + Active Anti-DPI + RACE4x)
         val akamaiAntiDpiPrimary = AutoModeStrategy(
-            name = "Akamai ${selectedIps.size}-Cylinder ${benchDpi.name} ${primaryFrag}B/${primaryJitter}ms + RACE4x",
+            name = "Akamai ${selectedIps.size}-Cylinder ${benchDpi.name} ${primaryFrag}B/${primaryJitter}ms${if (hasDnsBridge) " + DNS-Bridge" else ""}",
             scoreMs = bestMs,
             discoveredCleanIps = selectedIps.size,
             settings = baseSettings.copy(
@@ -1193,8 +1228,44 @@ object AutoModeOptimizer {
                 dpiFragmentJitterMs = primaryJitter,
                 networkLatencyMultiplier = MAX_LATENCY_MULTIPLIER,
                 disableTimeouts = isSlowLink,
+                customDnsEnabled = effectiveCustomDnsEnabled,
+                customDnsServers = mergedDnsServers,
             ),
         )
+
+        // Strategy 1B (Live DNS-to-Akamai Bridge: routes Akamai SNI resolution directly through the DNS
+        // servers that pinged on Akamai SNIs — ideal for ISP-peered GeoDNS and Anti-Sanction SNI proxies!)
+        val dnsBridgedAkamaiDirect = if (hasDnsBridge) {
+            val topDnsIp = winningDnsResolvers.first().ip
+            val bridgeSnis = (dnsWinningSnis + listOf("www.apple.com", "www.adobe.com", "a248.e.akamai.net"))
+                .distinct().take(6).joinToString(",")
+            AutoModeStrategy(
+                name = "DNS→Akamai Bridge ($topDnsIp • ${benchDpi.name})",
+                scoreMs = bestMs + 18L,
+                discoveredCleanIps = selectedIps.size,
+                settings = baseSettings.copy(
+                    domainFrontingEnabled = true,
+                    ipFrontingEnabled = false,
+                    multiConnectionEnabled = false,
+                    multiConnectionCount = 1,
+                    muxConcurrency = 8,
+                    frontingCdnProvider = FrontingCdnProvider.AKAMAI,
+                    frontingSniDomain = bridgeSnis,
+                    frontingEmptySni = false,
+                    tunnelProtocolPreset = TunnelProtocolPreset.AUTO,
+                    tlsProfilePreset = TlsProfilePreset.RANDOMIZED,
+                    dpiEvasionMode = benchDpi,
+                    dpiFragmentSize = primaryFrag,
+                    dpiFragmentJitterMs = primaryJitter,
+                    networkLatencyMultiplier = MAX_LATENCY_MULTIPLIER,
+                    disableTimeouts = true,
+                    customDnsEnabled = true,
+                    customDnsServers = winningDnsResolvers.take(3).joinToString("\n") { it.ip },
+                ),
+            )
+        } else {
+            null
+        }
 
         // Strategy 2 (Native Direct Psiphon — Always-On Go UseFragmentor + QUIC-OSSH + INPROXY + DisableTimeouts on weak links)
         val nativeDirectSecondary = AutoModeStrategy(
@@ -1215,6 +1286,8 @@ object AutoModeOptimizer {
                 dpiFragmentJitterMs = primaryJitter,
                 networkLatencyMultiplier = MAX_LATENCY_MULTIPLIER,
                 disableTimeouts = isSlowLink,
+                customDnsEnabled = effectiveCustomDnsEnabled,
+                customDnsServers = mergedDnsServers,
             ),
         )
 
@@ -1252,7 +1325,13 @@ object AutoModeOptimizer {
             ),
         )
 
-        return listOf(akamaiAntiDpiPrimary, nativeDirectSecondary, akamaiAnfFronted, trashNetSurvival)
+        return listOfNotNull(
+            akamaiAntiDpiPrimary,
+            dnsBridgedAkamaiDirect,
+            nativeDirectSecondary,
+            akamaiAnfFronted,
+            trashNetSurvival,
+        )
     }
 
     private fun buildAkamaiRescueStrategies(
@@ -1260,6 +1339,7 @@ object AutoModeOptimizer {
         directProbe: DirectProbeResult,
         optimalDpi: OptimalDpiProfile? = null,
         networkReport: NetworkQualityReport? = null,
+        dnsBridge: DnsAkamaiBridgeDiscovery? = null,
     ): List<AutoModeStrategy> {
         val rescueDpi = optimalDpi?.mode?.takeIf { it != DpiEvasionMode.OFF }
             ?: networkReport?.recommendedDpiMode?.takeIf { it != DpiEvasionMode.OFF }
@@ -1267,12 +1347,54 @@ object AutoModeOptimizer {
         val dpiFrag = (optimalDpi?.fragmentSize ?: 4).coerceIn(2, 12)
         val dpiJitter = (optimalDpi?.jitterMs ?: 3).coerceIn(2, 5)
         val iranSnisSample = FrontingCdnProvider.AKAMAI.iranSniPresets.take(4)
-        val akamaiRescueSni = (listOf("EMPTY") + iranSnisSample + listOf("www.adobe.com", "www.apple.com", "www.microsoft.com"))
-            .distinct()
-            .joinToString(",")
+        val winningDns = dnsBridge?.winningDnsResolvers.orEmpty()
+        val dnsWinningSnis = dnsBridge?.winningSnis.orEmpty()
+        val akamaiRescueSni = (
+            dnsWinningSnis +
+                listOf("EMPTY") +
+                iranSnisSample +
+                listOf("www.adobe.com", "www.apple.com", "www.microsoft.com")
+            ).distinct().take(8).joinToString(",")
 
-        return listOf(
-            // Rescue 1: Direct Psiphon servers with active paced Anti-DPI + RACE4x + DisableTimeouts (trash-net ready!)
+        val list = mutableListOf<AutoModeStrategy>()
+
+        // Rescue #1 (HIGHEST PRIORITY when raw CIDR IPs are blocked):
+        // Connect to Akamai directly through the DNS servers that pinged cleanly on Akamai SNIs!
+        if (winningDns.isNotEmpty()) {
+            val topDns = winningDns.take(3)
+            val dnsPingMs = topDns.first().latencyMs
+            val bridgeSnis = (dnsWinningSnis + listOf("www.apple.com", "www.adobe.com", "a248.e.akamai.net"))
+                .distinct().take(6).joinToString(",")
+            list.add(
+                AutoModeStrategy(
+                    name = "DNS→Akamai Bridge (${topDns.first().ip} • ${dnsPingMs}ms • ${rescueDpi.name})",
+                    scoreMs = dnsPingMs.coerceAtLeast(25L),
+                    discoveredCleanIps = 0,
+                    settings = baseSettings.copy(
+                        domainFrontingEnabled = true,
+                        ipFrontingEnabled = false,
+                        multiConnectionEnabled = false,
+                        multiConnectionCount = 1,
+                        muxConcurrency = 8,
+                        frontingCdnProvider = FrontingCdnProvider.AKAMAI,
+                        frontingSniDomain = bridgeSnis,
+                        frontingEmptySni = false,
+                        tunnelProtocolPreset = TunnelProtocolPreset.AUTO,
+                        tlsProfilePreset = TlsProfilePreset.RANDOMIZED,
+                        dpiEvasionMode = rescueDpi,
+                        dpiFragmentSize = dpiFrag,
+                        dpiFragmentJitterMs = dpiJitter,
+                        networkLatencyMultiplier = MAX_LATENCY_MULTIPLIER,
+                        disableTimeouts = true,
+                        customDnsEnabled = true,
+                        customDnsServers = topDns.joinToString("\n") { it.ip },
+                    ),
+                ),
+            )
+        }
+
+        // Rescue 2: Direct Psiphon servers with active paced Anti-DPI + RACE4x + DisableTimeouts (trash-net ready!)
+        list.add(
             AutoModeStrategy(
                 name = "Trash-Net Direct Anti-DPI ${rescueDpi.name} ${dpiFrag}B/${dpiJitter}ms + RACE4x",
                 scoreMs = if (directProbe.reachable) directProbe.latencyMs else 450L,
@@ -1291,9 +1413,17 @@ object AutoModeOptimizer {
                     dpiFragmentJitterMs = dpiJitter,
                     networkLatencyMultiplier = MAX_LATENCY_MULTIPLIER,
                     disableTimeouts = true,
+                    customDnsEnabled = baseSettings.customDnsEnabled || winningDns.isNotEmpty(),
+                    customDnsServers = if (winningDns.isNotEmpty() && !baseSettings.customDnsEnabled) {
+                        winningDns.take(3).joinToString("\n") { it.ip }
+                    } else {
+                        baseSettings.customDnsServers
+                    },
                 ),
             ),
-            // Rescue 2: Pure Native Direct Psiphon (Go UseFragmentor + QUIC-OSSH + INPROXY + No-Timeout)
+        )
+        // Rescue 3: Pure Native Direct Psiphon (Go UseFragmentor + QUIC-OSSH + INPROXY + No-Timeout)
+        list.add(
             AutoModeStrategy(
                 name = "Psiphon Native Direct (Go-Fragmentor + QUIC/Inproxy • No-Timeout)",
                 scoreMs = if (directProbe.reachable) directProbe.latencyMs + 30L else 600L,
@@ -1314,7 +1444,9 @@ object AutoModeOptimizer {
                     disableTimeouts = true,
                 ),
             ),
-            // Rescue 3: Akamai Domain-Front + ANF Nested + EMPTY/Iran SNIs + No-Timeout
+        )
+        // Rescue 4: Akamai Domain-Front + ANF Nested + Winning/Iran/EMPTY SNIs + No-Timeout
+        list.add(
             AutoModeStrategy(
                 name = "Akamai Domain-Front ANF + RACE4x (Weak-Net)",
                 scoreMs = if (directProbe.reachable) directProbe.latencyMs + 60L else 750L,
@@ -1334,10 +1466,17 @@ object AutoModeOptimizer {
                     dpiFragmentSize = 4,
                     dpiFragmentJitterMs = 3,
                     networkLatencyMultiplier = MAX_LATENCY_MULTIPLIER,
-                    disableTimeouts = false,
+                    disableTimeouts = true,
+                    customDnsEnabled = baseSettings.customDnsEnabled || winningDns.isNotEmpty(),
+                    customDnsServers = if (winningDns.isNotEmpty() && !baseSettings.customDnsEnabled) {
+                        winningDns.take(3).joinToString("\n") { it.ip }
+                    } else {
+                        baseSettings.customDnsServers
+                    },
                 ),
             ),
         )
+        return list
     }
 
     /**

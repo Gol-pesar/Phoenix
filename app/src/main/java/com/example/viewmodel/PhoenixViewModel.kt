@@ -502,6 +502,7 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
     fun startVpnService(
         bypassAutoCache: Boolean = false,
         overrideSettings: PhoenixSettings? = null,
+        isExplicitDnsBridgeConnect: Boolean = false,
     ) {
         val ctx = getApplication<Application>()
         refreshLanIp()
@@ -530,6 +531,65 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                         }
                         val lastRegion = settingsRepository.getLastConnectedRegion()
                         val explicitRegion = currentSettings.egressRegion.trim().uppercase()
+
+                        // Direct DNS-to-Akamai Bridge fast-path (triggered when user taps "Connect via this DNS"
+                        // or "Connect via Best DNS → Akamai"): immediately launches Psiphon through the chosen
+                        // winning DNS + its exact pinged Akamai SNIs without overwriting them with old saved IPs!
+                        if (round == 1 && isExplicitDnsBridgeConnect && overrideSettings != null) {
+                            val bridgeDns = overrideSettings.parsedCustomDnsServers().firstOrNull().orEmpty()
+                            val bridgeEdges = overrideSettings.parsedCleanFrontingIps()
+                            val bridgeCylinders = if (overrideSettings.ipFrontingEnabled && bridgeEdges.size >= 2) {
+                                bridgeEdges.size.coerceIn(2, 8)
+                            } else {
+                                1
+                            }
+                            _connectionStage.value = ConnectionStage.ConnectingRegion(
+                                regionCode = if (overrideSettings.isDoubleHopActive) "" else explicitRegion,
+                                tunnels = bridgeCylinders,
+                                ipCount = bridgeEdges.size,
+                            )
+                            TunnelStateHolder.updateStatus(TunnelStatus.CONNECTING)
+                            launchVpnWithSettings(
+                                ctx = ctx,
+                                effectiveSettings = overrideSettings,
+                                autoStrategyTag = "DNS→Akamai:$bridgeDns",
+                                prioritizedRegions = listOfNotNull(explicitRegion.takeIf { it.isNotBlank() }),
+                                prioritizedServerIps = emptyList(),
+                            )
+                            when (awaitAutoAttemptOutcome(timeoutMs = Long.MAX_VALUE)) {
+                                AutoAttemptOutcome.CONNECTED -> {
+                                    val actualRegion = telemetry.value.connectedRegion.trim().uppercase()
+                                    val winningStrategy = CachedAutoStrategy.fromSettings(
+                                        name = "DNS→Akamai Bridge ($bridgeDns)",
+                                        s = overrideSettings,
+                                        connectedRegion = actualRegion,
+                                    )
+                                    viewModelScope.launch(Dispatchers.IO) {
+                                        settingsRepository.saveLastSuccessfulAutoStrategy(winningStrategy)
+                                        if (bridgeEdges.isNotEmpty()) {
+                                            settingsRepository.recordSuccessfulScannedIps(
+                                                winningIps = bridgeEdges,
+                                                provider = FrontingCdnProvider.AKAMAI,
+                                                syncFrontingEnabled = true,
+                                            )
+                                        }
+                                        if (actualRegion.isNotBlank()) {
+                                            settingsRepository.saveLastConnectedRegion(actualRegion)
+                                        }
+                                    }
+                                    return@launch
+                                }
+                                AutoAttemptOutcome.CANCELLED -> return@launch
+                                AutoAttemptOutcome.FAILED_OR_TIMEOUT -> {
+                                    round++
+                                    TunnelStateHolder.appendLog(
+                                        LogLevel.WARN,
+                                        "DNS→Akamai direct attempt ended; escalating to round #$round with full Akamai + DNS rescue…",
+                                    )
+                                    continue
+                                }
+                            }
+                        }
 
                         if (round > 1) {
                             _connectionStage.value = ConnectionStage.Retrying(round = round)
@@ -693,24 +753,29 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                         }
                         if (!isActive || userCancelledConnect) return@launch
 
-                        // Optional DNS Hunter fast Akamai harvest in Manual Mode when enabled
-                        val dnsHarvestedIps = if (currentSettings.dnsHunterAutoResolveEnabled && !skipFreshScan) {
+                        // SNI-First DNS-to-Akamai Bridge Discovery in Manual Mode when enabled:
+                        // Probes Akamai SNIs across ISP/anti-sanction DNS servers to discover which DNS
+                        // servers have a live path to Akamai and binds them automatically!
+                        val dnsBridge = if (currentSettings.dnsHunterAutoResolveEnabled && !skipFreshScan) {
                             val customDns = if (currentSettings.customDnsEnabled) {
                                 currentSettings.parsedCustomDnsServers()
                             } else {
                                 emptyList()
                             }
-                            DnsHunterEngine.harvestAkamaiIpsFromDns(
-                                sniDomains = listOf(currentSettings.frontingSniDomain, "www.apple.com", "www.adobe.com"),
+                            DnsHunterEngine.discoverDnsAkamaiBridge(
+                                sniDomains = listOf(currentSettings.frontingSniDomain) + DnsHunterEngine.DEFAULT_AKAMAI_SNI_SUITE,
                                 customResolvers = customDns,
                                 includeIpv6 = effectiveIpv6,
                                 prioritizeIpv6 = prioritizeIpv6,
                                 directNetwork = NetworkUtils.findDirectPhysicalNetwork(ctx),
-                                maxBudgetMs = 950L,
-                            ).map { it.ip }
+                                maxBudgetMs = 1_150L,
+                            )
                         } else {
-                            emptyList()
+                            null
                         }
+                        val dnsHarvestedIps = dnsBridge?.verifiedEdges?.map { it.ip }.orEmpty()
+                        val dnsWinningResolvers = dnsBridge?.winningDnsResolvers.orEmpty()
+                        val dnsWinningSnis = dnsBridge?.winningSnis.orEmpty()
 
                         // Combine live verified saved IPs + DNS Hunter harvested IPs + freshly discovered clean IPs
                         val freshIps = (dnsHarvestedIps + scannedResults.map { it.ip }).distinct()
@@ -728,11 +793,25 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                             currentSettings.multiConnectionEnabled -> currentSettings.multiConnectionCount.coerceIn(2, 8)
                             else -> 1
                         }
+                        val useDnsDirectBridge = allCylinderIps.isEmpty() && dnsWinningResolvers.isNotEmpty()
+                        val effectiveCustomDnsEnabled = currentSettings.customDnsEnabled || dnsWinningResolvers.isNotEmpty()
+                        val effectiveCustomDnsServers = if (currentSettings.customDnsEnabled && currentSettings.parsedCustomDnsServers().isNotEmpty()) {
+                            currentSettings.customDnsServers
+                        } else if (dnsWinningResolvers.isNotEmpty()) {
+                            dnsWinningResolvers.take(3).joinToString("\n") { it.ip }
+                        } else {
+                            currentSettings.customDnsServers
+                        }
 
                         if (allCylinderIps.isNotEmpty()) {
                             TunnelStateHolder.appendLog(
                                 LogLevel.TUNNEL,
-                                "Manual Mode [R$round]: engaged ALL ${allCylinderIps.size} clean Akamai IPs (${cylinderCount}-cylinder multi-tunnel power).",
+                                "Manual Mode [R$round]: engaged ALL ${allCylinderIps.size} clean Akamai IPs (${cylinderCount}-cylinder multi-tunnel power)${if (dnsWinningResolvers.isNotEmpty()) " + DNS Bridge (${dnsWinningResolvers.first().ip})" else ""}.",
+                            )
+                        } else if (useDnsDirectBridge) {
+                            TunnelStateHolder.appendLog(
+                                LogLevel.TUNNEL,
+                                "Manual Mode [R$round]: 0 direct CIDR IPs replied, routing Akamai SNIs (${dnsWinningSnis.take(3).joinToString()}) directly through winning DNS ${dnsWinningResolvers.first().ip} (${dnsWinningResolvers.first().latencyMs}ms)!",
                             )
                         } else {
                             TunnelStateHolder.appendLog(
@@ -756,15 +835,27 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                         }
 
                         val useWeakNetBoost = round >= 2 || allCylinderIps.isEmpty()
+                        val mergedSniDomain = if (dnsWinningSnis.isNotEmpty() && !currentSettings.frontingEmptySni) {
+                            val existingSnis = currentSettings.frontingSniDomain
+                                .split(',', ';', '\n')
+                                .map { it.trim() }
+                                .filter { it.isNotEmpty() }
+                            (dnsWinningSnis + existingSnis).distinct().take(6).joinToString(",")
+                        } else {
+                            currentSettings.frontingSniDomain
+                        }
                         val effectiveManual = currentSettings.copy(
                             egressRegion = if (explicitRegion.isBlank() && !currentSettings.isDoubleHopActive) "" else currentSettings.egressRegion,
-                            domainFrontingEnabled = if (allCylinderIps.isNotEmpty()) true else currentSettings.domainFrontingEnabled,
+                            domainFrontingEnabled = if (allCylinderIps.isNotEmpty() || useDnsDirectBridge) true else currentSettings.domainFrontingEnabled,
                             ipFrontingEnabled = allCylinderIps.isNotEmpty(),
+                            frontingSniDomain = mergedSniDomain,
                             frontingCleanIp = allCylinderIps.joinToString("\n"),
                             multiConnectionEnabled = allCylinderIps.size >= 2 || currentSettings.multiConnectionEnabled,
                             multiConnectionCount = cylinderCount,
                             networkLatencyMultiplier = if (useWeakNetBoost) AutoModeOptimizer.MAX_LATENCY_MULTIPLIER else currentSettings.networkLatencyMultiplier.coerceAtLeast(2.5f),
                             disableTimeouts = currentSettings.disableTimeouts || useWeakNetBoost,
+                            customDnsEnabled = effectiveCustomDnsEnabled,
+                            customDnsServers = effectiveCustomDnsServers,
                         )
 
                         _connectionStage.value = ConnectionStage.ConnectingRegion(
@@ -776,7 +867,11 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
                         launchVpnWithSettings(
                             ctx = ctx,
                             effectiveSettings = effectiveManual,
-                            autoStrategyTag = if (allCylinderIps.isNotEmpty()) "Manual:${allCylinderIps.size}IPs/${cylinderCount}Cyl" else null,
+                            autoStrategyTag = when {
+                                allCylinderIps.isNotEmpty() -> "Manual:${allCylinderIps.size}IPs/${cylinderCount}Cyl"
+                                useDnsDirectBridge -> "DNS→Akamai:${dnsWinningResolvers.first().ip}"
+                                else -> null
+                            },
                             prioritizedRegions = rankedRegions,
                             prioritizedServerIps = emptyList(),
                         )
@@ -2324,21 +2419,148 @@ class PhoenixViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun applyDnsHunterAkamaiIps(): Int {
-        val verified = _dnsHunterProgress.value.verifiedAkamaiIps
+        val prog = _dnsHunterProgress.value
+        val verified = prog.verifiedAkamaiIps
         val ips = verified.map { it.ip }.distinct()
-        if (ips.isEmpty()) return 0
+        val winningDns = prog.resolverResults
+            .filter { it.hasAkamaiPath }
+            .take(3)
+            .map { it.ip }
+        val winningSnis = prog.resolverResults
+            .filter { it.hasAkamaiPath }
+            .flatMap { r -> r.cleanSniHits.map { it.sni } }
+            .distinct()
+            .take(6)
+        if (ips.isEmpty() && winningDns.isEmpty()) return 0
         viewModelScope.launch {
-            settingsRepository.recordSuccessfulScannedIps(
-                winningIps = ips,
-                provider = FrontingCdnProvider.AKAMAI,
-                syncFrontingEnabled = true,
+            if (winningDns.isNotEmpty()) {
+                settingsRepository.applyDnsBridgeConfig(
+                    dnsServers = winningDns,
+                    winningSnis = winningSnis,
+                    verifiedEdgeIps = ips,
+                    useDnsDirectFronting = ips.isEmpty(),
+                )
+            } else {
+                settingsRepository.recordSuccessfulScannedIps(
+                    winningIps = ips,
+                    provider = FrontingCdnProvider.AKAMAI,
+                    syncFrontingEnabled = true,
+                )
+            }
+            TunnelStateHolder.appendLog(
+                LogLevel.TUNNEL,
+                "[DNS Hunter] Applied ${winningDns.size} winning DNS resolvers + ${ips.size} verified Akamai edges (${winningSnis.take(3).joinToString()}).",
+            )
+        }
+        return if (ips.isNotEmpty()) ips.size else winningDns.size
+    }
+
+    /**
+     * Binds a specific DNS resolver that pinged on Akamai SNIs (+ its exact pinged SNIs and
+     * any verified Akamai edges from that DNS) and immediately connects through it!
+     */
+    fun buildSettingsForDnsHunterResolver(resolver: com.example.data.DnsHunterResolverResult): PhoenixSettings? {
+        if (!resolver.hasAkamaiPath) return null
+        val prog = _dnsHunterProgress.value
+        val backupDns = prog.resolverResults
+            .filter { it.hasAkamaiPath && it.ip != resolver.ip }
+            .take(2)
+            .map { it.ip }
+        val dnsList = (listOf(resolver.ip) + backupDns).distinct()
+        val resolverSnis = resolver.cleanSniHits
+            .sortedBy { it.dnsLatencyMs }
+            .map { it.sni }
+            .distinct()
+            .ifEmpty { DnsHunterEngine.DEFAULT_AKAMAI_SNI_SUITE }
+        val resolverIpSet = (resolver.resolvedIpv4s + resolver.resolvedIpv6s).toSet()
+        val resolverEdges = prog.verifiedAkamaiIps
+            .filter { it.ip in resolverIpSet }
+            .map { it.ip }
+            .distinct()
+        val useDirectDnsBridge = resolverEdges.isEmpty()
+
+        viewModelScope.launch {
+            settingsRepository.applyDnsBridgeConfig(
+                dnsServers = dnsList,
+                winningSnis = resolverSnis,
+                verifiedEdgeIps = resolverEdges,
+                useDnsDirectFronting = useDirectDnsBridge,
             )
             TunnelStateHolder.appendLog(
                 LogLevel.TUNNEL,
-                "[DNS Hunter] Applied ${ips.size} verified ISP-DNS Akamai IPs to active connection pool!",
+                "[DNS→Akamai] Connecting via ${resolver.ip} (${resolver.cleanSniCount}/${resolver.totalSnisTested} SNIs, ${resolver.latencyMs}ms) using ${resolverSnis.take(3).joinToString()}…",
             )
         }
-        return ips.size
+
+        val base = settings.value
+        return base.copy(
+            autoModeEnabled = false,
+            customDnsEnabled = true,
+            customDnsServers = dnsList.joinToString("\n"),
+            domainFrontingEnabled = true,
+            ipFrontingEnabled = !useDirectDnsBridge,
+            frontingCdnProvider = FrontingCdnProvider.AKAMAI,
+            frontingSniDomain = resolverSnis.joinToString(","),
+            frontingEmptySni = false,
+            frontingCleanIp = if (useDirectDnsBridge) "" else resolverEdges.joinToString("\n"),
+            multiConnectionEnabled = resolverEdges.size >= 2,
+            multiConnectionCount = resolverEdges.size.coerceIn(1, 8),
+            dpiEvasionMode = if (base.dpiEvasionMode == DpiEvasionMode.OFF) DpiEvasionMode.STEALTH else base.dpiEvasionMode,
+            networkLatencyMultiplier = AutoModeOptimizer.MAX_LATENCY_MULTIPLIER,
+            disableTimeouts = true,
+        )
+    }
+
+    /**
+     * Picks the top 3 fastest DNS resolvers that pinged cleanly on Akamai SNIs, binds their winning
+     * Akamai SNIs + verified edges, saves to settings, and returns ready-to-connect [PhoenixSettings].
+     */
+    fun buildSettingsForBestDnsHunterBridge(): Pair<PhoenixSettings, Int>? {
+        val prog = _dnsHunterProgress.value
+        val winners = prog.resolverResults.filter { it.hasAkamaiPath }.take(3)
+        if (winners.isEmpty()) return null
+        val dnsList = winners.map { it.ip }.distinct()
+        val winningSnis = winners
+            .flatMap { it.cleanSniHits }
+            .sortedBy { it.dnsLatencyMs }
+            .map { it.sni }
+            .distinct()
+            .take(6)
+            .ifEmpty { DnsHunterEngine.DEFAULT_AKAMAI_SNI_SUITE }
+        val verifiedEdges = prog.verifiedAkamaiIps.map { it.ip }.distinct()
+        val useDirectDnsBridge = verifiedEdges.isEmpty()
+
+        viewModelScope.launch {
+            settingsRepository.applyDnsBridgeConfig(
+                dnsServers = dnsList,
+                winningSnis = winningSnis,
+                verifiedEdgeIps = verifiedEdges,
+                useDnsDirectFronting = useDirectDnsBridge,
+            )
+            TunnelStateHolder.appendLog(
+                LogLevel.TUNNEL,
+                "[DNS→Akamai] Connecting via top ${dnsList.size} winning DNS resolvers (${dnsList.joinToString()}) + ${verifiedEdges.size} verified edges…",
+            )
+        }
+
+        val base = settings.value
+        val ready = base.copy(
+            autoModeEnabled = false,
+            customDnsEnabled = true,
+            customDnsServers = dnsList.joinToString("\n"),
+            domainFrontingEnabled = true,
+            ipFrontingEnabled = !useDirectDnsBridge,
+            frontingCdnProvider = FrontingCdnProvider.AKAMAI,
+            frontingSniDomain = winningSnis.joinToString(","),
+            frontingEmptySni = false,
+            frontingCleanIp = if (useDirectDnsBridge) "" else verifiedEdges.joinToString("\n"),
+            multiConnectionEnabled = verifiedEdges.size >= 2,
+            multiConnectionCount = verifiedEdges.size.coerceIn(1, 8),
+            dpiEvasionMode = if (base.dpiEvasionMode == DpiEvasionMode.OFF) DpiEvasionMode.STEALTH else base.dpiEvasionMode,
+            networkLatencyMultiplier = AutoModeOptimizer.MAX_LATENCY_MULTIPLIER,
+            disableTimeouts = true,
+        )
+        return ready to dnsList.size
     }
 
     fun updateFrontingSettings(

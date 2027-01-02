@@ -500,13 +500,15 @@ object PsiphonConfigBuilder {
     private fun prepareFrontedDataDirectory(context: Context, settings: PhoenixSettings): File {
         val dir = File(context.filesDir, PSIPHON_FRONTED_DATA_DIR_NAME)
         val topIps = settings.parsedCleanFrontingIps().take(8)
+        val topDns = if (settings.customDnsEnabled) settings.parsedCustomDnsServers().take(3) else emptyList()
         val modePrefix = buildString {
             append(settings.frontingCdnProvider.name).append('|')
             append(settings.domainFrontingEnabled).append('|')
             append(settings.ipFrontingEnabled).append('|')
             append(settings.frontingEmptySni).append('|')
             append(settings.frontingSniDomain.trim().lowercase(Locale.US)).append('|')
-            append(settings.frontingMeekHost.trim().lowercase(Locale.US))
+            append(settings.frontingMeekHost.trim().lowercase(Locale.US)).append('|')
+            append(topDns.joinToString(","))
         }
         val fingerprint = "$modePrefix|${topIps.joinToString(",")}"
         val fpFile = File(dir, FRONTING_FINGERPRINT_FILE)
@@ -737,6 +739,10 @@ object PsiphonConfigBuilder {
                 otherLines.add(entry.rawLine)
                 continue
             }
+            val useLiveDnsDomainFronting = settings.domainFrontingEnabled &&
+                !settings.ipFrontingEnabled &&
+                settings.customDnsEnabled &&
+                settings.parsedCustomDnsServers().isNotEmpty()
             val patched = patchServerEntryJson(
                 json = jsonCopy,
                 domainFrontingEnabled = settings.domainFrontingEnabled,
@@ -745,6 +751,7 @@ object PsiphonConfigBuilder {
                 emptySni = entryEmptySni,
                 meekHost = meekHost,
                 cleanIps = entryIps,
+                useLiveDnsDomainFronting = useLiveDnsDomainFronting,
             )
             frontedLines.add(encodeHexFast(entry.prefix + patched.toString()))
         }
@@ -865,6 +872,7 @@ object PsiphonConfigBuilder {
         emptySni: Boolean,
         meekHost: String,
         cleanIps: List<String>,
+        useLiveDnsDomainFronting: Boolean = false,
     ): JSONObject {
         if (domainFrontingEnabled) {
             if (meekHost.isNotBlank()) {
@@ -897,6 +905,10 @@ object PsiphonConfigBuilder {
                     }
                 }
             }
+        } else if (useLiveDnsDomainFronting && !emptySni && sniDomain.isNotBlank()) {
+            // Strip stale embedded Akamai IP addresses so Psiphon dials CONNECT <winningAkamaiSni>:443
+            // through PhoenixDpiEvasionProxy, which resolves the SNI live via the winning DNS server(s)!
+            json.remove("meekFrontingAddresses")
         }
         // Strip provider restriction IDs from custom-patched fronted entries so Psiphon's bundled
         // tactics do not reject our verified clean-IP entries with "SkipServerEntry: restricted fronting provider ID".

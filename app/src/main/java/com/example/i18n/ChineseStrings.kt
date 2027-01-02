@@ -327,7 +327,12 @@ internal object ChineseStrings : PhoenixStrings {
     override val dnsHunterCleanBadge = "干净"
     override val dnsHunterUseDnsBtn = "选用"
     override val dnsHunterSelectedDnsBadge = "已启用"
-    override val dnsHunterApplyAkamaiIpsBtn = "将 %d 个已验证 Akamai IP 用于连接"
+    override val dnsHunterApplyAkamaiIpsBtn = "保存 %d 个已验证 Akamai IP"
     override val dnsHunterAppliedToast = "已将 %d 个 DNS Hunter Akamai IP 应用到连接池！"
     override val dnsHunterNoResults = "暂无结果，请点击启动 DNS Hunter 开始扫描。"
+    override val dnsHunterSniStepLabel = "第 1 步 — 选择要测试 DNS 连通性的 Akamai SNI："
+    override val dnsHunterConnectViaDnsBtn = "直连"
+    override val dnsHunterConnectBestDnsBtn = "通过 %d 个可用 DNS 连接 Akamai"
+    override val dnsHunterConnectedViaDnsToast = "正在通过 DNS %s 连接 Akamai…"
+    override val dnsHunterAkamaiPathBadge = "%d/%d SNI"
 }
