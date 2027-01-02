@@ -282,7 +282,8 @@ object PsiphonConfigBuilder {
         //   unset so Psiphon races QUIC-OSSH, INPROXY, FRONTED-MEEK, TLS-OSSH, and OSSH together.
         val isExternalPsiphonUpstream = settings.upstreamProxyEnabled &&
             settings.upstreamProtocol != com.example.model.UpstreamProxyProtocol.MTPROTO
-        val localAntiDpiProxyActive = settings.dpiEvasionMode != DpiEvasionMode.OFF && !isExternalPsiphonUpstream
+        val hasCustomDnsBridge = settings.customDnsEnabled && settings.parsedCustomDnsServers().isNotEmpty()
+        val localAntiDpiProxyActive = (settings.dpiEvasionMode != DpiEvasionMode.OFF || hasCustomDnsBridge) && !isExternalPsiphonUpstream
         if (settings.tunnelProtocolPreset.psiphonProtocols.isNotEmpty()) {
             root.put("LimitTunnelProtocols", JSONArray(settings.tunnelProtocolPreset.psiphonProtocols))
         } else if (localAntiDpiProxyActive) {
@@ -312,9 +313,9 @@ object PsiphonConfigBuilder {
         }
         root.put("TunnelPoolSize", effectivePoolSize)
         val workerPoolSize = if (effectivePoolSize > 1) {
-            (effectivePoolSize * 10).coerceIn(48, 64)
+            (effectivePoolSize * 12).coerceIn(64, 96)
         } else {
-            48
+            64
         }
         root.put("ConnectionWorkerPoolSize", workerPoolSize)
 

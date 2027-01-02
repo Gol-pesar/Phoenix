@@ -28,6 +28,7 @@ object PhoenixVpnIpc {
     const val EXTRA_UPSTREAM_HOST = "extra_upstream_host"
     const val EXTRA_UPSTREAM_PORT = "extra_upstream_port"
     const val EXTRA_UPSTREAM_SECRET = "extra_upstream_secret"
+    const val EXTRA_MTPROTO_ROUTING_MODE = "extra_mtproto_routing_mode"
     const val EXTRA_CUSTOM_DNS_ENABLED = "extra_custom_dns_enabled"
     const val EXTRA_CUSTOM_DNS_SERVERS = "extra_custom_dns_servers"
     const val EXTRA_FRONTING_SUMMARY = "extra_fronting_summary"

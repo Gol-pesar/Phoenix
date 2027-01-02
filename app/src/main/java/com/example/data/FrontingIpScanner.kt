@@ -44,6 +44,8 @@ data class FrontingScanConfig(
     val includeIpv6: Boolean = false,
     val prioritizeIpv6: Boolean = false,
     val ipv6Only: Boolean = false,
+    val dnsResolvers: List<String> = emptyList(),
+    val useDpiFragmentation: Boolean = true,
 )
 
 object FrontingIpScanner {
@@ -289,6 +291,34 @@ object FrontingIpScanner {
         val ipv6Cidrs = config.cidrs.filter { parseIpv6Cidr(it) != null }
         val ipv4Cidrs = config.cidrs.filter { parseCidr(it) != null }
         val enableIpv6 = config.ipv6Only || config.includeIpv6
+        val effectiveSnisForDns = if (config.emptySni) {
+            DnsHunterEngine.DEFAULT_AKAMAI_SNI_SUITE
+        } else if (config.sniCandidates.isNotEmpty()) {
+            (config.sniCandidates + DnsHunterEngine.DEFAULT_AKAMAI_SNI_SUITE).distinct().take(10)
+        } else {
+            (parseSniCandidates(config.sniDomain, config.provider.defaultSni) + DnsHunterEngine.DEFAULT_AKAMAI_SNI_SUITE)
+                .distinct()
+                .take(10)
+        }
+
+        // Phase 0: Harvest live Akamai edge IPs (IPv4 + IPv6) directly through active/winning DNS resolvers
+        // so IP scanning actively uses DNS routes BEFORE/ALONGSIDE CIDR sampling!
+        val dnsHarvestedAll = if (config.dnsResolvers.isNotEmpty()) {
+            DnsHunterEngine.harvestCandidateIpsFromDnsResolvers(
+                resolvers = config.dnsResolvers,
+                snis = effectiveSnisForDns,
+                includeIpv6 = enableIpv6,
+                ipv6Only = config.ipv6Only,
+                maxCount = (config.maxTargets / 2).coerceIn(24, 160),
+                directNetwork = config.directNetwork,
+                timeoutMs = 1_100L,
+            )
+        } else {
+            emptyList()
+        }
+        val dnsHarvestedIpv6 = dnsHarvestedAll.filter { NetworkUtils.isIpv6Literal(it.first) }
+        val dnsHarvestedIpv4 = dnsHarvestedAll.filter { !NetworkUtils.isIpv6Literal(it.first) }
+
         val discoveredIpv6 = if (enableIpv6) {
             val discoveryCap = when {
                 config.ipv6Only -> (config.maxTargets * 2 / 3).coerceIn(24, 160)
@@ -313,7 +343,7 @@ object FrontingIpScanner {
             }
             if (targetV6Cidrs.isNotEmpty()) {
                 val sampleCount = if (config.ipv6Only) {
-                    (config.maxTargets - discoveredIpv6.size).coerceAtLeast(16)
+                    (config.maxTargets - discoveredIpv6.size - dnsHarvestedIpv6.size).coerceAtLeast(16)
                 } else {
                     (config.maxTargets / 4).coerceIn(8, 48)
                 }
@@ -324,13 +354,14 @@ object FrontingIpScanner {
         } else {
             emptyList()
         }
-        val allIpv6 = (discoveredIpv6 + sampledIpv6).distinctBy { it.first }
-        val ipv4Candidates = if (!config.ipv6Only && ipv4Cidrs.isNotEmpty()) {
-            val ipv4Quota = (config.maxTargets - allIpv6.size).coerceAtLeast(1)
+        val allIpv6 = (dnsHarvestedIpv6 + discoveredIpv6 + sampledIpv6).distinctBy { it.first }
+        val ipv4CidrCandidates = if (!config.ipv6Only && ipv4Cidrs.isNotEmpty()) {
+            val ipv4Quota = (config.maxTargets - allIpv6.size - dnsHarvestedIpv4.size).coerceAtLeast(1)
             sampleIpsPer24(ipv4Cidrs, ipv4Quota)
         } else {
             emptyList()
         }
+        val ipv4Candidates = (dnsHarvestedIpv4 + ipv4CidrCandidates).distinctBy { it.first }
         val candidates = when {
             config.ipv6Only -> allIpv6.take(config.maxTargets.coerceAtLeast(1))
             config.prioritizeIpv6 && allIpv6.isNotEmpty() -> allIpv6 + ipv4Candidates
@@ -392,8 +423,8 @@ object FrontingIpScanner {
             coroutineScope {
                 val workers = (0 until workerCount).map { workerIdx ->
                     launch(scanDispatcher) {
-                        // Micro-pace initial wave ramp-up (~8 SYNs/ms) so mobile modems & CGNAT don't drop bursts
-                        val rampDelayMs = (workerIdx / 8).toLong()
+                        // Fast wave ramp-up (~16 SYNs/ms) for high-concurrency Akamai scanning
+                        val rampDelayMs = (workerIdx / 16).toLong()
                         if (rampDelayMs > 0L) delay(rampDelayMs)
                         while (true) {
                             coroutineContext.ensureActive()
@@ -512,7 +543,16 @@ object FrontingIpScanner {
             tcpSocket.soTimeout = tlsBudget
 
             val sniHost = if (config.emptySni) "" else firstValidSni(config.sniDomain, config.provider.defaultSni)
-            sslSocket = sslFactory.createSocket(tcpSocket, sniHost.ifBlank { cleanIp }, 443, true) as SSLSocket
+            val underlyingForTls: Socket = if (config.useDpiFragmentation) {
+                ClientHelloFragmentingSocket(tcpSocket)
+            } else {
+                tcpSocket
+            }
+            sslSocket = try {
+                sslFactory.createSocket(underlyingForTls, sniHost.ifBlank { cleanIp }, 443, true) as SSLSocket
+            } catch (_: Exception) {
+                sslFactory.createSocket(tcpSocket, sniHost.ifBlank { cleanIp }, 443, true) as SSLSocket
+            }
             sslSocket.soTimeout = tlsBudget
 
             val params = sslSocket.sslParameters
@@ -584,12 +624,13 @@ object FrontingIpScanner {
             }
 
             val isAkamaiServer = serverHeader.contains("Akamai", ignoreCase = true) || hasAkamaiHintHeader
-            if (config.meekFrontingHost.isNotBlank() && statusCode == 400 && isAkamaiInvalidUrl) {
+            val isPsiphonMeekHost = config.meekFrontingHost.contains("psiphon", ignoreCase = true)
+            if (isPsiphonMeekHost && statusCode == 400 && isAkamaiInvalidUrl) {
                 return null
             }
 
             val isClusterMatch = (statusCode in setOf(200, 301, 302, 403, 404) && !isAkamaiInvalidUrl) ||
-                (isAkamaiServer && statusCode != 400)
+                (isAkamaiServer && (statusCode != 400 || !isPsiphonMeekHost))
 
             ScannedIpResult(
                 ip = cleanIp,
@@ -906,5 +947,80 @@ object FrontingIpScanner {
 
     private fun longToIpv4(ip: Long): String {
         return "${(ip ushr 24) and 0xFF}.${(ip ushr 16) and 0xFF}.${(ip ushr 8) and 0xFF}.${ip and 0xFF}"
+    }
+
+    /**
+     * Lightweight transparent Socket wrapper that applies RFC-valid TLS ClientHello record-layer
+     * fragmentation across the SNI boundary on ONLY the very first handshake packet so Iranian ISP
+     * DPI cannot RST scanner probes and produce false-zero Akamai IP results.
+     */
+    private class ClientHelloFragmentingSocket(
+        private val delegate: Socket,
+    ) : Socket() {
+        private val wrappedOut: java.io.OutputStream by lazy {
+            val rawOut = delegate.getOutputStream()
+            object : java.io.OutputStream() {
+                private var firstWriteDone = false
+
+                override fun write(b: Int) {
+                    firstWriteDone = true
+                    rawOut.write(b)
+                }
+
+                override fun write(b: ByteArray, off: Int, len: Int) {
+                    if (!firstWriteDone && len >= 6 &&
+                        b[off] == 0x16.toByte() &&
+                        b[off + 1] == 0x03.toByte() &&
+                        b[off + 5] == 0x01.toByte()
+                    ) {
+                        firstWriteDone = true
+                        val slice = if (off == 0) b else b.copyOfRange(off, off + len)
+                        com.example.vpn.PhoenixDpiEvasionProxy.writeFirstPacketWithEvasion(
+                            out = rawOut,
+                            data = slice,
+                            length = len,
+                            mode = com.example.model.DpiEvasionMode.STEALTH,
+                            fragmentSize = 4,
+                            jitterMs = 2,
+                        )
+                    } else {
+                        firstWriteDone = true
+                        rawOut.write(b, off, len)
+                    }
+                }
+
+                override fun flush() = rawOut.flush()
+                override fun close() = rawOut.close()
+            }
+        }
+
+        override fun getInputStream(): java.io.InputStream = delegate.getInputStream()
+        override fun getOutputStream(): java.io.OutputStream = wrappedOut
+        override fun close() = delegate.close()
+        override fun shutdownInput() = delegate.shutdownInput()
+        override fun shutdownOutput() = delegate.shutdownOutput()
+        override fun isClosed(): Boolean = delegate.isClosed
+        override fun isConnected(): Boolean = delegate.isConnected
+        override fun isBound(): Boolean = delegate.isBound
+        override fun isInputShutdown(): Boolean = delegate.isInputShutdown
+        override fun isOutputShutdown(): Boolean = delegate.isOutputShutdown
+        override fun getInetAddress(): InetAddress? = delegate.inetAddress
+        override fun getPort(): Int = delegate.port
+        override fun getRemoteSocketAddress(): java.net.SocketAddress? = delegate.remoteSocketAddress
+        override fun getLocalAddress(): InetAddress = delegate.localAddress
+        override fun getLocalPort(): Int = delegate.localPort
+        override fun getLocalSocketAddress(): java.net.SocketAddress? = delegate.localSocketAddress
+        override fun getSoTimeout(): Int = delegate.soTimeout
+        override fun setSoTimeout(timeout: Int) { delegate.soTimeout = timeout }
+        override fun setTcpNoDelay(on: Boolean) { delegate.tcpNoDelay = on }
+        override fun getTcpNoDelay(): Boolean = delegate.tcpNoDelay
+        override fun setKeepAlive(on: Boolean) { delegate.keepAlive = on }
+        override fun getKeepAlive(): Boolean = delegate.keepAlive
+        override fun setSendBufferSize(size: Int) { delegate.sendBufferSize = size }
+        override fun getSendBufferSize(): Int = delegate.sendBufferSize
+        override fun setReceiveBufferSize(size: Int) { delegate.receiveBufferSize = size }
+        override fun getReceiveBufferSize(): Int = delegate.receiveBufferSize
+        override fun setSoLinger(on: Boolean, linger: Int) { delegate.setSoLinger(on, linger) }
+        override fun getSoLinger(): Int = delegate.soLinger
     }
 }

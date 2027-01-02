@@ -114,6 +114,8 @@ fun TunnelDashboardScreen(
     onTestAllCountries: () -> Unit = {},
     onTestCountryServers: (String) -> Unit = {},
     onToggleAutoMode: (Boolean) -> Unit,
+    onToggleDnsHunter: (Boolean) -> Unit,
+    onOpenDnsHunterSettings: () -> Unit,
     onTogglePsiphonInPsiphon: (Boolean) -> Unit,
     onTogglePsiphonCloudflare: (Boolean) -> Unit,
     onToggleMux: (Boolean) -> Unit,
@@ -272,6 +274,7 @@ fun TunnelDashboardScreen(
 
                 // Active Mode Tags in a wrapping FlowRow so chips NEVER collide with Status or Timer
                 val hasModeChips = settings.autoModeEnabled ||
+                    settings.dnsHunterAutoResolveEnabled ||
                     settings.psiphonInPsiphonEnabled ||
                     settings.psiphonCloudflareEnabled ||
                     settings.multiConnectionEnabled ||
@@ -288,6 +291,22 @@ fun TunnelDashboardScreen(
                                 text = strings.autoModeBadge,
                                 tint = cs.primary,
                                 contentDescription = strings.autoModeTitle,
+                            )
+                        }
+                        if (settings.dnsHunterAutoResolveEnabled) {
+                            StatusModeChip(
+                                icon = PhoenixIcons.Dns,
+                                text = strings.dnsHunterBadge,
+                                tint = cs.tertiary,
+                                contentDescription = strings.dnsHunterHomeTitle,
+                            )
+                        }
+                        if (settings.isMtprotoDirectMode) {
+                            StatusModeChip(
+                                icon = PhoenixIcons.Bolt,
+                                text = strings.mtprotoDirectBadge,
+                                tint = cs.secondary,
+                                contentDescription = strings.mtprotoModeDirect,
                             )
                         }
                         if (settings.psiphonInPsiphonEnabled) {
@@ -662,6 +681,109 @@ fun TunnelDashboardScreen(
                         checked = settings.autoModeEnabled,
                         onCheckedChange = requestToggleAutoMode,
                         modifier = Modifier.testTag("auto_mode_switch"),
+                    )
+                }
+            }
+
+            // 2B. DNS Hunter Mode Toggle Card + Settings Gear Shortcut (directly below Auto Mode)
+            val activeDnsList = remember(settings.customDnsEnabled, settings.customDnsServers) {
+                if (settings.customDnsEnabled) settings.parsedCustomDnsServers() else emptyList()
+            }
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("dns_hunter_home_card")
+                    .clip(MaterialTheme.shapes.large)
+                    .clickable { onToggleDnsHunter(!settings.dnsHunterAutoResolveEnabled) },
+                shape = MaterialTheme.shapes.large,
+                color = cs.surfaceContainer,
+                border = BorderStroke(
+                    1.dp,
+                    if (settings.dnsHunterAutoResolveEnabled) cs.tertiary.copy(alpha = 0.52f) else cs.outline.copy(alpha = 0.38f),
+                ),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(42.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(if (settings.dnsHunterAutoResolveEnabled) cs.tertiaryContainer else cs.surfaceContainerHigh),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = PhoenixIcons.Dns,
+                            contentDescription = strings.dnsHunterHomeTitle,
+                            tint = if (settings.dnsHunterAutoResolveEnabled) cs.onTertiaryContainer else cs.onSurfaceVariant,
+                            modifier = Modifier.size(21.dp),
+                        )
+                    }
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text = strings.dnsHunterHomeTitle,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = cs.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = if (settings.dnsHunterAutoResolveEnabled) {
+                                strings.dnsHunterHomeSubtitleOn
+                            } else {
+                                strings.dnsHunterHomeSubtitleOff
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = cs.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (activeDnsList.isNotEmpty()) {
+                            Text(
+                                text = "DNS: ${activeDnsList.take(2).joinToString(" • ")}",
+                                fontFamily = MonoFontFamily,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = cs.tertiary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    IconButton(
+                        onClick = onOpenDnsHunterSettings,
+                        modifier = Modifier.testTag("dns_hunter_settings_gear_button"),
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = cs.surfaceContainerHigh,
+                            border = BorderStroke(1.dp, cs.outline.copy(alpha = 0.42f)),
+                        ) {
+                            Box(
+                                modifier = Modifier.size(36.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = PhoenixIcons.Settings,
+                                    contentDescription = strings.dnsHunterSettingsDesc,
+                                    tint = cs.tertiary,
+                                    modifier = Modifier.size(19.dp),
+                                )
+                            }
+                        }
+                    }
+                    Switch(
+                        checked = settings.dnsHunterAutoResolveEnabled,
+                        onCheckedChange = onToggleDnsHunter,
+                        modifier = Modifier.testTag("dns_hunter_home_switch"),
                     )
                 }
             }

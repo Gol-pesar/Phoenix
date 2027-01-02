@@ -15,6 +15,7 @@ import com.example.model.CachedAutoStrategy
 import com.example.model.DpiEvasionMode
 import com.example.model.FrontingCdnProvider
 import com.example.model.LanguagePreference
+import com.example.model.MtprotoRoutingMode
 import com.example.model.Nat64Preset
 import com.example.model.PerAppMode
 import com.example.model.PhoenixColorPalette
@@ -73,6 +74,7 @@ class SettingsRepository(private val context: Context) {
         val UPSTREAM_USERNAME = stringPreferencesKey("upstream_username")
         val UPSTREAM_PASSWORD = stringPreferencesKey("upstream_password")
         val UPSTREAM_SECRET = stringPreferencesKey("upstream_secret")
+        val MTPROTO_ROUTING_MODE = stringPreferencesKey("mtproto_routing_mode")
         val CUSTOM_DNS_ENABLED = booleanPreferencesKey("custom_dns_enabled")
         val CUSTOM_DNS_SERVERS = stringPreferencesKey("custom_dns_servers")
         val DNS_HUNTER_AUTO_RESOLVE_ENABLED = booleanPreferencesKey("dns_hunter_auto_resolve_enabled")
@@ -169,6 +171,7 @@ class SettingsRepository(private val context: Context) {
             upstreamUsername = prefs[Keys.UPSTREAM_USERNAME] ?: "",
             upstreamPassword = prefs[Keys.UPSTREAM_PASSWORD] ?: "",
             upstreamSecret = prefs[Keys.UPSTREAM_SECRET] ?: "",
+            mtprotoRoutingMode = MtprotoRoutingMode.fromKey(prefs[Keys.MTPROTO_ROUTING_MODE]),
             customDnsEnabled = prefs[Keys.CUSTOM_DNS_ENABLED] ?: false,
             customDnsServers = prefs[Keys.CUSTOM_DNS_SERVERS] ?: "",
             dnsHunterAutoResolveEnabled = prefs[Keys.DNS_HUNTER_AUTO_RESOLVE_ENABLED] ?: true,
@@ -519,6 +522,7 @@ class SettingsRepository(private val context: Context) {
         username: String,
         password: String,
         secret: String = "",
+        mtprotoRoutingMode: MtprotoRoutingMode? = null,
     ) {
         context.phoenixDataStore.edit { prefs ->
             prefs[Keys.UPSTREAM_PROXY_ENABLED] = enabled
@@ -528,6 +532,15 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.UPSTREAM_USERNAME] = username.trim()
             prefs[Keys.UPSTREAM_PASSWORD] = password
             prefs[Keys.UPSTREAM_SECRET] = MtprotoProxyUtils.normalizeSecretToHex(secret)
+            if (mtprotoRoutingMode != null) {
+                prefs[Keys.MTPROTO_ROUTING_MODE] = mtprotoRoutingMode.key
+            }
+        }
+    }
+
+    suspend fun setMtprotoRoutingMode(mode: MtprotoRoutingMode) {
+        context.phoenixDataStore.edit { prefs ->
+            prefs[Keys.MTPROTO_ROUTING_MODE] = mode.key
         }
     }
 

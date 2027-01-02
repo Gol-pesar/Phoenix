@@ -96,6 +96,18 @@ enum class UpstreamProxyProtocol(val scheme: String, val label: String) {
     }
 }
 
+enum class MtprotoRoutingMode(val key: String) {
+    UPSTREAM_PSIPHON("upstream"),
+    DIRECT_NO_PSIPHON("direct");
+
+    companion object {
+        fun fromKey(raw: String?): MtprotoRoutingMode =
+            entries.firstOrNull {
+                it.key.equals(raw, ignoreCase = true) || it.name.equals(raw, ignoreCase = true)
+            } ?: UPSTREAM_PSIPHON
+    }
+}
+
 enum class TunnelProtocolPreset(
     val label: String,
     val psiphonProtocols: List<String>,
@@ -435,6 +447,7 @@ data class PhoenixSettings(
     val upstreamUsername: String = "",
     val upstreamPassword: String = "",
     val upstreamSecret: String = "",
+    val mtprotoRoutingMode: MtprotoRoutingMode = MtprotoRoutingMode.UPSTREAM_PSIPHON,
     // DNS Hunter & ISP-DNS Akamai Edge Harvesting
     val customDnsEnabled: Boolean = false,
     val customDnsServers: String = "",
@@ -471,6 +484,13 @@ data class PhoenixSettings(
 ) {
     val isDoubleHopActive: Boolean
         get() = psiphonInPsiphonEnabled || psiphonCloudflareEnabled
+
+    val isMtprotoDirectMode: Boolean
+        get() = upstreamProxyEnabled &&
+            upstreamProtocol == UpstreamProxyProtocol.MTPROTO &&
+            mtprotoRoutingMode == MtprotoRoutingMode.DIRECT_NO_PSIPHON &&
+            upstreamHost.isNotBlank() &&
+            upstreamPort in 1..65535
 
     fun parsedCfProxyGroups(): List<CloudflareProxyCountryGroup> =
         CloudflareProxyCountryGroup.fromJsonListString(cfCachedProxyGroupsJson)

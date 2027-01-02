@@ -80,6 +80,7 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
         val upstreamHost: String = "",
         val upstreamPort: Int = 8080,
         val upstreamSecret: String = "",
+        val mtprotoRoutingMode: com.example.model.MtprotoRoutingMode = com.example.model.MtprotoRoutingMode.UPSTREAM_PSIPHON,
         val customDnsEnabled: Boolean = false,
         val customDnsServers: List<String> = emptyList(),
         val psiphonInPsiphon: Boolean = false,
@@ -104,12 +105,20 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
         val isTwoHop: Boolean get() = psiphonCloudflare || psiphonInPsiphon
         val isExternalPsiphonUpstream: Boolean
             get() = upstreamEnabled && upstreamProtocol != com.example.model.UpstreamProxyProtocol.MTPROTO
+        val isMtprotoDirectMode: Boolean
+            get() = upstreamEnabled &&
+                upstreamProtocol == com.example.model.UpstreamProxyProtocol.MTPROTO &&
+                mtprotoRoutingMode == com.example.model.MtprotoRoutingMode.DIRECT_NO_PSIPHON &&
+                upstreamHost.isNotBlank() &&
+                upstreamPort in 1..65535
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val tunnelLifecycleMutex = kotlinx.coroutines.sync.Mutex()
 
     private var psiphonTunnel: PsiphonTunnel? = null
+    @Volatile
+    private var mtprotoDirectServer: PhoenixMtprotoDirectServer? = null
     private var vpnInterface: ParcelFileDescriptor? = null
     private var tun2Socks: PhoenixTun2Socks? = null
     private var dpiEvasionProxy: PhoenixDpiEvasionProxy? = null
@@ -328,12 +337,17 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
                 return if (isRunning.get()) START_STICKY else START_NOT_STICKY
             }
             ACTION_RECONNECT -> {
-                serviceScope.launch {
-                    emitLog(LogLevel.INFO, "Reconnecting Psiphon tunnel…")
-                    try {
-                        psiphonTunnel?.reconnectPsiphon()
-                    } catch (e: Exception) {
-                        emitLog(LogLevel.ERROR, "Reconnect failed: ${e.message}")
+                if (activeParams.isMtprotoDirectMode) {
+                    emitLog(LogLevel.INFO, "Reconnecting MTProto Direct full-device tunnel…")
+                    startTunnelAsync(activeParams)
+                } else {
+                    serviceScope.launch {
+                        emitLog(LogLevel.INFO, "Reconnecting Psiphon tunnel…")
+                        try {
+                            psiphonTunnel?.reconnectPsiphon()
+                        } catch (e: Exception) {
+                            emitLog(LogLevel.ERROR, "Reconnect failed: ${e.message}")
+                        }
                     }
                 }
                 return START_STICKY
@@ -376,6 +390,9 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
             upstreamHost = intent.getStringExtra(PhoenixVpnIpc.EXTRA_UPSTREAM_HOST).orEmpty(),
             upstreamPort = intent.getIntExtra(PhoenixVpnIpc.EXTRA_UPSTREAM_PORT, 8080),
             upstreamSecret = intent.getStringExtra(PhoenixVpnIpc.EXTRA_UPSTREAM_SECRET).orEmpty(),
+            mtprotoRoutingMode = com.example.model.MtprotoRoutingMode.fromKey(
+                intent.getStringExtra(PhoenixVpnIpc.EXTRA_MTPROTO_ROUTING_MODE),
+            ),
             customDnsEnabled = intent.getBooleanExtra(PhoenixVpnIpc.EXTRA_CUSTOM_DNS_ENABLED, false),
             customDnsServers = intent.getStringArrayListExtra(PhoenixVpnIpc.EXTRA_CUSTOM_DNS_SERVERS)?.toList().orEmpty(),
             psiphonInPsiphon = intent.getBooleanExtra(PhoenixVpnIpc.EXTRA_PSIPHON_IN_PSIPHON, false),
@@ -412,7 +429,7 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
         serviceScope.launch {
             tunnelLifecycleMutex.lock()
             try {
-                val wasRunning = isRunning.get() || psiphonTunnel != null
+                val wasRunning = isRunning.get() || psiphonTunnel != null || mtprotoDirectServer != null
                 if (wasRunning) {
                     isRestarting.set(true)
                     emitLog(LogLevel.INFO, "Switching Phoenix tunnel to updated strategy…")
@@ -437,6 +454,64 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
                 TunnelStateHolder.updateLanIp(NetworkUtils.detectLanIpv4Address())
                 TunnelStateHolder.updateStatus(TunnelStatus.CONNECTING)
                 broadcastTelemetry()
+
+                // ---- MTProto Direct Full-Device Mode (NO Psiphon started!) ----
+                if (params.isMtprotoDirectMode) {
+                    emitLog(
+                        LogLevel.INFO,
+                        "Starting Phoenix (MTProto Direct — No Psiphon) | Proxy=${params.upstreamHost}:${params.upstreamPort} | Anti-DPI=${params.dpiEvasionMode.name}",
+                    )
+                    val activeCustomDns = if (params.customDnsEnabled) params.customDnsServers else emptyList()
+                    val directServer = PhoenixMtprotoDirectServer(
+                        listenPort = params.socksPort,
+                        lanProxyEnabled = params.lanProxyEnabled,
+                        mtprotoHost = params.upstreamHost,
+                        mtprotoPort = params.upstreamPort,
+                        mtprotoSecret = params.upstreamSecret,
+                        dpiEvasionMode = params.dpiEvasionMode,
+                        dpiFragmentSize = params.dpiFragmentSize,
+                        dpiJitterMs = params.dpiJitterMs,
+                        customDnsResolvers = activeCustomDns,
+                        protectDatagram = { ds -> protect(ds) },
+                        protectSocket = { sock -> protect(sock) },
+                        onLog = { lvl, msg -> emitLog(lvl, msg) },
+                        onBytesUpdate = { sent, recv ->
+                            TunnelStateHolder.updateBytesTransferred(sent, recv)
+                            broadcastTelemetry()
+                        },
+                    )
+                    val (reachable, verifyMsg) = directServer.verifyMtprotoServer()
+                    if (!reachable) {
+                        emitLog(LogLevel.ERROR, "[MTProto Direct] $verifyMsg")
+                        TunnelStateHolder.updateStatus(TunnelStatus.ERROR, verifyMsg)
+                        broadcastTelemetry()
+                        isRunning.set(false)
+                        isConnected.set(false)
+                        stopForegroundCompat()
+                        stopSelf()
+                        return@launch
+                    }
+                    emitLog(LogLevel.TUNNEL, "[MTProto Direct] $verifyMsg")
+                    val boundSocksPort = directServer.start()
+                    mtprotoDirectServer = directServer
+                    listeningSocksPort.set(boundSocksPort)
+                    listeningHttpPort.set(0)
+                    isConnected.set(true)
+                    TunnelStateHolder.updatePorts(socksPort = boundSocksPort, httpPort = 0)
+                    TunnelStateHolder.updateRegions(
+                        connectedRegion = "MT",
+                        clientAddress = "${params.upstreamHost}:${params.upstreamPort}",
+                    )
+                    ensureVpnInterfaceActive(params, boundSocksPort, 0)
+                    TunnelStateHolder.updateStatus(TunnelStatus.CONNECTED)
+                    broadcastTelemetry()
+                    updateNotification(isConnected = true, isGhost = false)
+                    emitLog(
+                        LogLevel.TUNNEL,
+                        "MTProto Direct CONNECTED (No Psiphon) -> Full-device VPN active via ${params.upstreamHost}:${params.upstreamPort}",
+                    )
+                    return@launch
+                }
 
                 val modeTag = when {
                     params.psiphonCloudflare -> "Psiphon + CloudFlare"
@@ -478,14 +553,15 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
                     return@launch
                 }
 
-                // Launch Anti-DPI Fragmentation Proxy when enabled (or Multi-Profile Race is active) and no HTTP/SOCKS5 external upstream proxy is configured
-                if ((params.dpiEvasionMode != DpiEvasionMode.OFF || params.dpiMultiRace) && !params.isExternalPsiphonUpstream) {
+                // Launch Anti-DPI & Custom-DNS Proxy whenever Anti-DPI, Multi-Profile Race, or Custom/Hunter DNS is active
+                val hasActiveCustomDns = params.customDnsEnabled && params.customDnsServers.isNotEmpty()
+                if ((params.dpiEvasionMode != DpiEvasionMode.OFF || params.dpiMultiRace || hasActiveCustomDns) && !params.isExternalPsiphonUpstream) {
                     val proxy = PhoenixDpiEvasionProxy(
                         mode = params.dpiEvasionMode,
                         fragmentSize = params.dpiFragmentSize,
                         jitterMs = params.dpiJitterMs,
                         multiProfileRace = params.dpiMultiRace,
-                        customDnsResolvers = if (params.customDnsEnabled) params.customDnsServers else emptyList(),
+                        customDnsResolvers = if (hasActiveCustomDns) params.customDnsServers else emptyList(),
                         protectDatagram = { ds -> protect(ds) },
                         protectSocket = { sock -> protect(sock) },
                         onLog = { lvl, msg -> emitLog(lvl, msg) },
@@ -784,7 +860,8 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
         if (isMtprotoActive) {
             val (_, fakeTlsSni) = com.example.data.MtprotoProxyUtils.decodeSecretInfo(params.upstreamSecret)
             val sniNote = if (fakeTlsSni.isNotBlank()) " • FakeTLS SNI=$fakeTlsSni" else ""
-            emitLog(LogLevel.INFO, "[MTProto] Upstream direct lane active -> ${params.upstreamHost}:${params.upstreamPort}$sniNote")
+            val modeLabel = if (params.isMtprotoDirectMode) "Direct full-device tunnel (No Psiphon)" else "Upstream direct lane"
+            emitLog(LogLevel.INFO, "[MTProto] $modeLabel active -> ${params.upstreamHost}:${params.upstreamPort}$sniNote")
         }
 
         tun2Socks?.stop()
@@ -807,7 +884,7 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
         serviceScope.launch {
             tunnelLifecycleMutex.lock()
             try {
-                if (!isRunning.get() || psiphonTunnel == null) {
+                if (!isRunning.get() || (psiphonTunnel == null && mtprotoDirectServer == null)) {
                     isGhostStandby.set(false)
                     stopTunnelCoreOnly()
                     TunnelStateHolder.updateStatus(TunnelStatus.DISCONNECTED)
@@ -823,7 +900,7 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
                 updateNotification(isConnected = false, isGhost = true)
                 emitLog(
                     LogLevel.TUNNEL,
-                    "Ghost Mode active: Android VPN disabled while Psiphon core stays alive in standby.",
+                    "Ghost Mode active: Android VPN disabled while tunnel core stays alive in standby.",
                 )
             } finally {
                 tunnelLifecycleMutex.unlock()
@@ -835,7 +912,7 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
         serviceScope.launch {
             tunnelLifecycleMutex.lock()
             try {
-                if (!isRunning.get() || psiphonTunnel == null) {
+                if (!isRunning.get() || (psiphonTunnel == null && mtprotoDirectServer == null)) {
                     isGhostStandby.set(false)
                     TunnelStateHolder.updateStatus(TunnelStatus.DISCONNECTED)
                     broadcastTelemetry()
@@ -897,6 +974,9 @@ class PhoenixVpnService : VpnService(), PsiphonTunnel.HostService {
         listeningHop2HttpPort.set(0)
         stopCloudflareBridge()
         stopHop2PsiphonService()
+        val existingMtproto = mtprotoDirectServer
+        mtprotoDirectServer = null
+        runCatching { existingMtproto?.stop() }
         val existing = psiphonTunnel
         psiphonTunnel = null
         runCatching { existing?.stop() }

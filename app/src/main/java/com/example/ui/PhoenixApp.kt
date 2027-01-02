@@ -70,6 +70,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -173,6 +174,7 @@ fun PhoenixApp(
 
     var pendingGhostResume by remember { mutableStateOf(false) }
     var pendingDnsBridgeSettings by remember { mutableStateOf<com.example.model.PhoenixSettings?>(null) }
+    var openDnsHunterSignal by remember { mutableIntStateOf(0) }
 
     val vpnPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult(),
@@ -714,6 +716,11 @@ fun PhoenixApp(
                                         onTestAllCountries = { viewModel.testAllCountriesNow() },
                                         onTestCountryServers = { code -> viewModel.testCountryServersNow(code) },
                                         onToggleAutoMode = { enabled -> viewModel.setAutoModeEnabled(enabled) },
+                                        onToggleDnsHunter = { enabled -> viewModel.setDnsHunterAutoResolve(enabled) },
+                                        onOpenDnsHunterSettings = {
+                                            openDnsHunterSignal++
+                                            navigateToPage(PAGE_SETTINGS)
+                                        },
                                         onTogglePsiphonInPsiphon = { enabled -> viewModel.setPsiphonInPsiphonEnabled(enabled) },
                                         onTogglePsiphonCloudflare = { enabled -> viewModel.setPsiphonCloudflareEnabled(enabled) },
                                         onToggleMux = { enabled -> viewModel.updateMuxSettings(enabled, settings.muxConcurrency) },
@@ -741,6 +748,7 @@ fun PhoenixApp(
                                         scanProgress = scanProgress,
                                         cfProxyScanState = cfProxyScanState,
                                         dnsHunterProgress = dnsHunterProgress,
+                                        openDnsHunterSignal = openDnsHunterSignal,
                                         onToggleGhostMode = { enabled -> viewModel.setGhostModeEnabled(enabled) },
                                         onTogglePsiphonCloudflare = { enabled -> viewModel.setPsiphonCloudflareEnabled(enabled) },
                                         onSaveCloudflareWorker = { url, secret, cleanIp, domain, nat64 ->
@@ -767,6 +775,9 @@ fun PhoenixApp(
                                         },
                                         onImportMtprotoLink = { rawLink ->
                                             viewModel.importMtprotoProxyLink(rawLink)
+                                        },
+                                        onSelectMtprotoRoutingMode = { mode ->
+                                            viewModel.updateMtprotoRoutingMode(mode)
                                         },
                                         onTestUpstreamProxy = { proto, host, port, secret ->
                                             viewModel.testUpstreamProxy(proto, host, port, secret)

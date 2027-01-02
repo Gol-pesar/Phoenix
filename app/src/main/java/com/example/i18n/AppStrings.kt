@@ -332,6 +332,11 @@ interface PhoenixStrings {
     val mtprotoDdBadge: String
     val mtprotoStdBadge: String
     val mtprotoModeNote: String
+    val mtprotoRoutingModeLabel: String
+    val mtprotoModeUpstream: String
+    val mtprotoModeDirect: String
+    val mtprotoDirectModeNote: String
+    val mtprotoDirectBadge: String
     // DNS Hunter & ISP-DNS Akamai Edge Harvester
     val dnsHunterTitle: String
     val dnsHunterSubtitle: String
@@ -359,6 +364,11 @@ interface PhoenixStrings {
     val dnsHunterConnectBestDnsBtn: String
     val dnsHunterConnectedViaDnsToast: String
     val dnsHunterAkamaiPathBadge: String
+    val dnsHunterHomeTitle: String
+    val dnsHunterHomeSubtitleOn: String
+    val dnsHunterHomeSubtitleOff: String
+    val dnsHunterSettingsDesc: String
+    val dnsHunterBadge: String
 
     fun paletteName(palette: PhoenixColorPalette): String = when (palette) {
         PhoenixColorPalette.EMBER -> paletteEmber

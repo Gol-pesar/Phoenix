@@ -63,13 +63,13 @@ class PhoenixDpiEvasionProxy(
 
         private val ANF_DSCP_CLASSES = intArrayOf(0x10, 0x00, 0x18, 0x28)
 
-        // High-potency 4-profile Auto Mode race tuned for Iranian mobile/fixed DPI (MCI/Irancell/TCI):
-        // Every profile enforces 2-3ms cellular pacing so LTE/5G modems cannot re-coalesce split writes.
+        // High-potency 4-profile race tuned for Iranian mobile/fixed DPI + Anti-Sanction SNI proxies:
+        // Includes both tight cellular-paced splits (STEALTH/FRAGMENT/ANF) and a clean 16B 2-split.
         private val RACE_PROFILES = listOf(
             Triple(DpiEvasionMode.STEALTH, 4, 3),
             Triple(DpiEvasionMode.FRAGMENT, 4, 3),
             Triple(DpiEvasionMode.ANF, 2, 2),
-            Triple(DpiEvasionMode.STEALTH, 8, 2),
+            Triple(DpiEvasionMode.FRAGMENT, 16, 2),
         )
 
         // Realistic browser web packet-size distribution (weights: 5/10/15/20/30/20%)
@@ -560,7 +560,7 @@ class PhoenixDpiEvasionProxy(
     private var pool: ExecutorService? = null
 
     fun start(): Int {
-        if (mode == DpiEvasionMode.OFF && !multiProfileRace) return 0
+        if (mode == DpiEvasionMode.OFF && !multiProfileRace && customDnsResolvers.isEmpty()) return 0
         if (!running.compareAndSet(false, true)) {
             return serverSocket?.localPort ?: 0
         }
@@ -568,14 +568,14 @@ class PhoenixDpiEvasionProxy(
 
         val server = ServerSocket().apply {
             reuseAddress = true
-            bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 128)
+            bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 256)
         }
         serverSocket = server
 
         val threadSeq = AtomicInteger(0)
         val exec = ThreadPoolExecutor(
-            8,
-            128,
+            16,
+            192,
             30L,
             TimeUnit.SECONDS,
             SynchronousQueue(),
@@ -605,14 +605,20 @@ class PhoenixDpiEvasionProxy(
             startTsfiNoiseFlows(exec)
         }
 
+        val dnsSuffix = if (customDnsResolvers.isNotEmpty()) {
+            ", DNS=${customDnsResolvers.take(3).joinToString(",")}"
+        } else {
+            ""
+        }
         val profileDesc = if (multiProfileRace) {
-            "mode=DPI-RACE4x(${mode.name} ${fragmentSize}B/${jitterMs.coerceAtLeast(2)}ms + STEALTH/FRAG/ANF, NoiseFlow=OFF)"
+            "mode=DPI-RACE4x(${mode.name} ${fragmentSize}B/${jitterMs.coerceAtLeast(2)}ms + STEALTH/FRAG/ANF$dnsSuffix)"
         } else {
             when (mode) {
-                DpiEvasionMode.ANF -> "mode=ANF(RTT-Adaptive Nested, jitter=${jitterMs.coerceIn(1, 5)}ms)"
-                DpiEvasionMode.TSFI -> "mode=TSFI(WebMorph + 2x HTTPS NoiseFlow)"
-                DpiEvasionMode.ANF_TSFI -> "mode=ANF+TSFI Hybrid(RTT-Adaptive Nested + WebMorph + NoiseFlow)"
-                else -> "mode=${mode.name}, frag=${fragmentSize}B, pace=${jitterMs.coerceAtLeast(2)}ms"
+                DpiEvasionMode.OFF -> "mode=DNS-BRIDGE-DIRECT$dnsSuffix"
+                DpiEvasionMode.ANF -> "mode=ANF(RTT-Adaptive Nested, jitter=${jitterMs.coerceIn(1, 5)}ms$dnsSuffix)"
+                DpiEvasionMode.TSFI -> "mode=TSFI(WebMorph + 2x HTTPS NoiseFlow$dnsSuffix)"
+                DpiEvasionMode.ANF_TSFI -> "mode=ANF+TSFI Hybrid(RTT-Adaptive Nested + WebMorph + NoiseFlow$dnsSuffix)"
+                else -> "mode=${mode.name}, frag=${fragmentSize}B, pace=${jitterMs.coerceAtLeast(2)}ms$dnsSuffix"
             }
         }
         onLog(
@@ -772,39 +778,93 @@ class PhoenixDpiEvasionProxy(
             val connSeq = connectionsHandled.getAndIncrement()
             val (effMode, effFrag, effJitter) = resolveEffectiveProfile(connSeq)
 
-            remote = Socket()
-            protectSocket(remote)
-            remote.tcpNoDelay = true
-            remote.keepAlive = true
+            val initialRemote = Socket()
+            remote = initialRemote
+            protectSocket(initialRemote)
+            initialRemote.tcpNoDelay = true
+            initialRemote.keepAlive = true
             runCatching {
-                remote.trafficClass = if (effMode == DpiEvasionMode.ANF || effMode == DpiEvasionMode.ANF_TSFI) {
+                initialRemote.trafficClass = if (effMode == DpiEvasionMode.ANF || effMode == DpiEvasionMode.ANF_TSFI) {
                     ANF_DSCP_CLASSES[(connSeq % ANF_DSCP_CLASSES.size).toInt()]
                 } else {
                     IPTOS_LOWDELAY
                 }
-                remote.sendBufferSize = 65_536
-                remote.receiveBufferSize = 131_072
+                initialRemote.sendBufferSize = 65_536
+                initialRemote.receiveBufferSize = 131_072
             }
 
             val connectStartNs = System.nanoTime()
             val isNumericIp = host.contains(':') || com.example.data.DnsHunterEngine.isValidIpv4Literal(host)
-            val resolvedAddr = if (!isNumericIp && customDnsResolvers.isNotEmpty()) {
-                com.example.data.DnsHunterEngine.resolveHostViaResolvers(
+            val resolvedAddrs = if (!isNumericIp && customDnsResolvers.isNotEmpty()) {
+                com.example.data.DnsHunterEngine.resolveAllHostIpsViaResolvers(
                     host = host,
                     resolvers = customDnsResolvers,
                     protectDatagram = protectDatagram,
                     protectSocket = protectSocket,
+                    preferIpv6 = false,
                     timeoutMs = 1_100,
                 )
             } else {
-                null
+                emptyList()
             }
-            val targetEndpoint = if (resolvedAddr != null) {
-                InetSocketAddress(resolvedAddr, port)
+            var connectedRemote: Socket = initialRemote
+            if (resolvedAddrs.isNotEmpty()) {
+                // Rotate across ALL clean IPs returned by the winning DNS resolvers (trying up to 3)
+                val maxTries = resolvedAddrs.size.coerceAtMost(3)
+                val startIdx = (connSeq % resolvedAddrs.size).toInt()
+                var connected = false
+                var lastErr: Exception? = null
+                for (attempt in 0 until maxTries) {
+                    val candidateAddr = resolvedAddrs[(startIdx + attempt) % resolvedAddrs.size]
+                    val attemptSock = if (attempt == 0) {
+                        initialRemote
+                    } else {
+                        Socket().also { s ->
+                            protectSocket(s)
+                            s.tcpNoDelay = true
+                            s.keepAlive = true
+                            runCatching {
+                                s.trafficClass = if (effMode == DpiEvasionMode.ANF || effMode == DpiEvasionMode.ANF_TSFI) {
+                                    ANF_DSCP_CLASSES[(connSeq % ANF_DSCP_CLASSES.size).toInt()]
+                                } else {
+                                    IPTOS_LOWDELAY
+                                }
+                                s.sendBufferSize = 65_536
+                                s.receiveBufferSize = 131_072
+                            }
+                            remote = s
+                        }
+                    }
+                    try {
+                        attemptSock.connect(InetSocketAddress(candidateAddr, port), 3_400)
+                        connectedRemote = attemptSock
+                        connected = true
+                        break
+                    } catch (e: Exception) {
+                        lastErr = e
+                        runCatching { attemptSock.close() }
+                    }
+                }
+                if (!connected) {
+                    // Final fallback to system resolver if custom DNS IPs all timed out
+                    val fallbackSock = Socket().also { s ->
+                        protectSocket(s)
+                        s.tcpNoDelay = true
+                        s.keepAlive = true
+                        remote = s
+                    }
+                    try {
+                        fallbackSock.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
+                        connectedRemote = fallbackSock
+                    } catch (e: Exception) {
+                        runCatching { fallbackSock.close() }
+                        throw lastErr ?: e
+                    }
+                }
             } else {
-                InetSocketAddress(host, port)
+                initialRemote.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
+                connectedRemote = initialRemote
             }
-            remote.connect(targetEndpoint, CONNECT_TIMEOUT_MS)
             val connectRttMs = ((System.nanoTime() - connectStartNs) / 1_000_000L).coerceAtLeast(1L)
 
             cout.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray(Charsets.US_ASCII))
@@ -812,13 +872,13 @@ class PhoenixDpiEvasionProxy(
             tunnelEstablished = true
 
             client.soTimeout = 0
-            remote.soTimeout = 0
+            connectedRemote.soTimeout = 0
 
             relayWithDpiEvasion(
                 client = client,
                 cin = cin,
                 cout = cout,
-                remote = remote,
+                remote = connectedRemote,
                 effMode = effMode,
                 effFrag = effFrag,
                 effJitter = effJitter,

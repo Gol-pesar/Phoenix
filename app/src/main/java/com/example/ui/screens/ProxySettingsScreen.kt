@@ -93,6 +93,7 @@ import com.example.data.DnsHunterResolverResult
 import com.example.data.MtprotoProxyUtils
 import com.example.data.MtprotoSecretKind
 import com.example.data.ParsedMtprotoLink
+import com.example.model.MtprotoRoutingMode
 import com.example.model.UpstreamProxyProtocol
 import com.example.ui.components.DnsHunterSectionCard
 import com.example.ui.components.FrontingSectionCard
@@ -128,6 +129,7 @@ fun ProxySettingsScreen(
     scanProgress: IpScanProgress,
     cfProxyScanState: CfProxyScanState,
     dnsHunterProgress: DnsHunterProgress,
+    openDnsHunterSignal: Int = 0,
     onToggleGhostMode: (Boolean) -> Unit,
     onTogglePsiphonCloudflare: (Boolean) -> Unit,
     onSaveCloudflareWorker: (
@@ -155,6 +157,7 @@ fun ProxySettingsScreen(
         secret: String,
     ) -> Unit,
     onImportMtprotoLink: (String) -> ParsedMtprotoLink?,
+    onSelectMtprotoRoutingMode: (MtprotoRoutingMode) -> Unit,
     onTestUpstreamProxy: (protocol: UpstreamProxyProtocol, host: String, port: Int, secret: String) -> Unit,
     onSetDnsHunterAutoResolve: (Boolean) -> Unit,
     onUpdateCustomDns: (enabled: Boolean, servers: String) -> Unit,
@@ -223,6 +226,7 @@ fun ProxySettingsScreen(
 
     var showAdvancedSettings by rememberSaveable { mutableStateOf(false) }
     var selectedCategory by rememberSaveable { mutableStateOf(SettingsCategory.APPEARANCE) }
+    val settingsScrollState = rememberScrollState()
     val visibleCategories = remember(showAdvancedSettings) {
         if (showAdvancedSettings) {
             SettingsCategory.entries.filter { it.isAdvanced }
@@ -233,6 +237,14 @@ fun ProxySettingsScreen(
     LaunchedEffect(showAdvancedSettings) {
         if (selectedCategory !in visibleCategories) {
             selectedCategory = visibleCategories.first()
+        }
+    }
+    LaunchedEffect(openDnsHunterSignal) {
+        if (openDnsHunterSignal > 0) {
+            showAdvancedSettings = false
+            selectedCategory = SettingsCategory.NETWORK
+            kotlinx.coroutines.delay(140L)
+            settingsScrollState.animateScrollTo(settingsScrollState.maxValue)
         }
     }
 
@@ -426,7 +438,7 @@ fun ProxySettingsScreen(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
+                    .verticalScroll(settingsScrollState)
                     .padding(horizontal = 18.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
@@ -1416,11 +1428,76 @@ fun ProxySettingsScreen(
                                                 }
                                             }
 
-                                            Text(
-                                                text = strings.mtprotoModeNote,
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = cs.onSurfaceVariant,
-                                            )
+                                            // MTProto Routing Mode Selector: Upstream (with Psiphon) vs Direct (Full Device, No Psiphon)
+                                            Surface(
+                                                shape = MaterialTheme.shapes.medium,
+                                                color = cs.surfaceContainerHigh.copy(alpha = 0.72f),
+                                                modifier = Modifier.fillMaxWidth(),
+                                            ) {
+                                                Column(
+                                                    modifier = Modifier.padding(12.dp),
+                                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                                ) {
+                                                    Text(
+                                                        text = strings.mtprotoRoutingModeLabel,
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = cs.onSurface,
+                                                    )
+                                                    FlowRow(
+                                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                                    ) {
+                                                        FilterChip(
+                                                            selected = settings.mtprotoRoutingMode == MtprotoRoutingMode.UPSTREAM_PSIPHON,
+                                                            onClick = { onSelectMtprotoRoutingMode(MtprotoRoutingMode.UPSTREAM_PSIPHON) },
+                                                            leadingIcon = {
+                                                                Icon(
+                                                                    imageVector = PhoenixIcons.DoubleHop,
+                                                                    contentDescription = null,
+                                                                    modifier = Modifier.size(16.dp),
+                                                                )
+                                                            },
+                                                            label = {
+                                                                Text(
+                                                                    text = strings.mtprotoModeUpstream,
+                                                                    style = MaterialTheme.typography.labelMedium,
+                                                                    fontWeight = FontWeight.SemiBold,
+                                                                )
+                                                            },
+                                                            modifier = Modifier.testTag("mtproto_mode_upstream"),
+                                                        )
+                                                        FilterChip(
+                                                            selected = settings.mtprotoRoutingMode == MtprotoRoutingMode.DIRECT_NO_PSIPHON,
+                                                            onClick = { onSelectMtprotoRoutingMode(MtprotoRoutingMode.DIRECT_NO_PSIPHON) },
+                                                            leadingIcon = {
+                                                                Icon(
+                                                                    imageVector = PhoenixIcons.Bolt,
+                                                                    contentDescription = null,
+                                                                    modifier = Modifier.size(16.dp),
+                                                                )
+                                                            },
+                                                            label = {
+                                                                Text(
+                                                                    text = strings.mtprotoModeDirect,
+                                                                    style = MaterialTheme.typography.labelMedium,
+                                                                    fontWeight = FontWeight.SemiBold,
+                                                                )
+                                                            },
+                                                            modifier = Modifier.testTag("mtproto_mode_direct"),
+                                                        )
+                                                    }
+                                                    Text(
+                                                        text = if (settings.mtprotoRoutingMode == MtprotoRoutingMode.DIRECT_NO_PSIPHON) {
+                                                            strings.mtprotoDirectModeNote
+                                                        } else {
+                                                            strings.mtprotoModeNote
+                                                        },
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = cs.onSurfaceVariant,
+                                                    )
+                                                }
+                                            }
                                         } else {
                                             Row(
                                                 modifier = Modifier.fillMaxWidth(),

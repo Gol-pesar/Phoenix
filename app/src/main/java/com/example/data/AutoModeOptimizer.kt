@@ -174,8 +174,8 @@ object AutoModeOptimizer {
             cacheVerifyDispatcherRef?.let { return it }
             val seq = AtomicInteger(0)
             val exec = ThreadPoolExecutor(
-                24,
-                48,
+                32,
+                64,
                 45L,
                 TimeUnit.SECONDS,
                 java.util.concurrent.LinkedBlockingQueue(),
@@ -194,7 +194,7 @@ object AutoModeOptimizer {
     }
 
     private fun getFreshScoutDispatcher(threads: Int): CoroutineDispatcher {
-        val targetSize = threads.coerceIn(24, 96)
+        val targetSize = threads.coerceIn(48, 128)
         val existing = freshScoutDispatcherRef
         if (existing != null && freshScoutThreadCount >= targetSize) return existing
         synchronized(poolLock) {
@@ -225,8 +225,8 @@ object AutoModeOptimizer {
     /**
      * Pre-warms scanner thread pools at app startup so tapping Connect has 0 ms thread startup delay.
      */
-    fun prewarmPools(context: Context, requestedThreads: Int = 64) {
-        val effective = requestedThreads.coerceIn(32, 96)
+    fun prewarmPools(context: Context, requestedThreads: Int = 96) {
+        val effective = requestedThreads.coerceIn(48, 128)
         getCacheVerifyDispatcher()
         getFreshScoutDispatcher(effective)
     }
@@ -420,11 +420,11 @@ object AutoModeOptimizer {
         }
 
         val recommendedScanThreads = when (grade) {
-            NetworkQualityGrade.EXCELLENT -> 96
-            NetworkQualityGrade.GOOD -> 84
-            NetworkQualityGrade.MODERATE -> 64
-            NetworkQualityGrade.POOR -> 48
-            NetworkQualityGrade.OFFLINE -> 32
+            NetworkQualityGrade.EXCELLENT -> 128
+            NetworkQualityGrade.GOOD -> 112
+            NetworkQualityGrade.MODERATE -> 96
+            NetworkQualityGrade.POOR -> 72
+            NetworkQualityGrade.OFFLINE -> 48
         }
 
         // Low-footprint 1x tunnel by default in Auto Mode when no multi-cylinder IPs exist
@@ -505,11 +505,32 @@ object AutoModeOptimizer {
         }.getOrDefault(4_096L).coerceAtLeast(1_024L)
         val fdCeiling = detectSafeSocketConcurrencyCeiling()
 
-        // Gentle carrier-safe worker pool (20-32 active sockets) draining 64-96 PRIORITY Akamai IPs:
-        // avoids tripping MCI/Irancell mobile CGNAT SYN-flood throttling right before Psiphon dials!
+        // High-concurrency worker pool (48-96 active sockets) draining 96-160 PRIORITY Akamai IPs
         return when {
             cpuCores >= 8 && totalRamMb >= 5_500L -> {
-                val threads = 32.coerceAtMost(fdCeiling)
+                val threads = 96.coerceAtMost(fdCeiling)
+                DeviceCapabilityProfile(
+                    cpuCores = cpuCores,
+                    totalRamMb = totalRamMb,
+                    probeThreads = threads,
+                    akamaiSampleCount = 160,
+                    maxParallelTunnels = 4,
+                    maxCleanIpsInPool = 8,
+                )
+            }
+            cpuCores >= 6 || totalRamMb >= 3_500L -> {
+                val threads = 72.coerceAtMost(fdCeiling)
+                DeviceCapabilityProfile(
+                    cpuCores = cpuCores,
+                    totalRamMb = totalRamMb,
+                    probeThreads = threads,
+                    akamaiSampleCount = 128,
+                    maxParallelTunnels = 3,
+                    maxCleanIpsInPool = 8,
+                )
+            }
+            else -> {
+                val threads = 48.coerceAtMost(fdCeiling)
                 DeviceCapabilityProfile(
                     cpuCores = cpuCores,
                     totalRamMb = totalRamMb,
@@ -517,28 +538,6 @@ object AutoModeOptimizer {
                     akamaiSampleCount = 96,
                     maxParallelTunnels = 2,
                     maxCleanIpsInPool = 6,
-                )
-            }
-            cpuCores >= 6 || totalRamMb >= 3_500L -> {
-                val threads = 28.coerceAtMost(fdCeiling)
-                DeviceCapabilityProfile(
-                    cpuCores = cpuCores,
-                    totalRamMb = totalRamMb,
-                    probeThreads = threads,
-                    akamaiSampleCount = 80,
-                    maxParallelTunnels = 2,
-                    maxCleanIpsInPool = 6,
-                )
-            }
-            else -> {
-                val threads = 20.coerceAtMost(fdCeiling)
-                DeviceCapabilityProfile(
-                    cpuCores = cpuCores,
-                    totalRamMb = totalRamMb,
-                    probeThreads = threads,
-                    akamaiSampleCount = 64,
-                    maxParallelTunnels = 1,
-                    maxCleanIpsInPool = 5,
                 )
             }
         }
@@ -680,8 +679,8 @@ object AutoModeOptimizer {
                 else -> 1_000
             }
         }
-        val effectiveThreads = (networkReport?.recommendedScanThreads ?: 80)
-            .coerceIn(if (isTrashNet) 48 else 64, 96)
+        val effectiveThreads = (networkReport?.recommendedScanThreads ?: 112)
+            .coerceIn(if (isTrashNet) 72 else 96, 128)
             .coerceAtMost(targetSampleCount)
         val probeCapMs = if (effectiveProbeTimeoutMs == 0) {
             FrontingIpScanner.UNLIMITED_TIMEOUT_SAFETY_CAP_MS.toLong()
@@ -809,7 +808,7 @@ object AutoModeOptimizer {
                                 includeIpv6 = effectiveIpv6,
                                 prioritizeIpv6 = prioritizeIpv6,
                                 directNetwork = directNetwork,
-                                maxBudgetMs = 1_350L,
+                                maxBudgetMs = 2_000L,
                             )
                             dnsBridgeRef.set(bridge)
                             for (hit in bridge.verifiedEdges) {
@@ -882,7 +881,6 @@ object AutoModeOptimizer {
                                 (elapsed >= 1_100L && found >= 3) ||
                                 (elapsed >= 1_650L && found >= 1)
                             ) {
-                                dnsHunterJob?.cancel()
                                 workerJobs.forEach { it.cancel() }
                                 sweepActiveSockets.forEach { sock -> runCatching { sock.close() } }
                                 break
@@ -918,10 +916,12 @@ object AutoModeOptimizer {
                         }
                     }
                     workerJobs.forEach { it.join() }
-                    // If raw CIDR sweep found 0 IPs, give the SNI-first DNS Bridge job a short window
-                    // to finish discovering which DNS resolvers ping Akamai SNIs so Rescue #1 can use them!
-                    if (liveAkamaiHits.isEmpty() && dnsHunterJob?.isActive == true) {
-                        withTimeoutOrNull(650L) { dnsHunterJob.join() }
+                    // Give the SNI-first DNS Bridge job a crisp completion window when DNS Hunter is ON
+                    // so Auto Mode captures winning DNS resolvers AND DNS-discovered Akamai edges!
+                    if (dnsHunterJob?.isActive == true) {
+                        val graceMs = if (liveAkamaiHits.isEmpty()) 1_250L else 550L
+                        withTimeoutOrNull(graceMs) { dnsHunterJob.join() }
+                        dnsHunterJob.cancel()
                     }
                     watcher.cancel()
                 }
